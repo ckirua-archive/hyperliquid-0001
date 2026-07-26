@@ -205,7 +205,8 @@ if(BUILD_TESTING)
            COMMAND websocket-reconnect-contracts)
   add_executable(reconnect-reconciliation-contracts
     tests/reconnect_reconciliation_contracts.cpp)
-  target_link_libraries(reconnect-reconciliation-contracts PRIVATE engine hyperliquid)
+  target_link_libraries(reconnect-reconciliation-contracts PRIVATE
+    engine hyperliquid Boost::system Threads::Threads OpenSSL::SSL OpenSSL::Crypto)
   add_test(NAME reconnect-reconciliation-contracts
            COMMAND reconnect-reconciliation-contracts)
   add_executable(reconciliation-contracts tests/reconciliation_contracts.cpp)
