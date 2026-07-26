@@ -1,3 +1,4 @@
 /build/
 CMakeFiles/
 /build-asan/
+/build-cxx26/
