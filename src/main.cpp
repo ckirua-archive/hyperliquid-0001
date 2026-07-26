@@ -6,6 +6,7 @@
 #include "evm_signer.hpp"
 #include "signed_action.hpp"
 #include "runtime.hpp"
+#include "health.hpp"
 #include <boost/asio.hpp>
 #include <boost/beast/core.hpp>
 #include <boost/beast/websocket.hpp>
@@ -196,10 +197,12 @@ std::string private_command(std::string_view request) {
 class Session : public std::enable_shared_from_this<Session> {
  public:
   Session(tcp::socket socket, asio::io_context::executor_type executor,
-          Engine& engine, central::ClientId id)
+          Engine& engine, central::ClientId id,
+          std::shared_ptr<central::HealthState> health)
       : ws_(std::move(socket)),
         strand_(std::move(executor)),
         engine_(engine),
+        health_(std::move(health)),
         id_(id) {}
 
   void run() {
@@ -253,6 +256,7 @@ class Session : public std::enable_shared_from_this<Session> {
       if (auto self = weak.lock()) self->send(message);
     });
     attached_ = true;
+    health_->client_connected();
     start_read();
   }
 
@@ -331,6 +335,7 @@ class Session : public std::enable_shared_from_this<Session> {
     if (attached_) {
       attached_ = false;
       engine_.detach(id_);
+      health_->client_disconnected();
     }
     if (writing_ || read_in_progress_ || accept_in_progress_) {
       if (read_in_progress_ || accept_in_progress_) {
@@ -376,6 +381,7 @@ class Session : public std::enable_shared_from_this<Session> {
   std::deque<std::shared_ptr<std::string>> outgoing_;
   std::size_t outgoing_bytes_{0};
   Engine& engine_;
+  std::shared_ptr<central::HealthState> health_;
   central::ClientId id_;
   websocket::close_reason close_reason_;
   bool attached_{false};
@@ -389,8 +395,12 @@ class Session : public std::enable_shared_from_this<Session> {
 
 class Listener : public std::enable_shared_from_this<Listener> {
  public:
-  Listener(asio::io_context& io, tcp::endpoint endpoint, Engine& engine)
-      : acceptor_(io), executor_(io.get_executor()), engine_(engine) {
+  Listener(asio::io_context& io, tcp::endpoint endpoint, Engine& engine,
+           std::shared_ptr<central::HealthState> health)
+      : acceptor_(io),
+        executor_(io.get_executor()),
+        engine_(engine),
+        health_(std::move(health)) {
     beast::error_code ec;
     acceptor_.open(endpoint.protocol(), ec);
     if (ec) throw beast::system_error(ec);
@@ -427,7 +437,7 @@ class Listener : public std::enable_shared_from_this<Listener> {
                          [](const auto& session) { return session.expired(); }),
           sessions_.end());
       auto session = std::make_shared<Session>(
-          std::move(socket), executor_, engine_, next_id_++);
+          std::move(socket), executor_, engine_, next_id_++, health_);
       sessions_.push_back(session);
       session->run();
     } else if (!ec) {
@@ -443,6 +453,7 @@ class Listener : public std::enable_shared_from_this<Listener> {
   tcp::acceptor acceptor_;
   asio::io_context::executor_type executor_;
   Engine& engine_;
+  std::shared_ptr<central::HealthState> health_;
   central::ClientId next_id_{1};
   std::vector<std::weak_ptr<Session>> sessions_;
   bool stopping_{false};
@@ -611,22 +622,29 @@ int main(int argc, char** argv) {
     }
   };
 
+  auto backpressure = std::make_shared<central::BackpressureController>(
+      central::BackpressureConfig{100.0, 20.0, 100.0, 20.0, 1024});
   Engine engine({.messages_per_second = 100.0,
                  .burst = 20.0,
                  .shared_token = client_token,
-                 .private_handler = std::move(private_handler)});
-  auto listener =
-      std::make_shared<Listener>(io, tcp::endpoint(tcp::v4(), port), engine);
+                 .private_handler = std::move(private_handler),
+                 .backpressure = std::move(backpressure)});
+  auto health = std::make_shared<central::HealthState>();
+  auto listener = std::make_shared<Listener>(
+      io, tcp::endpoint(tcp::v4(), port), engine, health);
   asio::signal_set signals(io, SIGINT, SIGTERM);
   listener->run();
+  health->mark_ready();
   signals.async_wait(
-      [listener, &signals](beast::error_code ec, int) {
+      [listener, health, &signals](beast::error_code ec, int) {
         if (ec == asio::error::operation_aborted) return;
         if (ec) return;
+        health->start_draining();
         listener->stop();
         beast::error_code ignored;
         signals.cancel(ignored);
       });
   std::cout << "central-engine listening on " << port << '\n';
   io.run();
+  health->mark_stopped();
 }

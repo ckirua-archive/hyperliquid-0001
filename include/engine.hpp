@@ -1,4 +1,6 @@
 #pragma once
+#include "backpressure.hpp"
+#include "metrics.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -13,6 +15,7 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+#include <cstdint>
 
 namespace central {
 using Clock = std::chrono::steady_clock;
@@ -25,6 +28,8 @@ struct EngineConfig {
   // The handler must return a complete JSON response, including any upstream
   // error. It is invoked only for authenticated private commands.
   std::function<std::string(ClientId, std::string_view)> private_handler;
+  std::shared_ptr<BackpressureController> backpressure;
+  Metrics* metrics{nullptr};
 };
 
 class TokenBucket {
@@ -85,6 +90,9 @@ template <typename Send> class Engine {
   }
 
   void receive(ClientId id, std::string_view message) {
+    if (config_.metrics) config_.metrics->record_ingress_message();
+
+    AdmissionLease admission;
     std::shared_ptr<Send> sender;
     std::function<std::string(ClientId, std::string_view)> private_handler;
     std::string private_request;
@@ -95,14 +103,49 @@ template <typename Send> class Engine {
       if (it == clients_.end()) return;
       auto& client = it->second;
 
-      if (message.size() > max_message_size) {
+      if (config_.backpressure) {
+        admission.controller = config_.backpressure;
+        switch (admission.controller->admit(id)) {
+          case AdmissionResult::accepted:
+            admission.held = true;
+            break;
+          case AdmissionResult::global_rate_limited:
+            response = R"({"error":"global_rate_limited"})";
+            if (config_.metrics) {
+              config_.metrics->record_rate_limit();
+              config_.metrics->record_backpressure_rejection();
+            }
+            break;
+          case AdmissionResult::account_rate_limited:
+            response = R"({"error":"account_rate_limited"})";
+            if (config_.metrics) {
+              config_.metrics->record_rate_limit();
+              config_.metrics->record_backpressure_rejection();
+            }
+            break;
+          case AdmissionResult::queue_full:
+            response = R"({"error":"queue_full"})";
+            if (config_.metrics) {
+              config_.metrics->record_queue_overflow();
+              config_.metrics->record_backpressure_rejection();
+            }
+            break;
+        }
+      }
+
+      if (response.empty() && message.size() > max_message_size) {
         response = R"({"error":"message_too_large"})";
-      } else if (!client.bucket.consume()) {
+      } else if (response.empty() && !client.bucket.consume()) {
         response = R"({"error":"rate_limited"})";
-      } else {
+        if (config_.metrics) config_.metrics->record_rate_limit();
+      } else if (response.empty()) {
         const auto parsed = JsonObjectParser(message).parse();
+        if (parsed.duplicate && config_.metrics) {
+          config_.metrics->record_duplicate_request();
+        }
         if (parsed.error == ParseError::malformed) {
           response = R"({"error":"malformed_json"})";
+          if (config_.metrics) config_.metrics->record_malformed_request();
         } else if (parsed.error == ParseError::missing_op) {
           response = R"({"error":"missing_op"})";
         } else if (*parsed.request.op == "auth") {
@@ -113,8 +156,12 @@ template <typename Send> class Engine {
           response = client.authenticated
               ? R"({"ok":true,"event":"authenticated"})"
               : R"({"error":"unauthorized"})";
+          if (!client.authenticated && config_.metrics) {
+            config_.metrics->record_auth_failure();
+          }
         } else if (!client.authenticated) {
           response = R"({"error":"unauthorized"})";
+          if (config_.metrics) config_.metrics->record_auth_failure();
         } else if (*parsed.request.op == "ping") {
           response = R"({"ok":true,"event":"pong"})";
         } else if (*parsed.request.op == "private") {
@@ -171,6 +218,7 @@ template <typename Send> class Engine {
   struct ParseResult {
     ParseError error;
     Request request;
+    bool duplicate{false};
   };
 
   class JsonObjectParser {
@@ -181,16 +229,16 @@ template <typename Send> class Engine {
       Request request;
       skip_whitespace();
       if (!parse_object(0, &request)) {
-        return {ParseError::malformed, {}};
+        return {ParseError::malformed, {}, duplicate_};
       }
       skip_whitespace();
       if (position_ != input_.size()) {
-        return {ParseError::malformed, {}};
+        return {ParseError::malformed, {}, duplicate_};
       }
       if (!request.op.has_value()) {
-        return {ParseError::missing_op, {}};
+        return {ParseError::missing_op, {}, duplicate_};
       }
-      return {ParseError::none, std::move(request)};
+      return {ParseError::none, std::move(request), duplicate_};
     }
 
    private:
@@ -375,7 +423,10 @@ template <typename Send> class Engine {
         std::string key;
         if (!parse_string(key)) return false;
         for (const auto& previous : keys) {
-          if (previous == key) return false;
+          if (previous == key) {
+            duplicate_ = true;
+            return false;
+          }
         }
         keys.push_back(key);
         skip_whitespace();
@@ -403,6 +454,7 @@ template <typename Send> class Engine {
 
     std::string_view input_;
     std::size_t position_{0};
+    bool duplicate_{false};
   };
 
   static std::string quote_json(std::string_view value) {
@@ -432,6 +484,15 @@ template <typename Send> class Engine {
     output.push_back('"');
     return output;
   }
+
+  struct AdmissionLease {
+    std::shared_ptr<BackpressureController> controller;
+    bool held{false};
+
+    ~AdmissionLease() {
+      if (held) controller->release();
+    }
+  };
 
   struct Client {
     TokenBucket bucket;

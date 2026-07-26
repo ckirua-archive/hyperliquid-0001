@@ -1,0 +1,151 @@
+#include "order_gateway_adapter.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <string_view>
+#include <utility>
+
+namespace hyperliquid {
+namespace {
+
+using transport::ExchangeDecision;
+using transport::ExchangeErrorCategory;
+using transport::ExchangeResponse;
+
+[[nodiscard]] bool contains_marker(std::string_view value,
+                                   std::string_view marker) noexcept {
+  if (marker.empty() || marker.size() > value.size()) return false;
+  for (std::size_t offset = 0U; offset + marker.size() <= value.size(); ++offset) {
+    bool equal = true;
+    for (std::size_t index = 0U; index < marker.size(); ++index) {
+      const auto left = static_cast<unsigned char>(value[offset + index]);
+      const auto right = static_cast<unsigned char>(marker[index]);
+      if (std::tolower(left) != std::tolower(right)) {
+        equal = false;
+        break;
+      }
+    }
+    if (equal) return true;
+  }
+  return false;
+}
+
+[[nodiscard]] bool appears_secret(std::string_view value) noexcept {
+  // The adapter accepts response text only. Refuse common credential and
+  // signing fields anyway so diagnostic retention cannot become a secret sink.
+  constexpr std::string_view markers[] = {"private_key", "privatekey", "secret",
+                                           "signed_json", "signature", "api_key",
+                                           "apikey"};
+  return std::ranges::any_of(markers, [&](const std::string_view marker) {
+    return contains_marker(value, marker);
+  });
+}
+
+enum class Outcome { accepted, rejected, parse_error, transport_error };
+[[nodiscard]] Outcome outcome_for(const ExchangeResponse& response) noexcept {
+  if (response.error_category == ExchangeErrorCategory::transport_failure)
+    return Outcome::transport_error;
+  if (response.error_category == ExchangeErrorCategory::response_parse_error ||
+      response.decision.kind == ExchangeDecision::Kind::malformed)
+    return Outcome::parse_error;
+  if (response.ok()) return Outcome::accepted;
+  return Outcome::rejected;
+}
+
+[[nodiscard]] std::string_view outcome_name(Outcome outcome) noexcept {
+  switch (outcome) {
+    case Outcome::accepted:
+      return "accepted";
+    case Outcome::rejected:
+      return "rejected";
+    case Outcome::parse_error:
+      return "parse-error";
+    case Outcome::transport_error:
+      return "transport-error";
+  }
+  return "rejected";
+}
+
+[[nodiscard]] OrderStatus status_for(Outcome outcome) noexcept {
+  return outcome == Outcome::accepted ? OrderStatus::open : OrderStatus::rejected;
+}
+
+
+[[nodiscard]] std::string make_event_id(const ExchangeResponse& response,
+                                         const OrderGatewayRequestMetadata& metadata,
+                                         Outcome outcome) {
+  std::string id;
+  id.reserve(response.id.size() + metadata.account.size() +
+             metadata.client_order_id.size() + 32U);
+  id = "gateway:";
+  if (!response.id.empty()) {
+    id += response.id;
+  } else {
+    id += "missing:";
+    id += metadata.account;
+    id += ':';
+    id += metadata.client_order_id;
+  }
+  id += ':';
+  id += outcome_name(outcome);
+  return id;
+}
+
+}  // namespace
+
+OrderRecord OpenOrderRecord::to_order_record() const {
+  OrderRecord result;
+  result.account = account;
+  result.client_order_id = client_order_id;
+  result.status = status;
+  result.exchange_order_id = exchange_order_id;
+  result.quantity = quantity;
+  result.filled_quantity = filled_quantity;
+  result.remaining_quantity = remaining_quantity;
+  result.sequence = sequence;
+  return result;
+}
+
+OrderEvent OrderGatewayAdapter::to_event(
+    const transport::ExchangeResponse& response,
+    const OrderGatewayRequestMetadata& metadata) {
+  const Outcome outcome = outcome_for(response);
+  OrderEvent event(metadata.account, metadata.client_order_id,
+                   status_for(outcome), make_event_id(response, metadata, outcome));
+  event.exchange_order_id = metadata.exchange_order_id;
+  event.quantity = metadata.quantity;
+  event.filled_quantity = metadata.filled_quantity;
+  event.remaining_quantity = metadata.remaining_quantity;
+  event.sequence = metadata.sequence;
+  return event;
+}
+
+std::optional<std::string> OrderGatewayAdapter::bounded_raw_response(
+    std::string_view raw_response, std::size_t max_bytes) {
+  if (raw_response.empty() || raw_response.size() > max_bytes ||
+      appears_secret(raw_response))
+    return std::nullopt;
+  return std::string(raw_response);
+}
+
+std::optional<std::string> OrderGatewayAdapter::bounded_raw_response(
+    const transport::ExchangeResponse& response) {
+  return bounded_raw_response(response.exchange_body(), max_raw_response_bytes);
+}
+
+std::vector<OrderRecord> OrderGatewayAdapter::reconciliation_input(
+    const std::vector<OpenOrderRecord>& open_orders) {
+  std::vector<OrderRecord> result;
+  result.reserve(open_orders.size());
+  for (const auto& open_order : open_orders)
+    result.push_back(open_order.to_order_record());
+  return result;
+}
+
+ReconciliationResult OrderGatewayAdapter::reconcile(
+    OrderStateModel& model, const std::vector<OpenOrderRecord>& open_orders) {
+  const auto records = reconciliation_input(open_orders);
+  return model.reconcile(records);
+}
+
+}  // namespace hyperliquid

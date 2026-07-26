@@ -60,10 +60,10 @@ else()
   set(HYPERLIQUID_SECP256K1_TARGET hyperliquid-secp256k1)
 endif()
 
-add_library(engine INTERFACE)
-target_include_directories(engine INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(engine INTERFACE Boost::system Threads::Threads)
-target_compile_options(engine INTERFACE -Wall -Wextra -Wpedantic -Wconversion)
+add_library(engine STATIC src/backpressure.cpp)
+target_include_directories(engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(engine PUBLIC Boost::system Threads::Threads)
+target_compile_options(engine PUBLIC -Wall -Wextra -Wpedantic -Wconversion)
 add_library(hyperliquid STATIC
   src/hyperliquid.cpp
   src/hyperliquid_http.cpp
@@ -79,7 +79,7 @@ add_library(hyperliquid STATIC
   src/request_deduplicator.cpp
   src/order_state.cpp
   src/subscription_registry.cpp
-  src/backpressure.cpp
+  src/order_gateway_adapter.cpp
   src/health.cpp
   src/observability.cpp
 )
@@ -152,5 +152,8 @@ if(BUILD_TESTING)
   add_executable(observability-contracts tests/observability_contracts.cpp)
   target_link_libraries(observability-contracts PRIVATE engine hyperliquid)
   add_test(NAME observability-contracts COMMAND observability-contracts)
+  add_executable(runtime-wiring-contracts tests/runtime_wiring_contracts.cpp)
+  target_link_libraries(runtime-wiring-contracts PRIVATE engine hyperliquid)
+  add_test(NAME runtime-wiring-contracts COMMAND runtime-wiring-contracts)
   add_test(NAME guarded-signer-contracts COMMAND guarded-signer-contracts)
 endif()
