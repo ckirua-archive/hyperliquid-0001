@@ -544,6 +544,7 @@ int main(int argc, char** argv) {
           case hyperliquid::transport::ExchangeErrorCategory::invalid_request:
           case hyperliquid::transport::ExchangeErrorCategory::upstream_http_error:
           case hyperliquid::transport::ExchangeErrorCategory::transport_failure:
+          case hyperliquid::transport::ExchangeErrorCategory::response_parse_error:
             return R"({"ok":false,"error":"upstream_error"})";
         }
         return R"({"ok":false,"error":"upstream_error"})";

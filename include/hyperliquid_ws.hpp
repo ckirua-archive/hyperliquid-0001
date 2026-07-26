@@ -5,6 +5,7 @@
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/ssl/context.hpp>
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -31,6 +32,11 @@ struct WebSocketConfig {
   // meaningful even when configuration originates from an unchecked source.
   std::size_t max_pending_requests{128};
   std::uint64_t first_request_id{1};
+  // Reconnect is opt-in to preserve the historical fail-fast behavior.
+  bool automatic_reconnect{false};
+  std::size_t max_reconnect_attempts{3};
+  std::chrono::milliseconds reconnect_initial_backoff{100};
+  std::chrono::milliseconds reconnect_max_backoff{5000};
 };
 
 // Builds the documented Hyperliquid post envelope.  payload is injected raw
