@@ -47,8 +47,8 @@ void test_runtime_nonce_and_config() {
   Environment network("HL_NETWORK");
   Environment key("HL_AGENT_KEY");
 
-  user.set("0xuser");
-  address.set("0xagent");
+  user.set("0x1111111111111111111111111111111111111111");
+  address.set("0x2222222222222222222222222222222222222222");
   network.unset();
   key.unset();
   const ConfigResult missing_key = load_config();

@@ -24,6 +24,26 @@ namespace {
   }
   return false;
 }
+[[nodiscard]] bool is_ethereum_address(std::string_view value) noexcept {
+  if (value.size() == 42U && value[0] == '0' &&
+      (value[1] == 'x' || value[1] == 'X')) {
+    value.remove_prefix(2U);
+  }
+  if (value.size() != 40U) {
+    return false;
+  }
+  for (const char character : value) {
+    if (std::isxdigit(static_cast<unsigned char>(character)) == 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+[[nodiscard]] bool live_orders_confirmation_from_environment() noexcept {
+  const char* value = std::getenv("HL_CONFIRM_MAINNET_LIVE_ORDERS");
+  return value != nullptr && parse_live_orders_enabled(value);
+}
 
 [[nodiscard]] ConfigError error(ConfigErrorCode code,
                                 std::string_view message) {
@@ -95,11 +115,21 @@ ConfigResult load_config() {
     return std::unexpected(
         error(ConfigErrorCode::missing_user, "HL_USER is required"));
   }
+  if (!is_ethereum_address(user)) {
+    return std::unexpected(error(
+        ConfigErrorCode::invalid_user,
+        "HL_USER must be a valid Ethereum address"));
+  }
 
   const char* agent_address = std::getenv("HL_AGENT_ADDRESS");
   if (!has_non_blank_text(agent_address)) {
     return std::unexpected(error(ConfigErrorCode::missing_agent_address,
                                  "HL_AGENT_ADDRESS is required"));
+  }
+  if (!is_ethereum_address(agent_address)) {
+    return std::unexpected(error(
+        ConfigErrorCode::invalid_agent_address,
+        "HL_AGENT_ADDRESS must be a valid Ethereum address"));
   }
 
   const char* agent_key = std::getenv("HL_AGENT_KEY");
@@ -122,7 +152,11 @@ ConfigResult load_config() {
     }
   }
 
-  const bool live_orders_enabled = live_orders_enabled_from_environment();
+  bool live_orders_enabled = live_orders_enabled_from_environment();
+  if (network == Network::mainnet &&
+      !live_orders_confirmation_from_environment()) {
+    live_orders_enabled = false;
+  }
 
   Config config;
   config.user = user;

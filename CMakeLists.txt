@@ -56,6 +56,7 @@ add_library(hyperliquid STATIC
   src/signed_action.cpp
   src/evm_signer.cpp
   src/action_hash.cpp
+  src/exchange_gateway.cpp
 )
 target_include_directories(hyperliquid PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_compile_options(hyperliquid PRIVATE -Wall -Wextra -Wpedantic -Wconversion)
@@ -87,5 +88,17 @@ if(BUILD_TESTING)
   add_test(NAME live-order-gate-contracts COMMAND live-order-gate-contracts)
   add_executable(guarded-signer-contracts tests/guarded_signer_contracts.cpp)
   target_link_libraries(guarded-signer-contracts PRIVATE engine hyperliquid)
+  add_executable(runtime-security-contracts tests/runtime_security_contracts.cpp)
+  target_link_libraries(runtime-security-contracts PRIVATE engine hyperliquid)
+  add_test(NAME runtime-security-contracts COMMAND runtime-security-contracts)
+  add_executable(signer-identity-contracts tests/signer_identity_contracts.cpp)
+  target_link_libraries(signer-identity-contracts PRIVATE engine hyperliquid)
+  add_test(NAME signer-identity-contracts COMMAND signer-identity-contracts)
+  add_executable(exchange-gateway-contracts tests/exchange_gateway_contracts.cpp)
+  target_link_libraries(exchange-gateway-contracts PRIVATE engine hyperliquid)
+  add_executable(identity-binding-contracts tests/identity_binding_contracts.cpp)
+  target_link_libraries(identity-binding-contracts PRIVATE engine hyperliquid)
+  add_test(NAME identity-binding-contracts COMMAND identity-binding-contracts)
+  add_test(NAME exchange-gateway-contracts COMMAND exchange-gateway-contracts)
   add_test(NAME guarded-signer-contracts COMMAND guarded-signer-contracts)
 endif()

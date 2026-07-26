@@ -107,9 +107,9 @@ template <typename Send> class Engine {
           response = R"({"error":"missing_op"})";
         } else if (*parsed.request.op == "auth") {
           client.authenticated =
-              config_.shared_token.empty() ||
-              (parsed.request.token.has_value() &&
-               *parsed.request.token == config_.shared_token);
+              !config_.shared_token.empty() &&
+              parsed.request.token.has_value() &&
+              constant_time_equal(*parsed.request.token, config_.shared_token);
           response = client.authenticated
               ? R"({"ok":true,"event":"authenticated"})"
               : R"({"error":"unauthorized"})";
@@ -147,6 +147,19 @@ template <typename Send> class Engine {
 
  private:
   static constexpr std::size_t max_message_size = 64 * 1024;
+  static bool constant_time_equal(std::string_view lhs,
+                                  std::string_view rhs) noexcept {
+    unsigned int difference = static_cast<unsigned int>(lhs.size() ^ rhs.size());
+    const std::size_t length = std::max(lhs.size(), rhs.size());
+    for (std::size_t i = 0; i < length; ++i) {
+      const unsigned char left =
+          i < lhs.size() ? static_cast<unsigned char>(lhs[i]) : 0U;
+      const unsigned char right =
+          i < rhs.size() ? static_cast<unsigned char>(rhs[i]) : 0U;
+      difference |= static_cast<unsigned int>(left ^ right);
+    }
+    return difference == 0U;
+  }
 
   struct Request {
     std::optional<std::string> op;

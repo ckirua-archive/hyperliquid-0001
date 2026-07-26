@@ -23,8 +23,9 @@ struct Endpoints {
 
 // Runtime credentials and transport destinations.  agent_key is intentionally
 // only carried as data; this module never writes it to logs or error messages.
-// Live order submission is opt-in and remains disabled unless the environment
-// value is exactly 1, true, or yes (case-insensitive).
+// Live order submission is opt-in and remains disabled unless HL_ENABLE_LIVE_ORDERS
+// is exactly 1, true, or yes (case-insensitive).  Mainnet additionally requires
+// the explicit HL_CONFIRM_MAINNET_LIVE_ORDERS opt-in.
 struct Config {
   std::string user;
   std::string agent_address;
@@ -39,6 +40,8 @@ enum class ConfigErrorCode {
   missing_agent_address,
   missing_agent_key,
   invalid_network,
+  invalid_user,
+  invalid_agent_address,
 };
 
 struct ConfigError {
@@ -48,11 +51,13 @@ struct ConfigError {
 
 using ConfigResult = std::expected<Config, ConfigError>;
 
-// Read HL_USER, HL_AGENT_ADDRESS, HL_NETWORK, HL_AGENT_KEY, and
-// HL_ENABLE_LIVE_ORDERS from the process environment. HL_NETWORK defaults to
-// testnet; all credentials are required and non-blank. Error messages contain
-// names and fixed diagnostics, never the values read from the environment.
-// Parse the opt-in live-order setting without exposing any environment value.
+// Read HL_USER, HL_AGENT_ADDRESS, HL_NETWORK, HL_AGENT_KEY,
+// HL_ENABLE_LIVE_ORDERS, and HL_CONFIRM_MAINNET_LIVE_ORDERS from the process
+// environment. HL_NETWORK defaults to testnet; all credentials are required
+// and user/address must be Ethereum addresses with an optional 0x/0X prefix
+// and exactly 40 hex digits. Error messages contain names and fixed
+// diagnostics, never the values read from the environment. Parse the opt-in
+// live-order settings without exposing any environment value.
 [[nodiscard]] bool parse_live_orders_enabled(
     std::string_view value) noexcept;
 [[nodiscard]] ConfigResult load_config();

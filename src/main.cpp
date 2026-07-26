@@ -2,6 +2,7 @@
 #include "client_queries.hpp"
 #include "command_router.hpp"
 #include "hyperliquid_http.hpp"
+#include "exchange_gateway.hpp"
 #include "evm_signer.hpp"
 #include "signed_action.hpp"
 #include "runtime.hpp"
@@ -22,6 +23,28 @@ namespace websocket = beast::websocket;
 using tcp = asio::ip::tcp;
 using Engine = central::Engine<std::function<void(central::ClientId, std::string_view)>>;
 namespace {
+bool equal_hex_case_insensitive(std::string_view lhs,
+                                 std::string_view rhs) noexcept {
+  const auto without_prefix = [](std::string_view value) noexcept {
+    if (value.size() >= 2 && value[0] == '0' &&
+        (value[1] == 'x' || value[1] == 'X'))
+      return value.substr(2);
+    return value;
+  };
+  lhs = without_prefix(lhs);
+  rhs = without_prefix(rhs);
+  if (lhs.size() != rhs.size()) return false;
+  for (std::size_t i = 0; i < lhs.size(); ++i) {
+    unsigned char left = static_cast<unsigned char>(lhs[i]);
+    unsigned char right = static_cast<unsigned char>(rhs[i]);
+    if (left >= 'A' && left <= 'F') left =
+        static_cast<unsigned char>(left + ('a' - 'A'));
+    if (right >= 'A' && right <= 'F') right =
+        static_cast<unsigned char>(right + ('a' - 'A'));
+    if (left != right) return false;
+  }
+  return true;
+}
 
 void skip_json_space(std::string_view text, std::size_t& position) noexcept {
   while (position < text.size()) {
@@ -373,6 +396,9 @@ int main(int argc, char** argv) {
   const auto port =
       static_cast<unsigned short>(argc > 1 ? std::atoi(argv[1]) : 8080);
   asio::io_context io;
+  const char* client_token_env = std::getenv("HL_CLIENT_TOKEN");
+  const std::string client_token =
+      client_token_env != nullptr ? client_token_env : std::string{};
 
   const auto runtime_config = hyperliquid::runtime::load_config();
   const bool configured = runtime_config.has_value();
@@ -380,6 +406,7 @@ int main(int argc, char** argv) {
       configured ? runtime_config->user : std::string{};
 
   std::shared_ptr<hyperliquid::HttpTransport> transport;
+  std::shared_ptr<hyperliquid::transport::ExchangeGateway> gateway;
   std::shared_ptr<hyperliquid::Secp256k1ActionSigner> signer;
   std::shared_ptr<hyperliquid::runtime::NonceAllocator> nonce_allocator;
   hyperliquid::ClientQueryHandlers::InfoPost info_post;
@@ -391,6 +418,8 @@ int main(int argc, char** argv) {
             ? hyperliquid::Network::mainnet
             : hyperliquid::Network::testnet;
     transport = std::make_shared<hyperliquid::HttpTransport>(http_config);
+    gateway =
+        std::make_shared<hyperliquid::transport::ExchangeGateway>(*transport);
     try {
       const auto signer_network =
           runtime_config->network == hyperliquid::runtime::Network::mainnet
@@ -398,9 +427,14 @@ int main(int argc, char** argv) {
               : hyperliquid::Secp256k1Network::testnet;
       signer = std::make_shared<hyperliquid::Secp256k1ActionSigner>(
           runtime_config->agent_key, signer_network);
-      nonce_allocator =
-          std::make_shared<hyperliquid::runtime::NonceAllocator>();
-      signer_available = true;
+      if (!equal_hex_case_insensitive(runtime_config->agent_address,
+                                       signer->address())) {
+        signer.reset();
+      } else {
+        nonce_allocator =
+            std::make_shared<hyperliquid::runtime::NonceAllocator>();
+        signer_available = true;
+      }
     } catch (...) {
       signer.reset();
       nonce_allocator.reset();
@@ -439,8 +473,8 @@ int main(int argc, char** argv) {
                 R"({"ok":false,"error":"unsupported_command"})"};
           }});
   auto private_handler =
-      [router, transport, signer, nonce_allocator, configured,
-       signer_available, live_orders_enabled](central::ClientId,
+      [router, gateway, signer, nonce_allocator, configured,
+       signer_available, live_orders_enabled](central::ClientId client_id,
                                               std::string_view request)
       -> std::string {
     const std::string command = private_command(request);
@@ -495,13 +529,24 @@ int main(int argc, char** argv) {
         response += '}';
         return response;
       }
-      if (!transport)
+      if (!gateway)
         return R"({"ok":false,"error":"upstream_unavailable"})";
       try {
-        const hyperliquid::HttpResult result = transport->exchange(envelope);
-        if (!result.ok())
-          return R"({"ok":false,"error":"upstream_error"})";
-        return result.body;
+        const hyperliquid::transport::ExchangeRequest exchange_request{
+            std::to_string(client_id), envelope};
+        const auto exchange_response = gateway->submit(exchange_request);
+        switch (exchange_response.category()) {
+          case hyperliquid::transport::ExchangeErrorCategory::none:
+            return exchange_response.ok()
+                       ? std::string(exchange_response.exchange_body())
+                       : std::string{
+                             R"({"ok":false,"error":"upstream_error"})"};
+          case hyperliquid::transport::ExchangeErrorCategory::invalid_request:
+          case hyperliquid::transport::ExchangeErrorCategory::upstream_http_error:
+          case hyperliquid::transport::ExchangeErrorCategory::transport_failure:
+            return R"({"ok":false,"error":"upstream_error"})";
+        }
+        return R"({"ok":false,"error":"upstream_error"})";
       } catch (...) {
         return R"({"ok":false,"error":"upstream_error"})";
       }
@@ -512,7 +557,7 @@ int main(int argc, char** argv) {
 
   Engine engine({.messages_per_second = 100.0,
                  .burst = 20.0,
-                 .shared_token = "dev-token",
+                 .shared_token = client_token,
                  .private_handler = std::move(private_handler)});
   auto listener =
       std::make_shared<Listener>(io, tcp::endpoint(tcp::v4(), port), engine);

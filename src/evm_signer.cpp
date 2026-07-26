@@ -144,6 +144,21 @@ void append_u256(std::vector<Byte>& bytes, std::uint64_t value) {
   return result;
 }
 
+[[nodiscard]] std::string address_hex(const HashDigest& digest) {
+  constexpr char digits[] = "0123456789abcdef";
+  constexpr std::size_t address_size = 20U;
+  std::string result;
+  result.reserve(2U + address_size * 2U);
+  result = "0x";
+  for (std::size_t index = digest.size() - address_size; index < digest.size();
+       ++index) {
+    const unsigned char byte = digest[index];
+    result.push_back(digits[byte >> 4U]);
+    result.push_back(digits[byte & 0x0fU]);
+  }
+  return result;
+}
+
 [[nodiscard]] SignedActionError make_error(SignedActionErrorCode code,
                                             std::string message) {
   return SignedActionError{code, std::move(message)};
@@ -204,6 +219,27 @@ void Secp256k1ActionSigner::destroy() noexcept {
     context_ = nullptr;
   }
   secure_wipe(key_.data(), key_.size());
+}
+
+std::string Secp256k1ActionSigner::address() const {
+  if (context_ == nullptr) {
+    throw std::runtime_error("secp256k1 signing context is unavailable");
+  }
+
+  secp256k1_pubkey public_key{};
+  std::array<unsigned char, 65> serialized{};
+  std::size_t serialized_size = serialized.size();
+  if (secp256k1_ec_pubkey_create(context_, &public_key, key_.data()) != 1 ||
+      secp256k1_ec_pubkey_serialize(context_, serialized.data(),
+                                    &serialized_size, &public_key,
+                                    SECP256K1_EC_UNCOMPRESSED) != 1 ||
+      serialized_size != serialized.size() || serialized[0] != 0x04U) {
+    throw std::runtime_error("unable to derive secp256k1 public address");
+  }
+
+  const HashDigest digest = keccak256(
+      std::span<const Byte>(serialized.data() + 1U, serialized.size() - 1U));
+  return address_hex(digest);
 }
 
 Secp256k1ActionSigner::Result Secp256k1ActionSigner::sign(

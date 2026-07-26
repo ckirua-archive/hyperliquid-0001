@@ -35,6 +35,7 @@ class Secp256k1ActionSigner final : public ActionSigner {
   ~Secp256k1ActionSigner() override;
 
   [[nodiscard]] Result sign(const SigningRequest& request) override;
+  [[nodiscard]] std::string address() const;
   [[nodiscard]] Secp256k1Network network() const noexcept { return network_; }
 
  private:
