@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.28)
+cmake_minimum_required(VERSION 3.31)
 project(hyperliquid_central_engine LANGUAGES CXX)
 
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -10,20 +10,29 @@ if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR
     "This project requires GCC 16+ with C++26 reflection support; "
     "found ${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION}.")
 endif()
-include(CheckCXXSourceCompiles)
-set(CMAKE_REQUIRED_FLAGS "-freflection")
-check_cxx_source_compiles([=[
+set(_reflection_probe "${CMAKE_BINARY_DIR}/cxx26_reflection_probe.cpp")
+set(_reflection_probe_object "${CMAKE_BINARY_DIR}/cxx26_reflection_probe.o")
+file(WRITE "${_reflection_probe}" [=[
 #ifndef __cpp_impl_reflection
 #error "GCC C++26 reflection is unavailable"
 #endif
 constexpr auto reflected_int = ^^int;
-int main() { (void)reflected_int; }
-]=] HAS_GCC_CXX26_REFLECTION)
-unset(CMAKE_REQUIRED_FLAGS)
-if(NOT HAS_GCC_CXX26_REFLECTION)
+static_assert(__cpp_impl_reflection >= 202506L);
+int main() {}
+]=])
+execute_process(
+  COMMAND "${CMAKE_CXX_COMPILER}" -std=c++26 -freflection
+          -c "${_reflection_probe}" -o "${_reflection_probe_object}"
+  RESULT_VARIABLE _reflection_probe_result
+  OUTPUT_VARIABLE _reflection_probe_stdout
+  ERROR_VARIABLE _reflection_probe_stderr)
+file(REMOVE "${_reflection_probe}" "${_reflection_probe_object}")
+if(NOT _reflection_probe_result EQUAL 0)
   message(FATAL_ERROR
-    "GCC C++26 reflection is required; install GCC 16+ and enable -freflection.")
+    "GCC C++26 reflection is required; compiler probe failed:\n"
+    "${_reflection_probe_stderr}")
 endif()
+unset(_reflection_probe_result)
 add_compile_options(-freflection)
 # Sanitizer instrumentation is opt-in so the default build keeps its existing
 # compile and link flags. AddressSanitizer and UndefinedBehaviorSanitizer are
