@@ -9,6 +9,25 @@ else()
   set(CMAKE_CXX_STANDARD 23)
 endif()
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+# Sanitizer instrumentation is opt-in so the default build keeps its existing
+# compile and link flags. AddressSanitizer and UndefinedBehaviorSanitizer are
+# enabled together; ThreadSanitizer is a separate mode because its runtime
+# cannot be combined with AddressSanitizer.
+option(ENABLE_SANITIZERS
+  "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
+option(ENABLE_THREAD_SANITIZER
+  "Enable ThreadSanitizer instead of AddressSanitizer/UndefinedBehaviorSanitizer" OFF)
+if(ENABLE_SANITIZERS AND ENABLE_THREAD_SANITIZER)
+  message(FATAL_ERROR
+    "ENABLE_SANITIZERS and ENABLE_THREAD_SANITIZER are mutually exclusive")
+elseif(ENABLE_SANITIZERS)
+  add_compile_options(-fsanitize=address,undefined)
+  add_link_options(-fsanitize=address,undefined)
+elseif(ENABLE_THREAD_SANITIZER)
+  add_compile_options(-fsanitize=thread)
+  add_link_options(-fsanitize=thread)
+endif()
+
 
 find_package(Boost 1.74 REQUIRED COMPONENTS system)
 find_package(OpenSSL REQUIRED)
@@ -60,6 +79,9 @@ add_library(hyperliquid STATIC
   src/request_deduplicator.cpp
   src/order_state.cpp
   src/subscription_registry.cpp
+  src/backpressure.cpp
+  src/health.cpp
+  src/observability.cpp
 )
 target_include_directories(hyperliquid PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_compile_options(hyperliquid PRIVATE -Wall -Wextra -Wpedantic -Wconversion)
@@ -120,6 +142,15 @@ if(BUILD_TESTING)
   target_link_libraries(subscription-registry-contracts PRIVATE engine hyperliquid)
   add_test(NAME subscription-registry-contracts COMMAND subscription-registry-contracts)
   target_link_libraries(websocket-lifecycle-contracts PRIVATE engine hyperliquid)
+  add_executable(backpressure-contracts tests/backpressure_contracts.cpp)
+  target_link_libraries(backpressure-contracts PRIVATE engine hyperliquid)
+  add_test(NAME backpressure-contracts COMMAND backpressure-contracts)
   add_test(NAME websocket-lifecycle-contracts COMMAND websocket-lifecycle-contracts)
+  add_executable(health-contracts tests/health_contracts.cpp)
+  target_link_libraries(health-contracts PRIVATE engine hyperliquid)
+  add_test(NAME health-contracts COMMAND health-contracts)
+  add_executable(observability-contracts tests/observability_contracts.cpp)
+  target_link_libraries(observability-contracts PRIVATE engine hyperliquid)
+  add_test(NAME observability-contracts COMMAND observability-contracts)
   add_test(NAME guarded-signer-contracts COMMAND guarded-signer-contracts)
 endif()

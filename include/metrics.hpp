@@ -101,6 +101,9 @@ struct MetricsSnapshot {
   std::uint64_t active_clients{0};
   std::uint64_t queue_overflows{0};
   AtomicLatency::Snapshot upstream_latency{};
+  std::uint64_t backpressure_rejections{0};
+  std::uint64_t duplicate_requests{0};
+  std::uint64_t malformed_requests{0};
 };
 
 // Process-local instrumentation intended to be owned by an integration layer
@@ -132,6 +135,26 @@ class Metrics {
     rate_limits_.fetch_add(count, std::memory_order_relaxed);
   }
   void rate_limit(std::uint64_t count = 1) noexcept { record_rate_limit(count); }
+  void record_backpressure_rejection(std::uint64_t count = 1) noexcept {
+    backpressure_rejections_.fetch_add(count, std::memory_order_relaxed);
+  }
+  void backpressure_rejection(std::uint64_t count = 1) noexcept {
+    record_backpressure_rejection(count);
+  }
+
+  void record_duplicate_request(std::uint64_t count = 1) noexcept {
+    duplicate_requests_.fetch_add(count, std::memory_order_relaxed);
+  }
+  void duplicate_request(std::uint64_t count = 1) noexcept {
+    record_duplicate_request(count);
+  }
+
+  void record_malformed_request(std::uint64_t count = 1) noexcept {
+    malformed_requests_.fetch_add(count, std::memory_order_relaxed);
+  }
+  void malformed_request(std::uint64_t count = 1) noexcept {
+    record_malformed_request(count);
+  }
 
   void record_upstream_request() noexcept {
     upstream_requests_.fetch_add(1, std::memory_order_relaxed);
@@ -212,7 +235,10 @@ class Metrics {
         upstream_errors_.load(std::memory_order_relaxed),
         active_clients_.load(std::memory_order_relaxed),
         queue_overflows_.load(std::memory_order_relaxed),
-        upstream_latency_.snapshot()};
+        upstream_latency_.snapshot(),
+        backpressure_rejections_.load(std::memory_order_relaxed),
+        duplicate_requests_.load(std::memory_order_relaxed),
+        malformed_requests_.load(std::memory_order_relaxed)};
   }
 
   [[nodiscard]] Snapshot take_snapshot() const noexcept { return snapshot(); }
@@ -225,6 +251,9 @@ class Metrics {
     upstream_errors_.store(0, std::memory_order_relaxed);
     active_clients_.store(0, std::memory_order_relaxed);
     queue_overflows_.store(0, std::memory_order_relaxed);
+    backpressure_rejections_.store(0, std::memory_order_relaxed);
+    duplicate_requests_.store(0, std::memory_order_relaxed);
+    malformed_requests_.store(0, std::memory_order_relaxed);
     upstream_latency_.reset();
   }
 
@@ -242,6 +271,9 @@ class Metrics {
   std::atomic<std::uint64_t> upstream_errors_{0};
   std::atomic<std::uint64_t> active_clients_{0};
   std::atomic<std::uint64_t> queue_overflows_{0};
+  std::atomic<std::uint64_t> backpressure_rejections_{0};
+  std::atomic<std::uint64_t> duplicate_requests_{0};
+  std::atomic<std::uint64_t> malformed_requests_{0};
   AtomicLatency upstream_latency_;
 };
 

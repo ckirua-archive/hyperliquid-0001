@@ -9,6 +9,8 @@
 #include <boost/asio.hpp>
 #include <boost/beast/core.hpp>
 #include <boost/beast/websocket.hpp>
+#include <algorithm>
+#include <csignal>
 #include <cstdlib>
 #include <deque>
 #include <functional>
@@ -16,6 +18,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace asio = boost::asio;
 namespace beast = boost::beast;
@@ -204,6 +207,7 @@ class Session : public std::enable_shared_from_this<Session> {
       self->ws_.set_option(
           websocket::stream_base::timeout::suggested(beast::role_type::server));
       self->ws_.read_message_max(kMaxInboundMessage);
+      self->accept_in_progress_ = true;
       self->ws_.async_accept(asio::bind_executor(
           self->strand_,
           beast::bind_front_handler(&Session::on_accept, self)));
@@ -228,12 +232,17 @@ class Session : public std::enable_shared_from_this<Session> {
     });
   }
 
+  void stop() {
+    asio::post(strand_, [self = shared_from_this()] { self->close(); });
+  }
+
  private:
   static constexpr std::size_t kMaxInboundMessage = 64 * 1024;
   static constexpr std::size_t kMaxOutboundMessages = 256;
   static constexpr std::size_t kMaxOutboundBytes = 4 * 1024 * 1024;
 
   void on_accept(beast::error_code ec) {
+    accept_in_progress_ = false;
     if (ec) {
       close();
       return;
@@ -312,19 +321,31 @@ class Session : public std::enable_shared_from_this<Session> {
   }
 
   void close(websocket::close_reason reason = {}) {
-    if (closing_) return;
+    if (closing_) {
+      if (!writing_ && !read_in_progress_ && !accept_in_progress_)
+        begin_close();
+      return;
+    }
     closing_ = true;
     close_reason_ = reason;
     if (attached_) {
       attached_ = false;
       engine_.detach(id_);
     }
-    if (writing_) return;
+    if (writing_ || read_in_progress_ || accept_in_progress_) {
+      if (read_in_progress_ || accept_in_progress_) {
+        beast::error_code ignored;
+        ws_.next_layer().cancel(ignored);
+      }
+      return;
+    }
     begin_close();
   }
 
   void begin_close() {
-    if (close_started_ || writing_) return;
+    if (close_started_ || writing_ || read_in_progress_ ||
+        accept_in_progress_)
+      return;
     close_started_ = true;
     outgoing_.clear();
     outgoing_bytes_ = 0;
@@ -358,6 +379,7 @@ class Session : public std::enable_shared_from_this<Session> {
   central::ClientId id_;
   websocket::close_reason close_reason_;
   bool attached_{false};
+  bool accept_in_progress_{false};
   bool read_in_progress_{false};
   bool writing_{false};
   bool closing_{false};
@@ -378,19 +400,52 @@ class Listener : public std::enable_shared_from_this<Listener> {
     acceptor_.listen(asio::socket_base::max_listen_connections, ec);
     if (ec) throw beast::system_error(ec);
   }
-  void run() { acceptor_.async_accept(beast::bind_front_handler(&Listener::on_accept, shared_from_this())); }
+
+  void run() {
+    if (stopping_) return;
+    acceptor_.async_accept(
+        beast::bind_front_handler(&Listener::on_accept, shared_from_this()));
+  }
+
+  void stop() {
+    if (stopping_) return;
+    stopping_ = true;
+    beast::error_code ec;
+    acceptor_.cancel(ec);
+    acceptor_.close(ec);
+    for (const auto& weak_session : sessions_) {
+      if (auto session = weak_session.lock()) session->stop();
+    }
+    sessions_.clear();
+  }
+
  private:
   void on_accept(beast::error_code ec, tcp::socket socket) {
-    if (!ec) {
-      std::make_shared<Session>(std::move(socket), executor_, engine_, next_id_++)
-          ->run();
+    if (!ec && !stopping_) {
+      sessions_.erase(
+          std::remove_if(sessions_.begin(), sessions_.end(),
+                         [](const auto& session) { return session.expired(); }),
+          sessions_.end());
+      auto session = std::make_shared<Session>(
+          std::move(socket), executor_, engine_, next_id_++);
+      sessions_.push_back(session);
+      session->run();
+    } else if (!ec) {
+      beast::error_code ignored;
+      socket.close(ignored);
     }
-    acceptor_.async_accept(beast::bind_front_handler(&Listener::on_accept, shared_from_this()));
+    if (!stopping_) {
+      acceptor_.async_accept(
+          beast::bind_front_handler(&Listener::on_accept, shared_from_this()));
+    }
   }
+
   tcp::acceptor acceptor_;
   asio::io_context::executor_type executor_;
   Engine& engine_;
   central::ClientId next_id_{1};
+  std::vector<std::weak_ptr<Session>> sessions_;
+  bool stopping_{false};
 };
 int main(int argc, char** argv) {
   const auto port =
@@ -562,7 +617,16 @@ int main(int argc, char** argv) {
                  .private_handler = std::move(private_handler)});
   auto listener =
       std::make_shared<Listener>(io, tcp::endpoint(tcp::v4(), port), engine);
+  asio::signal_set signals(io, SIGINT, SIGTERM);
   listener->run();
+  signals.async_wait(
+      [listener, &signals](beast::error_code ec, int) {
+        if (ec == asio::error::operation_aborted) return;
+        if (ec) return;
+        listener->stop();
+        beast::error_code ignored;
+        signals.cancel(ignored);
+      });
   std::cout << "central-engine listening on " << port << '\n';
   io.run();
 }
