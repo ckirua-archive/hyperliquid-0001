@@ -58,6 +58,8 @@ add_library(hyperliquid STATIC
   src/action_hash.cpp
   src/exchange_gateway.cpp
   src/request_deduplicator.cpp
+  src/order_state.cpp
+  src/subscription_registry.cpp
 )
 target_include_directories(hyperliquid PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_compile_options(hyperliquid PRIVATE -Wall -Wextra -Wpedantic -Wconversion)
@@ -111,6 +113,12 @@ if(BUILD_TESTING)
   target_link_libraries(request-deduplicator-contracts PRIVATE engine hyperliquid)
   add_test(NAME request-deduplicator-contracts COMMAND request-deduplicator-contracts)
   add_executable(websocket-lifecycle-contracts tests/websocket_lifecycle_contracts.cpp)
+  add_executable(order-state-contracts tests/order_state_contracts.cpp)
+  target_link_libraries(order-state-contracts PRIVATE engine hyperliquid)
+  add_test(NAME order-state-contracts COMMAND order-state-contracts)
+  add_executable(subscription-registry-contracts tests/subscription_registry_contracts.cpp)
+  target_link_libraries(subscription-registry-contracts PRIVATE engine hyperliquid)
+  add_test(NAME subscription-registry-contracts COMMAND subscription-registry-contracts)
   target_link_libraries(websocket-lifecycle-contracts PRIVATE engine hyperliquid)
   add_test(NAME websocket-lifecycle-contracts COMMAND websocket-lifecycle-contracts)
   add_test(NAME guarded-signer-contracts COMMAND guarded-signer-contracts)
