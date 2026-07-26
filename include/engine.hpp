@@ -1,0 +1,433 @@
+#pragma once
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace central {
+using Clock = std::chrono::steady_clock;
+using ClientId = std::uint64_t;
+
+struct EngineConfig {
+  double messages_per_second{100.0};
+  double burst{20.0};
+  std::string shared_token;
+  // The handler must return a complete JSON response, including any upstream
+  // error. It is invoked only for authenticated private commands.
+  std::function<std::string(ClientId, std::string_view)> private_handler;
+};
+
+class TokenBucket {
+ public:
+  TokenBucket(double rate, double capacity)
+      : rate_(rate), capacity_(capacity), tokens_(capacity), last_(Clock::now()) {
+    validate(rate, capacity);
+  }
+
+  [[nodiscard]] bool consume(double amount = 1.0) {
+    const auto now = Clock::now();
+    tokens_ = std::min(capacity_, tokens_ +
+        std::chrono::duration<double>(now - last_).count() * rate_);
+    last_ = now;
+    if (tokens_ < amount) return false;
+    tokens_ -= amount;
+    return true;
+  }
+
+ private:
+  static void validate(double rate, double capacity) {
+    if (!std::isfinite(rate) || rate < 0.0 ||
+        !std::isfinite(capacity) || capacity <= 0.0) {
+      throw std::invalid_argument("invalid rate configuration");
+    }
+  }
+
+  double rate_, capacity_, tokens_;
+  Clock::time_point last_;
+};
+
+// Compile-time traits are used here as a C++26 reflection seam; replace this
+// specialization with standard reflection metadata once available.
+template <typename T> struct message_traits;
+template <> struct message_traits<std::string_view> { static constexpr std::string_view name = "text"; };
+
+template <typename Send> class Engine {
+ public:
+  explicit Engine(EngineConfig config) : config_(std::move(config)) {
+    if (!std::isfinite(config_.messages_per_second) ||
+        config_.messages_per_second < 0.0 ||
+        !std::isfinite(config_.burst) || config_.burst <= 0.0) {
+      throw std::invalid_argument("invalid rate configuration");
+    }
+  }
+
+  void attach(ClientId id, Send send) {
+    auto sender = std::make_shared<Send>(std::move(send));
+    std::scoped_lock lock(mutex_);
+    clients_.insert_or_assign(
+        id, Client{TokenBucket(config_.messages_per_second, config_.burst),
+                   std::move(sender), false});
+  }
+
+  void detach(ClientId id) {
+    std::scoped_lock lock(mutex_);
+    clients_.erase(id);
+  }
+
+  void receive(ClientId id, std::string_view message) {
+    std::shared_ptr<Send> sender;
+    std::function<std::string(ClientId, std::string_view)> private_handler;
+    std::string private_request;
+    std::string response;
+    {
+      std::scoped_lock lock(mutex_);
+      const auto it = clients_.find(id);
+      if (it == clients_.end()) return;
+      auto& client = it->second;
+
+      if (message.size() > max_message_size) {
+        response = R"({"error":"message_too_large"})";
+      } else if (!client.bucket.consume()) {
+        response = R"({"error":"rate_limited"})";
+      } else {
+        const auto parsed = JsonObjectParser(message).parse();
+        if (parsed.error == ParseError::malformed) {
+          response = R"({"error":"malformed_json"})";
+        } else if (parsed.error == ParseError::missing_op) {
+          response = R"({"error":"missing_op"})";
+        } else if (*parsed.request.op == "auth") {
+          client.authenticated =
+              config_.shared_token.empty() ||
+              (parsed.request.token.has_value() &&
+               *parsed.request.token == config_.shared_token);
+          response = client.authenticated
+              ? R"({"ok":true,"event":"authenticated"})"
+              : R"({"error":"unauthorized"})";
+        } else if (!client.authenticated) {
+          response = R"({"error":"unauthorized"})";
+        } else if (*parsed.request.op == "ping") {
+          response = R"({"ok":true,"event":"pong"})";
+        } else if (*parsed.request.op == "private") {
+          private_handler = config_.private_handler;
+          if (private_handler) {
+            private_request.assign(message);
+          } else {
+            response = R"({"error":"upstream_unconfigured"})";
+          }
+        } else {
+          response = R"({"error":"unknown_operation"})";
+        }
+      }
+      // Keep the sender alive after unlock. In particular, this permits a
+      // sender to re-enter attach, detach, or receive without deadlocking.
+      sender = client.sender;
+    }
+    if (private_handler) {
+      try {
+        response = private_handler(id, private_request);
+        if (response.empty()) {
+          response = R"({"error":"upstream_invalid_response"})";
+        }
+      } catch (...) {
+        response = R"({"error":"upstream_error"})";
+      }
+    }
+    if (sender) (*sender)(id, response);
+  }
+
+ private:
+  static constexpr std::size_t max_message_size = 64 * 1024;
+
+  struct Request {
+    std::optional<std::string> op;
+    std::optional<std::string> token;
+    std::optional<std::string> id;
+  };
+
+  enum class ParseError { none, malformed, missing_op };
+  struct ParseResult {
+    ParseError error;
+    Request request;
+  };
+
+  class JsonObjectParser {
+   public:
+    explicit JsonObjectParser(std::string_view input) : input_(input) {}
+
+    [[nodiscard]] ParseResult parse() {
+      Request request;
+      skip_whitespace();
+      if (!parse_object(0, &request)) {
+        return {ParseError::malformed, {}};
+      }
+      skip_whitespace();
+      if (position_ != input_.size()) {
+        return {ParseError::malformed, {}};
+      }
+      if (!request.op.has_value()) {
+        return {ParseError::missing_op, {}};
+      }
+      return {ParseError::none, std::move(request)};
+    }
+
+   private:
+    static constexpr std::size_t max_depth = 128;
+
+    static bool is_digit(char value) {
+      return value >= '0' && value <= '9';
+    }
+
+    static bool is_whitespace(char value) {
+      return value == ' ' || value == '\t' ||
+             value == '\n' || value == '\r';
+    }
+
+    static int hex_value(char value) {
+      if (value >= '0' && value <= '9') return value - '0';
+      if (value >= 'a' && value <= 'f') return value - 'a' + 10;
+      if (value >= 'A' && value <= 'F') return value - 'A' + 10;
+      return -1;
+    }
+
+    bool consume(char expected) {
+      if (position_ >= input_.size() || input_[position_] != expected) {
+        return false;
+      }
+      ++position_;
+      return true;
+    }
+
+    void skip_whitespace() {
+      while (position_ < input_.size() && is_whitespace(input_[position_])) {
+        ++position_;
+      }
+    }
+
+    static void append_codepoint(std::string& output, std::uint32_t codepoint) {
+      if (codepoint <= 0x7f) {
+        output.push_back(static_cast<char>(codepoint));
+      } else if (codepoint <= 0x7ff) {
+        output.push_back(static_cast<char>(0xc0 | (codepoint >> 6)));
+        output.push_back(static_cast<char>(0x80 | (codepoint & 0x3f)));
+      } else if (codepoint <= 0xffff) {
+        output.push_back(static_cast<char>(0xe0 | (codepoint >> 12)));
+        output.push_back(static_cast<char>(0x80 | ((codepoint >> 6) & 0x3f)));
+        output.push_back(static_cast<char>(0x80 | (codepoint & 0x3f)));
+      } else {
+        output.push_back(static_cast<char>(0xf0 | (codepoint >> 18)));
+        output.push_back(static_cast<char>(0x80 | ((codepoint >> 12) & 0x3f)));
+        output.push_back(static_cast<char>(0x80 | ((codepoint >> 6) & 0x3f)));
+        output.push_back(static_cast<char>(0x80 | (codepoint & 0x3f)));
+      }
+    }
+
+    bool parse_string(std::string& output) {
+      if (!consume('"')) return false;
+      output.clear();
+      while (position_ < input_.size()) {
+        const unsigned char value = static_cast<unsigned char>(input_[position_++]);
+        if (value == '"') return true;
+        if (value < 0x20) return false;
+        if (value != '\\') {
+          output.push_back(static_cast<char>(value));
+          continue;
+        }
+        if (position_ >= input_.size()) return false;
+        switch (input_[position_++]) {
+          case '"': output.push_back('"'); break;
+          case '\\': output.push_back('\\'); break;
+          case '/': output.push_back('/'); break;
+          case 'b': output.push_back('\b'); break;
+          case 'f': output.push_back('\f'); break;
+          case 'n': output.push_back('\n'); break;
+          case 'r': output.push_back('\r'); break;
+          case 't': output.push_back('\t'); break;
+          case 'u': {
+            if (position_ + 4 > input_.size()) return false;
+            std::uint32_t codepoint = 0;
+            for (int i = 0; i != 4; ++i) {
+              const int digit = hex_value(input_[position_++]);
+              if (digit < 0) return false;
+              codepoint = (codepoint << 4) | static_cast<unsigned>(digit);
+            }
+            if (codepoint >= 0xd800 && codepoint <= 0xdbff) {
+              if (position_ + 6 > input_.size() ||
+                  input_[position_] != '\\' || input_[position_ + 1] != 'u') {
+                return false;
+              }
+              position_ += 2;
+              std::uint32_t low = 0;
+              for (int i = 0; i != 4; ++i) {
+                const int digit = hex_value(input_[position_++]);
+                if (digit < 0) return false;
+                low = (low << 4) | static_cast<unsigned>(digit);
+              }
+              if (low < 0xdc00 || low > 0xdfff) return false;
+              codepoint = 0x10000 + ((codepoint - 0xd800) << 10) +
+                          (low - 0xdc00);
+            } else if (codepoint >= 0xdc00 && codepoint <= 0xdfff) {
+              return false;
+            }
+            append_codepoint(output, codepoint);
+            break;
+          }
+          default: return false;
+        }
+      }
+      return false;
+    }
+
+    bool parse_number() {
+      if (position_ < input_.size() && input_[position_] == '-') ++position_;
+      if (position_ >= input_.size()) return false;
+      if (input_[position_] == '0') {
+        ++position_;
+        if (position_ < input_.size() && is_digit(input_[position_])) {
+          return false;
+        }
+      } else {
+        if (input_[position_] < '1' || input_[position_] > '9') return false;
+        while (position_ < input_.size() && is_digit(input_[position_])) ++position_;
+      }
+      if (position_ < input_.size() && input_[position_] == '.') {
+        ++position_;
+        if (position_ >= input_.size() || !is_digit(input_[position_])) return false;
+        while (position_ < input_.size() && is_digit(input_[position_])) ++position_;
+      }
+      if (position_ < input_.size() &&
+          (input_[position_] == 'e' || input_[position_] == 'E')) {
+        ++position_;
+        if (position_ < input_.size() &&
+            (input_[position_] == '+' || input_[position_] == '-')) ++position_;
+        if (position_ >= input_.size() || !is_digit(input_[position_])) return false;
+        while (position_ < input_.size() && is_digit(input_[position_])) ++position_;
+      }
+      return true;
+    }
+
+    bool parse_value(std::size_t depth) {
+      if (depth > max_depth) return false;
+      skip_whitespace();
+      if (position_ >= input_.size()) return false;
+      switch (input_[position_]) {
+        case '"': {
+          std::string ignored;
+          return parse_string(ignored);
+        }
+        case '{': return parse_object(depth + 1, nullptr);
+        case '[': {
+          ++position_;
+          skip_whitespace();
+          if (consume(']')) return true;
+          for (;;) {
+            if (!parse_value(depth + 1)) return false;
+            skip_whitespace();
+            if (consume(']')) return true;
+            if (!consume(',')) return false;
+            skip_whitespace();
+          }
+        }
+        case 't':
+          if (input_.substr(position_, 4) != "true") return false;
+          position_ += 4;
+          return true;
+        case 'f':
+          if (input_.substr(position_, 5) != "false") return false;
+          position_ += 5;
+          return true;
+        case 'n':
+          if (input_.substr(position_, 4) != "null") return false;
+          position_ += 4;
+          return true;
+        default: return parse_number();
+      }
+    }
+
+    bool parse_object(std::size_t depth, Request* request) {
+      if (depth > max_depth || !consume('{')) return false;
+      std::vector<std::string> keys;
+      skip_whitespace();
+      if (consume('}')) return true;
+      for (;;) {
+        std::string key;
+        if (!parse_string(key)) return false;
+        for (const auto& previous : keys) {
+          if (previous == key) return false;
+        }
+        keys.push_back(key);
+        skip_whitespace();
+        if (!consume(':')) return false;
+        skip_whitespace();
+
+        std::optional<std::string>* target = nullptr;
+        if (request != nullptr) {
+          if (key == "op") target = &request->op;
+          else if (key == "token") target = &request->token;
+          else if (key == "id") target = &request->id;
+        }
+        if (target != nullptr) {
+          target->emplace();
+          if (!parse_string(**target)) return false;
+        } else if (!parse_value(depth + 1)) {
+          return false;
+        }
+        skip_whitespace();
+        if (consume('}')) return true;
+        if (!consume(',')) return false;
+        skip_whitespace();
+      }
+    }
+
+    std::string_view input_;
+    std::size_t position_{0};
+  };
+
+  static std::string quote_json(std::string_view value) {
+    std::string output;
+    output.reserve(value.size() + 2);
+    output.push_back('"');
+    constexpr char hex[] = "0123456789abcdef";
+    for (const unsigned char byte : value) {
+      switch (byte) {
+        case '"': output += R"(\")"; break;
+        case '\\': output += R"(\\)"; break;
+        case '\b': output += R"(\b)"; break;
+        case '\f': output += R"(\f)"; break;
+        case '\n': output += R"(\n)"; break;
+        case '\r': output += R"(\r)"; break;
+        case '\t': output += R"(\t)"; break;
+        default:
+          if (byte < 0x20) {
+            output += "\\u00";
+            output.push_back(hex[byte >> 4]);
+            output.push_back(hex[byte & 0xf]);
+          } else {
+            output.push_back(static_cast<char>(byte));
+          }
+      }
+    }
+    output.push_back('"');
+    return output;
+  }
+
+  struct Client {
+    TokenBucket bucket;
+    std::shared_ptr<Send> sender;
+    bool authenticated;
+  };
+
+  EngineConfig config_;
+  std::mutex mutex_;
+  std::unordered_map<ClientId, Client> clients_;
+};
+} // namespace central

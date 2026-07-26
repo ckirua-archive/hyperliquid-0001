@@ -1,0 +1,94 @@
+#pragma once
+
+#include "hyperliquid.hpp"
+
+#include <boost/asio/io_context.hpp>
+#include <boost/asio/ssl/context.hpp>
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <string_view>
+
+namespace hyperliquid {
+
+// The two first-party websocket endpoints.  Callers can provide a custom
+// endpoint when routing through a proxy or a private deployment.
+enum class HyperliquidNetwork { mainnet, testnet };
+
+struct WebSocketEndpoint {
+  std::string host{"api.hyperliquid.xyz"};
+  std::string port{"443"};
+  std::string target{"/ws"};
+};
+
+[[nodiscard]] WebSocketEndpoint websocket_endpoint(HyperliquidNetwork network);
+
+struct WebSocketConfig {
+  WebSocketEndpoint endpoint{};
+  // A zero value is normalized to one by the gateway.  This keeps the bound
+  // meaningful even when configuration originates from an unchecked source.
+  std::size_t max_pending_requests{128};
+  std::uint64_t first_request_id{1};
+};
+
+// Builds the documented Hyperliquid post envelope.  payload is injected raw
+// JSON (the caller owns its validation and signing); signature is carried as
+// an opaque, escaped string.  No acceptance is inferred from this function.
+[[nodiscard]] std::string make_post_envelope(std::uint64_t id,
+                                             std::string_view payload,
+                                             std::string_view signature);
+
+enum class WebSocketResponseStatus {
+  delivered,
+  unknown_id,
+  duplicate_id,
+  malformed,
+};
+
+struct WebSocketResponseHandling {
+  WebSocketResponseStatus status{WebSocketResponseStatus::malformed};
+  std::uint64_t id{0};
+  SubmitResult result{};
+};
+
+// SSL websocket gateway for asynchronous Hyperliquid post requests.  The
+// io_context must outlive this object.  The default constructor owns a TLS
+// context; the overload taking a context lets an application inject trust and
+// certificate policy.  submit() only queues a request: acceptance is reported
+// through its callback after a correlated response is received.
+class HyperliquidWebSocketGateway final : public ExchangeGateway {
+ public:
+  explicit HyperliquidWebSocketGateway(boost::asio::io_context& io,
+                                       WebSocketConfig config = {});
+  HyperliquidWebSocketGateway(boost::asio::io_context& io,
+                              boost::asio::ssl::context& tls_context,
+                              WebSocketConfig config = {});
+  ~HyperliquidWebSocketGateway() override;
+
+  HyperliquidWebSocketGateway(const HyperliquidWebSocketGateway&) = delete;
+  HyperliquidWebSocketGateway& operator=(const HyperliquidWebSocketGateway&) = delete;
+
+  void submit(std::string payload, std::string signature,
+              SubmitCallback callback) override;
+
+  // Starts connection establishment if it is not already open or in flight.
+  void connect();
+  void close();
+
+  // Exposed for deterministic tests and adapters that own their read loop.
+  // A response is definitive only when its id is pending; unknown and repeated
+  // ids are returned explicitly and never invoke an unrelated callback.
+  [[nodiscard]] WebSocketResponseHandling handle_response(std::string_view text);
+  [[nodiscard]] std::size_t pending_size() const noexcept;
+  [[nodiscard]] const WebSocketConfig& config() const noexcept;
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
+using WebSocketGateway = HyperliquidWebSocketGateway;
+
+}  // namespace hyperliquid

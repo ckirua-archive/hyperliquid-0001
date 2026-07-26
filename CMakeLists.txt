@@ -1,0 +1,91 @@
+cmake_minimum_required(VERSION 3.28)
+project(hyperliquid_central_engine LANGUAGES CXX)
+
+set(CMAKE_CXX_EXTENSIONS OFF)
+if("cxx_std_26" IN_LIST CMAKE_CXX_COMPILE_FEATURES)
+  set(CMAKE_CXX_STANDARD 26)
+else()
+  message(WARNING "Compiler does not expose C++26 yet; using C++23-compatible implementation")
+  set(CMAKE_CXX_STANDARD 23)
+endif()
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+find_package(Boost 1.74 REQUIRED COMPONENTS system)
+find_package(OpenSSL REQUIRED)
+find_package(Threads REQUIRED)
+find_package(nlohmann_json CONFIG REQUIRED)
+find_package(msgpack-cxx CONFIG REQUIRED)
+
+# libsecp256k1 does not provide a CMake package on all supported platforms.
+# Prefer its pkg-config metadata, while retaining a direct header/library
+# lookup for installations that only provide the development files.
+find_package(PkgConfig QUIET)
+if(PkgConfig_FOUND)
+  pkg_check_modules(SECP256K1_PC QUIET IMPORTED_TARGET libsecp256k1)
+endif()
+if(TARGET PkgConfig::SECP256K1_PC)
+  set(HYPERLIQUID_SECP256K1_TARGET PkgConfig::SECP256K1_PC)
+else()
+  find_path(SECP256K1_INCLUDE_DIR NAMES secp256k1.h)
+  find_library(SECP256K1_LIBRARY NAMES secp256k1)
+  if(NOT SECP256K1_INCLUDE_DIR OR NOT SECP256K1_LIBRARY)
+    message(FATAL_ERROR
+      "libsecp256k1 is required to build the Hyperliquid signer; "
+      "install its headers and library or set SECP256K1_INCLUDE_DIR and "
+      "SECP256K1_LIBRARY.")
+  endif()
+  add_library(hyperliquid-secp256k1 UNKNOWN IMPORTED)
+  set_target_properties(hyperliquid-secp256k1 PROPERTIES
+    IMPORTED_LOCATION "${SECP256K1_LIBRARY}"
+    INTERFACE_INCLUDE_DIRECTORIES "${SECP256K1_INCLUDE_DIR}")
+  set(HYPERLIQUID_SECP256K1_TARGET hyperliquid-secp256k1)
+endif()
+
+add_library(engine INTERFACE)
+target_include_directories(engine INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(engine INTERFACE Boost::system Threads::Threads)
+target_compile_options(engine INTERFACE -Wall -Wextra -Wpedantic -Wconversion)
+add_library(hyperliquid STATIC
+  src/hyperliquid.cpp
+  src/hyperliquid_http.cpp
+  src/hyperliquid_ws.cpp
+  src/account_state.cpp
+  src/runtime.cpp
+  src/command_router.cpp
+  src/client_queries.cpp
+  src/signed_action.cpp
+  src/evm_signer.cpp
+  src/action_hash.cpp
+)
+target_include_directories(hyperliquid PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_options(hyperliquid PRIVATE -Wall -Wextra -Wpedantic -Wconversion)
+target_link_libraries(hyperliquid PUBLIC
+  Boost::system Threads::Threads OpenSSL::SSL OpenSSL::Crypto
+  nlohmann_json::nlohmann_json msgpack-cxx ${HYPERLIQUID_SECP256K1_TARGET})
+add_executable(central-engine src/main.cpp)
+target_link_libraries(central-engine PRIVATE engine hyperliquid)
+
+include(CTest)
+if(BUILD_TESTING)
+  add_executable(production-contracts tests/production_contracts.cpp)
+  target_link_libraries(production-contracts PRIVATE engine hyperliquid)
+  add_test(NAME production-contracts COMMAND production-contracts)
+  add_executable(engine-smoke tests/smoke.cpp)
+  target_link_libraries(engine-smoke PRIVATE engine)
+  add_test(NAME engine-smoke COMMAND engine-smoke)
+  add_executable(command-contracts tests/command_contracts.cpp)
+  target_link_libraries(command-contracts PRIVATE engine hyperliquid)
+  add_test(NAME command-contracts COMMAND command-contracts)
+  add_executable(action-hash-contracts tests/action_hash_contracts.cpp)
+  target_link_libraries(action-hash-contracts PRIVATE engine hyperliquid)
+  add_test(NAME action-hash-contracts COMMAND action-hash-contracts)
+  add_executable(evm-signer-contracts tests/evm_signer_contracts.cpp)
+  target_link_libraries(evm-signer-contracts PRIVATE engine hyperliquid)
+  add_test(NAME evm-signer-contracts COMMAND evm-signer-contracts)
+  add_executable(live-order-gate-contracts tests/live_order_gate_contracts.cpp)
+  target_link_libraries(live-order-gate-contracts PRIVATE engine hyperliquid)
+  add_test(NAME live-order-gate-contracts COMMAND live-order-gate-contracts)
+  add_executable(guarded-signer-contracts tests/guarded_signer_contracts.cpp)
+  target_link_libraries(guarded-signer-contracts PRIVATE engine hyperliquid)
+  add_test(NAME guarded-signer-contracts COMMAND guarded-signer-contracts)
+endif()
