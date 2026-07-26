@@ -116,9 +116,23 @@ target_link_libraries(hyperliquid PUBLIC
   nlohmann_json::nlohmann_json msgpack-cxx ${HYPERLIQUID_SECP256K1_TARGET})
 add_executable(central-engine src/main.cpp)
 target_link_libraries(central-engine PRIVATE engine hyperliquid)
+add_executable(engine-benchmark benchmarks/engine_benchmark.cpp)
+target_compile_options(engine-benchmark PRIVATE
+  $<$<CONFIG:Release>:-O3>)
+target_link_libraries(engine-benchmark PRIVATE engine)
+
+add_executable(concurrency-stress tests/concurrency_stress.cpp)
+target_link_libraries(concurrency-stress PRIVATE engine hyperliquid)
+add_executable(reentrancy-shutdown-contracts
+  tests/reentrancy_shutdown_contracts.cpp)
+target_link_libraries(reentrancy-shutdown-contracts PRIVATE engine hyperliquid)
 
 include(CTest)
 if(BUILD_TESTING)
+  add_test(NAME engine-benchmark COMMAND engine-benchmark)
+  add_test(NAME concurrency-stress COMMAND concurrency-stress)
+  add_test(NAME reentrancy-shutdown-contracts
+           COMMAND reentrancy-shutdown-contracts)
   add_executable(production-contracts tests/production_contracts.cpp)
   target_link_libraries(production-contracts PRIVATE engine hyperliquid)
   add_test(NAME production-contracts COMMAND production-contracts)
