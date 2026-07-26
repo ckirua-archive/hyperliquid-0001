@@ -1,5 +1,8 @@
 #include "engine.hpp"
 
+#include <atomic>
+#include <cstdlib>
+#include <new>
 #include <algorithm>
 #include <charconv>
 #include <chrono>
@@ -11,6 +14,21 @@
 #include <string_view>
 #include <system_error>
 #include <vector>
+
+namespace {
+std::atomic<std::size_t> g_allocations{0};
+}
+
+void* operator new(std::size_t size) {
+  if (void* memory = std::malloc(size == 0U ? 1U : size)) {
+    g_allocations.fetch_add(1U, std::memory_order_relaxed);
+    return memory;
+  }
+  throw std::bad_alloc{};
+}
+
+void operator delete(void* memory) noexcept { std::free(memory); }
+void operator delete(void* memory, std::size_t) noexcept { std::free(memory); }
 
 namespace {
 using Clock = std::chrono::steady_clock;
@@ -55,6 +73,7 @@ struct Measurement {
   std::uint64_t p50;
   std::uint64_t p95;
   std::uint64_t p99;
+  std::size_t allocations;
   bool valid;
 };
 
@@ -113,6 +132,7 @@ Measurement run_benchmark(std::size_t messages, bool use_backpressure) {
 
   completed = 0;
   expected_response = kPingResponse;
+  g_allocations.store(0U, std::memory_order_relaxed);
   const auto run_start = Clock::now();
   for (std::size_t index = 0; index < messages; ++index) {
     started = Clock::now();
@@ -130,7 +150,8 @@ Measurement run_benchmark(std::size_t messages, bool use_backpressure) {
       ? static_cast<double>(messages) / elapsed_seconds : 0.0;
   return {messages, elapsed_seconds, throughput,
           percentile(latencies, 50), percentile(latencies, 95),
-          percentile(latencies, 99), valid};
+          percentile(latencies, 99),
+          g_allocations.load(std::memory_order_relaxed), valid};
 }
 
 void print_measurement(std::string_view configuration,
@@ -143,6 +164,10 @@ void print_measurement(std::string_view configuration,
             << "latency_p50_ns=" << measurement.p50 << '\n'
             << "latency_p95_ns=" << measurement.p95 << '\n'
             << "latency_p99_ns=" << measurement.p99 << '\n'
+            << "allocations_total=" << measurement.allocations << '\n'
+            << "allocations_per_message="
+            << static_cast<double>(measurement.allocations) /
+                   static_cast<double>(measurement.messages) << '\n'
             << "valid=" << (measurement.valid ? 1 : 0) << '\n';
 }
 }  // namespace
