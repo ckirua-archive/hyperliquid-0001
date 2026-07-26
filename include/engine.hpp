@@ -12,6 +12,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <meta>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -61,10 +62,17 @@ class TokenBucket {
   Clock::time_point last_;
 };
 
-// Compile-time traits are used here as a C++26 reflection seam; replace this
-// specialization with standard reflection metadata once available.
-template <typename T> struct message_traits;
-template <> struct message_traits<std::string_view> { static constexpr std::string_view name = "text"; };
+// Reflection metadata is generated at compile time. GCC's C++26 reflection
+// implementation returns a stable display string without runtime allocation.
+template <typename T> struct message_traits {
+  static constexpr auto reflection = ^^T;
+  static constexpr std::string_view name =
+      std::meta::display_string_of(reflection);
+};
+template <> struct message_traits<std::string_view> {
+  static constexpr auto reflection = ^^std::string_view;
+  static constexpr std::string_view name = "text";
+};
 
 template <typename Send> class Engine {
  public:

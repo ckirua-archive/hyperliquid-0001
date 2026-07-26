@@ -6,6 +6,8 @@
 #include <memory>
 #include <string>
 #include <vector>
+static_assert(central::message_traits<int>::name == "int");
+static_assert(central::message_traits<std::string_view>::name == "text");
 
 int main() {
   using Sender = std::function<void(central::ClientId, std::string_view)>;
