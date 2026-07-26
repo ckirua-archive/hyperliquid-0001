@@ -5,3 +5,6 @@ CMakeFiles/
 /build-cxx26-tsan/
 /build-cxx26-asan/
 /build-cxx26-debug/
+__pycache__/
+/build-release/
+*.py[cod]

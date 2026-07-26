@@ -1,0 +1,31 @@
+[Unit]
+Description=Hyperliquid central engine
+Documentation=man:systemd.service(5)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=central-engine
+Group=central-engine
+WorkingDirectory=/var/lib/central-engine
+EnvironmentFile=/etc/central-engine/central-engine.env
+ExecStart=/usr/local/bin/central-engine 8080
+ExecStartPost=/usr/bin/curl --fail --silent --show-error --max-time 5 http://127.0.0.1:8081/ready
+Restart=on-failure
+RestartSec=5s
+TimeoutStartSec=30s
+TimeoutStopSec=30s
+KillSignal=SIGTERM
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LimitNOFILE=65536
+TasksMax=128
+MemoryMax=512M
+CPUQuota=200%
+
+[Install]
+WantedBy=multi-user.target

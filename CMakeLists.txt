@@ -132,6 +132,8 @@ target_link_libraries(reentrancy-shutdown-contracts PRIVATE engine hyperliquid)
 
 include(CTest)
 if(BUILD_TESTING)
+  # Contract tests use assertions as their executable oracle in every build.
+  add_compile_options($<$<CONFIG:Release>:-UNDEBUG>)
   add_test(NAME engine-benchmark COMMAND engine-benchmark)
   add_test(NAME concurrency-stress COMMAND concurrency-stress)
   add_test(NAME reentrancy-shutdown-contracts
