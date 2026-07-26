@@ -51,16 +51,24 @@ The current deterministic Debug suite passes 28/28 tests. No real exchange crede
 - Disconnect, reconnect, replay, snapshot update, and missing-order scenarios converge according to the protocol policy.
 
 ## Phase 7 — Client identity and idempotency
+**Status:** Complete — deterministic identity and idempotency contracts pass in Debug and sanitized builds.
 
 **Goal:** Make order correlation correct for multiple orders per client.
 
-- Replace the temporary connection-ID state key with a client-provided order/request ID.
-- Validate uniqueness and ownership of client order IDs.
-- Persist in-flight and completed request identities with bounded TTL.
-- Define behavior for retries after timeout when the exchange may already have accepted the order.
-- Correlate every client response with the original request ID.
+- Replace the temporary connection-ID state key with client-provided request and client-order IDs.
+- Require bounded, printable, nonempty `request_id` and `client_order_id` metadata on every place and cancel write; preserve read-only and dry-run behavior.
+- Validate client-order-ID uniqueness and ownership for each client, rejecting cross-client reuse.
+- Persist in-flight and completed request identities with bounded TTL; completed entries may cache only a bounded redacted response, never payloads, signatures, or private keys.
+- Define behavior for retries after timeout or uncertain upstream outcomes: cache a definitive response, and release admission on transport failure so the caller can retry with the same identity.
+- Correlate every accepted, rejected, and cached client response with the original request and client-order IDs, independently of connection ID.
 
-**Acceptance:** one client can submit concurrent orders and cancels without state collisions or cross-request responses.
+**Acceptance:**
+- Place and cancel commands require both `request_id` and `client_order_id`; missing or invalid metadata produces stable validation errors, while duplicate and unknown fields remain rejected.
+- A single client can submit concurrent orders and cancels without state collisions or cross-request responses; request deduplication is keyed by `(client_id, request_id)`, and duplicate in-flight requests return `duplicate_request`.
+- Client-order identity is reserved before signing, enforces ownership and uniqueness per `(client_id, client_order_id)`, and reserves, completes, or releases exactly once on every success and failure path.
+- Completed request identities retain a bounded TTL and optional bounded redacted response for deterministic replay; identity state never stores signed payloads, signatures, private keys, or request bodies.
+- Definitive upstream responses complete and cache the request for retries, including accepted and rejected action outcomes; transport failures release the identity so a retry with the same IDs is admitted.
+- Accepted, rejected, and cached action-completion JSON includes both `request_id` and `client_order_id`, and successful order state is correlated using the supplied client-order ID rather than the connection ID.
 
 ## Phase 8 — Failure and shutdown semantics
 

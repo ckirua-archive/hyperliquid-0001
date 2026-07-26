@@ -6,8 +6,8 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <optional>
 #include <unordered_map>
-
 namespace hyperliquid {
 
 // Only identifiers are retained. In particular, a signed request payload is
@@ -58,9 +58,20 @@ class RequestDeduplicator final {
                                      std::string_view request_id);
 
   // Marks an in-flight key as completed. Completion starts the TTL. Unknown
-  // keys and already-completed keys are harmless no-ops.
+  // keys and already-completed keys are harmless no-ops. The response
+  // overload caches only bounded response JSON.
   void complete(const RequestKey& key);
+  void complete(const RequestKey& key, std::string response);
   void complete(std::uint64_t client_id, std::string_view request_id);
+  void complete(std::uint64_t client_id, std::string_view request_id,
+                std::string response);
+
+  // Returns a bounded completed response while its completion marker is
+  // alive. A missing response, in-flight key, or expired marker returns nullopt.
+  [[nodiscard]] std::optional<std::string> cached_response(
+      const RequestKey& key) const;
+  [[nodiscard]] std::optional<std::string> cached_response(
+      std::uint64_t client_id, std::string_view request_id) const;
 
   // Releases an in-flight key without retaining a completed marker. Unknown
   // keys and already-expired keys are harmless no-ops.
@@ -70,20 +81,24 @@ class RequestDeduplicator final {
   // Removes completed markers whose TTL has elapsed and returns the number
   // removed. In-flight reservations are never expired implicitly.
   [[nodiscard]] std::size_t purge_expired();
-
   [[nodiscard]] std::size_t size() const;
-  [[nodiscard]] std::size_t max_entries() const noexcept { return config_.max_entries; }
-  [[nodiscard]] Duration ttl() const noexcept { return config_.ttl; }
+  [[nodiscard]] std::size_t max_entries() const noexcept;
 
  private:
+  static constexpr std::size_t kMaxCachedResponseBytes{4096};
+
   struct Entry {
     bool completed{false};
     Clock::time_point completed_at{};
+    std::optional<std::string> response;
   };
 
   using Entries = std::unordered_map<RequestKey, Entry, RequestKeyHash>;
 
-  [[nodiscard]] bool expired(const Entry& entry, Clock::time_point now) const noexcept;
+  void complete_impl(const RequestKey& key,
+                     std::optional<std::string> response);
+  [[nodiscard]] bool expired(const Entry& entry,
+                             Clock::time_point now) const noexcept;
   std::size_t purge_expired_unlocked(Clock::time_point now) noexcept;
 
   Config config_;

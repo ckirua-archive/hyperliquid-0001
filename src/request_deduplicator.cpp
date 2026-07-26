@@ -74,7 +74,8 @@ Reservation RequestDeduplicator::reserve(std::uint64_t client_id,
   return reserve(RequestKey{client_id, std::string(request_id)});
 }
 
-void RequestDeduplicator::complete(const RequestKey& key) {
+void RequestDeduplicator::complete_impl(
+    const RequestKey& key, std::optional<std::string> response) {
   const Clock::time_point now = Clock::now();
   std::lock_guard lock(mutex_);
   purge_expired_unlocked(now);
@@ -83,11 +84,47 @@ void RequestDeduplicator::complete(const RequestKey& key) {
   if (iterator == entries_.end() || iterator->second.completed) return;
   iterator->second.completed = true;
   iterator->second.completed_at = now;
+  if (response.has_value() &&
+      response->size() <= kMaxCachedResponseBytes) {
+    iterator->second.response = std::move(*response);
+  }
+}
+
+void RequestDeduplicator::complete(const RequestKey& key) {
+  complete_impl(key, std::nullopt);
+}
+
+void RequestDeduplicator::complete(const RequestKey& key,
+                                   std::string response) {
+  complete_impl(key, std::move(response));
 }
 
 void RequestDeduplicator::complete(std::uint64_t client_id,
                                    std::string_view request_id) {
   complete(RequestKey{client_id, std::string(request_id)});
+}
+
+void RequestDeduplicator::complete(std::uint64_t client_id,
+                                   std::string_view request_id,
+                                   std::string response) {
+  complete(RequestKey{client_id, std::string(request_id)}, std::move(response));
+}
+
+std::optional<std::string> RequestDeduplicator::cached_response(
+    const RequestKey& key) const {
+  const Clock::time_point now = Clock::now();
+  std::lock_guard lock(mutex_);
+  const auto iterator = entries_.find(key);
+  if (iterator == entries_.end() || expired(iterator->second, now) ||
+      !iterator->second.response.has_value()) {
+    return std::nullopt;
+  }
+  return iterator->second.response;
+}
+
+std::optional<std::string> RequestDeduplicator::cached_response(
+    std::uint64_t client_id, std::string_view request_id) const {
+  return cached_response(RequestKey{client_id, std::string(request_id)});
 }
 
 void RequestDeduplicator::release(const RequestKey& key) {
@@ -109,6 +146,9 @@ std::size_t RequestDeduplicator::purge_expired() {
 std::size_t RequestDeduplicator::size() const {
   std::lock_guard lock(mutex_);
   return entries_.size();
+}
+std::size_t RequestDeduplicator::max_entries() const noexcept {
+  return config_.max_entries;
 }
 
 }  // namespace hyperliquid

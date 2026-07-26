@@ -8,6 +8,8 @@
 #include "evm_signer.hpp"
 #include "signed_action.hpp"
 #include "runtime.hpp"
+#include "request_deduplicator.hpp"
+#include "client_order_registry.hpp"
 #include <span>
 #include "health.hpp"
 #include <boost/asio.hpp>
@@ -155,7 +157,7 @@ std::string json_string_value(std::string_view value) {
 void append_private_fields(std::string& result, std::string_view request) {
   constexpr std::string_view fields[] = {
       "asset", "is_buy", "price", "size", "reduce_only", "time_in_force",
-      "order_id"};
+      "order_id", "request_id", "client_order_id"};
   for (const std::string_view field : fields) {
     const auto value = json_member(request, field);
     if (!value.has_value()) continue;
@@ -166,14 +168,88 @@ void append_private_fields(std::string& result, std::string_view request) {
   }
 }
 
+void append_identity_fields(std::string& result, std::string_view request) {
+  for (const std::string_view field : {"request_id", "client_order_id"}) {
+    const auto value = json_member(request, field);
+    if (!value.has_value()) continue;
+    result += ",\"";
+    result += field;
+    result += "\":";
+    result += *value;
+  }
+}
+
+std::string action_response(bool ok, std::string_view error,
+                            std::string_view request_id,
+                            std::string_view client_order_id,
+                            std::string_view field = {}) {
+  std::string response = "{\"ok\":";
+  response += ok ? "true" : "false";
+  if (!error.empty()) {
+    response += ",\"error\":\"";
+    response += error;
+    response += '"';
+  } else if (ok) {
+    response += ",\"accepted\":true";
+  }
+  if (!field.empty()) {
+    response += ",\"field\":\"";
+    response += hyperliquid::escape_json_string(field);
+    response += '"';
+  }
+  if (!request_id.empty()) {
+    response += ",\"request_id\":\"";
+    response += hyperliquid::escape_json_string(request_id);
+    response += '"';
+  }
+  if (!client_order_id.empty()) {
+    response += ",\"client_order_id\":\"";
+    response += hyperliquid::escape_json_string(client_order_id);
+    response += '"';
+  }
+  response += '}';
+  return response;
+}
+
+std::string dry_run_response(std::string_view envelope,
+                             std::string_view request_id,
+                             std::string_view client_order_id) {
+  std::string response =
+      "{\"ok\":true,\"dry_run\":true,\"request_id\":\"";
+  response += hyperliquid::escape_json_string(request_id);
+  response += "\",\"client_order_id\":\"";
+  response += hyperliquid::escape_json_string(client_order_id);
+  response += "\",\"envelope\":";
+  response += envelope;
+  response += '}';
+  return response;
+}
+
 std::string private_command(std::string_view request) {
   for (const std::string_view key : {"command", "request", "query"}) {
     const auto value = json_member(request, key);
     if (!value.has_value()) continue;
     std::size_t begin = 0;
     skip_json_space(*value, begin);
-    if (begin < value->size() && (*value)[begin] == '{')
-      return std::string(value->substr(begin));
+    if (begin < value->size() && (*value)[begin] == '{') {
+      std::string result(value->substr(begin));
+      std::size_t end = result.size();
+      while (end > 0 &&
+             (result[end - 1] == ' ' || result[end - 1] == '\t' ||
+              result[end - 1] == '\r' || result[end - 1] == '\n'))
+        --end;
+      if (end > 0 && result[end - 1] == '}') {
+
+        std::string fields;
+        append_identity_fields(fields, request);
+        if (!fields.empty()) {
+          const bool has_members = end > 2;
+          result.insert(end - 1,
+                        has_members ? fields : fields.substr(1));
+        }
+      }
+      return result;
+    }
     const std::string operation = json_string_value(*value);
     if (operation.empty()) continue;
     std::string result = "{\"op\":";
@@ -193,6 +269,39 @@ std::string private_command(std::string_view request) {
     }
   }
   return {};
+}
+std::string decorate_action_error(std::string response,
+                                  std::string_view command) {
+  const auto operation = json_member(command, "op");
+  if (!operation.has_value()) return response;
+  const std::string operation_name = json_string_value(*operation);
+  if (operation_name != "place_order" && operation_name != "cancel_order")
+    return response;
+  const auto request_id_value = json_member(command, "request_id");
+  const auto client_order_id_value = json_member(command, "client_order_id");
+  const std::string request_id =
+      request_id_value.has_value() ? json_string_value(*request_id_value) : "";
+  const std::string client_order_id =
+      client_order_id_value.has_value()
+          ? json_string_value(*client_order_id_value)
+          : "";
+  if (request_id.empty() && client_order_id.empty()) return response;
+  if (response.empty() || response.back() != '}') return response;
+  response.pop_back();
+  if (response.size() > 1) response += ',';
+  if (!request_id.empty()) {
+    response += "\"request_id\":\"";
+    response += hyperliquid::escape_json_string(request_id);
+    response += '"';
+  }
+  if (!client_order_id.empty()) {
+    if (!request_id.empty()) response += ',';
+    response += "\"client_order_id\":\"";
+    response += hyperliquid::escape_json_string(client_order_id);
+    response += '"';
+  }
+  response += '}';
+  return response;
 }
 
 }  // namespace
@@ -545,6 +654,14 @@ int main(int argc, char** argv) {
                 R"({"ok":false,"error":"unsupported_command"})"};
           }});
   auto order_state = std::make_shared<hyperliquid::OrderStateModel>();
+  auto request_deduplicator =
+      std::make_shared<hyperliquid::RequestDeduplicator>(
+          hyperliquid::RequestDeduplicator::Config{
+              4096, std::chrono::minutes{5}});
+  auto client_order_registry =
+      std::make_shared<hyperliquid::ClientOrderRegistry>(
+          hyperliquid::ClientOrderRegistry::Config{
+              4096, std::chrono::minutes{5}});
   auto reconciliation_coordinator =
       std::make_shared<hyperliquid::ReconciliationCoordinator>(
           reconciliation_info_post, *order_state);
@@ -592,7 +709,8 @@ int main(int argc, char** argv) {
   }
   auto private_async_handler =
       [router, websocket_gateway, signer, nonce_allocator, order_state,
-       configured, configured_user, signer_available, live_orders_enabled](
+       request_deduplicator, client_order_registry, configured, configured_user,
+       signer_available, live_orders_enabled](
           central::ClientId client_id, std::string_view request,
           central::EngineConfig::PrivateCompletion completion) {
         const auto respond = [&completion](std::string response) {
@@ -608,81 +726,169 @@ int main(int argc, char** argv) {
         }
         const auto routed = router->route(command);
         if (!routed.has_value()) {
-          respond(routed.error().json());
-          return;
-        }
-        if (routed->kind == hyperliquid::RoutedCommand::Kind::read_only) {
-          respond(routed->response);
-          return;
-        }
-        if (!configured) {
-          respond(R"({"ok":false,"error":"configuration_unavailable"})");
-          return;
-        }
-        if (!signer_available || !signer || !nonce_allocator) {
-          respond(R"({"ok":false,"error":"signer_unavailable"})");
+          respond(decorate_action_error(routed.error().json(), command));
           return;
         }
 
+        const bool is_place =
+            routed->kind == hyperliquid::RoutedCommand::Kind::place_order;
+        const bool is_cancel =
+            routed->kind == hyperliquid::RoutedCommand::Kind::cancel_order;
+        if (!is_place && !is_cancel) {
+          respond(routed->response);
+          return;
+        }
+        const auto& request_id = routed->request_id;
+        const auto& client_order_id = routed->client_order_id;
+        if (request_id.empty()) {
+          respond(action_response(false, "missing_field", request_id,
+                                  client_order_id, "request_id"));
+          return;
+        }
+        if (client_order_id.empty()) {
+          respond(action_response(false, "missing_field", request_id,
+                                  client_order_id, "client_order_id"));
+          return;
+        }
+        if (!configured) {
+          respond(action_response(false, "configuration_unavailable",
+                                  request_id, client_order_id));
+          return;
+        }
+        if (!signer_available || !signer || !nonce_allocator) {
+          respond(action_response(false, "signer_unavailable", request_id,
+                                  client_order_id));
+          return;
+        }
+
+        const hyperliquid::RequestKey request_key{client_id, request_id};
+        const auto request_reservation =
+            request_deduplicator->reserve(request_key);
+        if (request_reservation == hyperliquid::Reservation::in_flight) {
+          respond(action_response(false, "duplicate_request", request_id,
+                                  client_order_id));
+          return;
+        }
+        if (request_reservation == hyperliquid::Reservation::completed) {
+          if (const auto cached =
+                  request_deduplicator->cached_response(request_key);
+              cached.has_value()) {
+            respond(*cached);
+          } else {
+            respond(action_response(false, "duplicate_request", request_id,
+                                    client_order_id));
+          }
+          return;
+        }
+        if (request_reservation ==
+            hyperliquid::Reservation::capacity_exhausted) {
+          respond(action_response(false, "capacity_exhausted", request_id,
+                                  client_order_id));
+          return;
+        }
+
+        const auto order_reservation =
+            client_order_registry->reserve(client_id, client_order_id);
+        if (order_reservation ==
+            hyperliquid::ClientOrderRegistry::Reservation::capacity_exhausted) {
+          request_deduplicator->release(request_key);
+          respond(action_response(false, "capacity_exhausted", request_id,
+                                  client_order_id));
+          return;
+        }
+        if (order_reservation ==
+            hyperliquid::ClientOrderRegistry::Reservation::invalid_identifier) {
+          request_deduplicator->release(request_key);
+          respond(action_response(false, "invalid_field", request_id,
+                                  client_order_id, "client_order_id"));
+          return;
+        }
+        if (order_reservation ==
+            hyperliquid::ClientOrderRegistry::Reservation::ownership_conflict) {
+          request_deduplicator->release(request_key);
+          respond(action_response(false, "ownership_conflict", request_id,
+                                  client_order_id));
+          return;
+        }
+        if (order_reservation ==
+                hyperliquid::ClientOrderRegistry::Reservation::in_flight ||
+            order_reservation ==
+                hyperliquid::ClientOrderRegistry::Reservation::completed) {
+          request_deduplicator->release(request_key);
+          respond(action_response(false, "duplicate_client_order_id",
+                                  request_id, client_order_id));
+          return;
+        }
+
+        auto completion_holder =
+            std::make_shared<central::EngineConfig::PrivateCompletion>(
+                std::move(completion));
+        const auto fail = [completion_holder, request_deduplicator,
+                           client_order_registry, request_key, client_id,
+                           client_order_id](std::string response) {
+          request_deduplicator->release(request_key);
+          client_order_registry->release(client_id, client_order_id);
+          (*completion_holder)(std::move(response));
+        };
+
         std::string action_payload;
-        if (routed->kind == hyperliquid::RoutedCommand::Kind::place_order) {
+        if (is_place) {
           const auto* order = routed->order();
           if (order == nullptr ||
               hyperliquid::order_payload(*order, action_payload).has_value()) {
-            respond(R"({"ok":false,"error":"invalid_action"})");
-            return;
-          }
-        } else if (routed->kind ==
-                   hyperliquid::RoutedCommand::Kind::cancel_order) {
-          const auto* cancel = routed->cancel();
-          if (cancel == nullptr ||
-              hyperliquid::cancel_payload(*cancel, action_payload).has_value()) {
-            respond(R"({"ok":false,"error":"invalid_action"})");
+            fail(action_response(false, "invalid_action", request_id,
+                                 client_order_id));
             return;
           }
         } else {
-          respond(routed->response);
-          return;
+          const auto* cancel = routed->cancel();
+          if (cancel == nullptr ||
+              hyperliquid::cancel_payload(*cancel, action_payload).has_value()) {
+            fail(action_response(false, "invalid_action", request_id,
+                                 client_order_id));
+            return;
+          }
         }
 
         try {
           hyperliquid::SignedActionBuilder builder(*nonce_allocator, *signer);
           auto signed_action = builder.build(action_payload);
           if (!signed_action.has_value()) {
+            std::string error = "signing_failed";
             switch (signed_action.error().code) {
               case hyperliquid::SignedActionErrorCode::nonce_allocator_unavailable:
-                respond(R"({"ok":false,"error":"nonce_allocator_unavailable"})");
-                return;
+                error = "nonce_allocator_unavailable";
+                break;
               case hyperliquid::SignedActionErrorCode::signer_unavailable:
-                respond(R"({"ok":false,"error":"signer_unavailable"})");
-                return;
+                error = "signer_unavailable";
+                break;
               default:
-                respond(R"({"ok":false,"error":"signing_failed"})");
-                return;
+                break;
             }
+            fail(action_response(false, error, request_id, client_order_id));
+            return;
           }
           if (!live_orders_enabled) {
-            std::string response =
-                R"({"ok":true,"dry_run":true,"envelope":)";
-            response += signed_action->serialize_http();
-            response += '}';
-            respond(std::move(response));
+            const std::string response = dry_run_response(
+                signed_action->serialize_http(), request_id, client_order_id);
+            const std::string cached =
+                action_response(true, {}, request_id, client_order_id);
+            request_deduplicator->complete(request_key, cached);
+            client_order_registry->complete(client_id, client_order_id, cached);
+            (*completion_holder)(response);
             return;
           }
           if (!websocket_gateway) {
-            respond(R"({"ok":false,"error":"upstream_unavailable"})");
+            fail(action_response(false, "upstream_unavailable", request_id,
+                                 client_order_id));
             return;
           }
-          const bool is_cancel =
-              routed->kind == hyperliquid::RoutedCommand::Kind::cancel_order;
-          auto completion_holder =
-              std::make_shared<central::EngineConfig::PrivateCompletion>(
-                  std::move(completion));
+
           const auto* cancel_request = routed->cancel();
           hyperliquid::ReconnectPendingRequest request_metadata{
               0U,
               configured_user,
-              {},
+              client_order_id,
               (is_cancel && cancel_request != nullptr)
                   ? std::to_string(cancel_request->order_id)
                   : std::string{}};
@@ -691,40 +897,57 @@ int main(int argc, char** argv) {
                 std::string(signed_action->action_json()),
                 std::string(signed_action->signature_json()),
                 request_metadata,
-                [completion_holder, order_state, configured_user, client_id,
+                [completion_holder, request_deduplicator,
+                 client_order_registry, request_key, order_state,
+                 configured_user, client_id, request_id, client_order_id,
                  is_cancel](hyperliquid::SubmitResult result) {
+                  const bool definitive =
+                      result.ok() || !result.status.empty();
+                  std::string response;
                   if (result.ok()) {
+                    response = action_response(true, {}, request_id,
+                                               client_order_id);
                     hyperliquid::OrderEvent event{
-                        configured_user, std::to_string(client_id),
+                        configured_user, client_order_id,
                         is_cancel ? hyperliquid::OrderStatus::canceled
                                   : hyperliquid::OrderStatus::open,
-                        "runtime:" + std::to_string(client_id) +
-                            (is_cancel ? ":cancel:1" : ":placement:1")};
-                    event.sequence = 1U;
+                        "runtime:" + request_id};
+                    event.exchange_order_id = result.exchange_order_id;
+                    event.quantity = result.quantity;
+                    event.filled_quantity = result.filled_quantity;
+                    event.remaining_quantity = result.remaining_quantity;
+                    event.sequence =
+                        result.sequence != 0U ? result.sequence : 1U;
                     (void)order_state->apply_event(event);
+                  } else {
+                    response = action_response(false, "upstream_error",
+                                               request_id, client_order_id);
                   }
-                  (*completion_holder)(
-                      result.ok()
-                          ? std::string{R"({"ok":true,"accepted":true})"}
-                          : std::string{
-                                R"({"ok":false,"error":"upstream_error"})"});
+                  if (definitive) {
+                    request_deduplicator->complete(request_key, response);
+                    client_order_registry->complete(client_id, client_order_id,
+                                                    response);
+                  } else {
+                    request_deduplicator->release(request_key);
+                    client_order_registry->release(client_id, client_order_id);
+                  }
+                  (*completion_holder)(std::move(response));
                 });
           } catch (...) {
-            (*completion_holder)(R"({"ok":false,"error":"upstream_error"})");
+            fail(action_response(false, "upstream_unavailable", request_id,
+                                 client_order_id));
           }
-          return;
         } catch (...) {
-          respond(R"({"ok":false,"error":"upstream_error"})");
+          fail(action_response(false, "upstream_error", request_id,
+                               client_order_id));
         }
       };
-
-  auto backpressure = std::make_shared<central::BackpressureController>(
-      central::BackpressureConfig{100.0, 20.0, 100.0, 20.0, 1024});
-  Engine engine({.messages_per_second = 100.0,
-                 .burst = 20.0,
-                 .shared_token = client_token,
-                 .backpressure = std::move(backpressure),
-                 .private_async_handler = std::move(private_async_handler)});
+  central::EngineConfig engine_config;
+  engine_config.messages_per_second = 1000.0;
+  engine_config.burst = 100.0;
+  engine_config.shared_token = client_token;
+  engine_config.private_async_handler = private_async_handler;
+  Engine engine(engine_config);
   auto health = std::make_shared<central::HealthState>();
   auto listener = std::make_shared<Listener>(
       io, tcp::endpoint(tcp::v4(), port), engine, health);

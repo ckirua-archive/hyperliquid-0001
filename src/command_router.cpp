@@ -298,8 +298,16 @@ bool allowed_order_field(std::string_view key) {
          key == "reduce_only" || key == "time_in_force";
 }
 
+bool is_write_operation(std::string_view operation) {
+  return operation == "place_order" || operation == "cancel_order" ||
+         is_amend(operation) || is_batch_place(operation) ||
+         is_batch_cancel(operation);
+}
+
 bool allowed_field(std::string_view operation, std::string_view key) {
   if (key == "op") return true;
+  if (key == "request_id" || key == "client_order_id")
+    return is_write_operation(operation);
   if (operation == "place_order")
     return allowed_order_field(key);
   if (operation == "cancel_order")
@@ -309,6 +317,28 @@ bool allowed_field(std::string_view operation, std::string_view key) {
   if (is_batch_place(operation)) return key == "orders";
   if (is_batch_cancel(operation)) return key == "cancels";
   return false;
+}
+
+constexpr std::size_t max_identity_length = 256;
+
+std::expected<std::string, CommandError> parse_identity(const JsonValue* value,
+                                                         std::string_view key) {
+  if (value == nullptr) return std::string{};
+  if (value->type != JsonType::string)
+    return std::unexpected(error(CommandErrorCode::invalid_type,
+                                 "identity must be a string", std::string(key)));
+  if (value->string.empty() || value->string.size() > max_identity_length) {
+    return std::unexpected(error(CommandErrorCode::invalid_field,
+                                 "identity must be a bounded printable string",
+                                 std::string(key)));
+  }
+  for (const unsigned char c : value->string) {
+    if (c < 0x20U || c > 0x7eU)
+      return std::unexpected(error(CommandErrorCode::invalid_field,
+                                   "identity must be a bounded printable string",
+                                   std::string(key)));
+  }
+  return value->string;
 }
 
 std::expected<std::int64_t, CommandError> parse_asset(const JsonValue& value) {
@@ -347,7 +377,10 @@ std::expected<OrderRequest, CommandError> parse_order_value(
     return std::unexpected(error(CommandErrorCode::invalid_type,
                                  "order must be an object", "order"));
   for (const auto& entry : value.object) {
-    if (allow_operation && entry.first == "op") continue;
+    if (allow_operation &&
+        (entry.first == "op" || entry.first == "request_id" ||
+         entry.first == "client_order_id"))
+      continue;
     if (!allowed_order_field(entry.first))
       return std::unexpected(error(CommandErrorCode::invalid_field,
                                    "field is not allowed for order",
@@ -438,9 +471,24 @@ Result parse_document(std::string_view command) {
                                    "field is not allowed for command",
                                    entry.first, operation));
   }
+  std::string request_id;
+  std::string client_order_id;
+  if (is_write_operation(operation)) {
+    auto parsed_request_id = parse_identity(field(root, "request_id"), "request_id");
+    if (!parsed_request_id.has_value())
+      return std::unexpected(std::move(parsed_request_id.error()));
+    auto parsed_client_order_id =
+        parse_identity(field(root, "client_order_id"), "client_order_id");
+    if (!parsed_client_order_id.has_value())
+      return std::unexpected(std::move(parsed_client_order_id.error()));
+    request_id = std::move(*parsed_request_id);
+    client_order_id = std::move(*parsed_client_order_id);
+  }
 
   RoutedCommand result;
   result.operation = operation;
+  result.request_id = std::move(request_id);
+  result.client_order_id = std::move(client_order_id);
   if (is_read_only) {
     result.kind = RoutedCommand::Kind::read_only;
     result.request = std::monostate{};

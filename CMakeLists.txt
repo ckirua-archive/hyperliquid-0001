@@ -107,6 +107,7 @@ add_library(hyperliquid STATIC
   src/subscription_registry.cpp
   src/order_gateway_adapter.cpp
   src/reconciliation.cpp
+  src/client_order_registry.cpp
   src/health.cpp
   src/observability.cpp
 )
@@ -212,6 +213,9 @@ if(BUILD_TESTING)
   add_executable(reconciliation-contracts tests/reconciliation_contracts.cpp)
   target_link_libraries(reconciliation-contracts PRIVATE engine hyperliquid)
   add_test(NAME reconciliation-contracts COMMAND reconciliation-contracts)
+  add_executable(client-identity-contracts tests/client_identity_contracts.cpp)
+  target_link_libraries(client-identity-contracts PRIVATE engine hyperliquid)
+  add_test(NAME client-identity-contracts COMMAND client-identity-contracts)
   add_executable(backpressure-contracts tests/backpressure_contracts.cpp)
   target_link_libraries(backpressure-contracts PRIVATE engine hyperliquid)
   add_test(NAME backpressure-contracts COMMAND backpressure-contracts)

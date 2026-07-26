@@ -61,6 +61,10 @@ struct RoutedCommand {
   // For actions this is the deterministic local acknowledgement.  For a
   // read-only command this is the handler's response body, byte-for-byte.
   std::string response;
+  // Optional caller-supplied identities for write commands.  The parser
+  // validates these as bounded, printable, non-empty strings when supplied.
+  std::string request_id;
+  std::string client_order_id;
   std::string operation;
 
   [[nodiscard]] const OrderRequest* order() const noexcept;
