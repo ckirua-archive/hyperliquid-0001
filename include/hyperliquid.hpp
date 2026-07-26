@@ -60,9 +60,30 @@ enum class ErrorCode {
   callback_unavailable,
 };
 
+// Stable categories describe the failure boundary independently of the
+// legacy ErrorCode taxonomy.
+enum class FailureCategory {
+  validation,
+  signing,
+  timeout,
+  dns,
+  tcp,
+  tls,
+  websocket,
+  exchange_rejection,
+  malformed_response,
+  shutdown,
+  capacity,
+  unknown,
+};
+
+[[nodiscard]] std::string_view to_string(FailureCategory category) noexcept;
+
+
 struct Error {
   ErrorCode code;
   std::string message;
+  FailureCategory category{FailureCategory::unknown};
 };
 
 [[nodiscard]] bool operator==(const Error&, const Error&) noexcept;
@@ -129,6 +150,7 @@ struct SubmitResult {
   long double remaining_quantity{0.0L};
   // Exchange sequence number; zero means unavailable.
   std::uint64_t sequence{0};
+  FailureCategory category{FailureCategory::unknown};
 
   [[nodiscard]] bool ok() const noexcept { return accepted && !error.has_value(); }
 };

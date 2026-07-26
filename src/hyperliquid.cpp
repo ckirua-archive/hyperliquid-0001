@@ -5,8 +5,37 @@
 namespace hyperliquid {
 namespace {
 
+[[nodiscard]] FailureCategory category_for(ErrorCode code) noexcept {
+  switch (code) {
+    case ErrorCode::invalid_asset:
+    case ErrorCode::missing_price:
+    case ErrorCode::invalid_price:
+    case ErrorCode::missing_size:
+    case ErrorCode::invalid_size:
+    case ErrorCode::invalid_time_in_force:
+    case ErrorCode::invalid_order_id:
+    case ErrorCode::empty_batch:
+    case ErrorCode::invalid_batch:
+      return FailureCategory::validation;
+    case ErrorCode::signer_unavailable:
+    case ErrorCode::signing_failed:
+      return FailureCategory::signing;
+    case ErrorCode::gateway_unavailable:
+    case ErrorCode::callback_unavailable:
+      return FailureCategory::unknown;
+  }
+  return FailureCategory::unknown;
+}
+
 [[nodiscard]] Error make_error(ErrorCode code, std::string message) {
-  return Error{code, std::move(message)};
+  return Error{code, std::move(message), category_for(code)};
+}
+
+[[nodiscard]] SubmitResult submit_failure(std::optional<Error> error) {
+  SubmitResult result;
+  result.error = std::move(error);
+  if (result.error.has_value()) result.category = result.error->category;
+  return result;
 }
 
 // Hyperliquid requires decimal quantities and prices in string form.  Deliberately
@@ -41,6 +70,24 @@ namespace {
 }
 
 }  // namespace
+
+std::string_view to_string(FailureCategory category) noexcept {
+  switch (category) {
+    case FailureCategory::validation: return "validation";
+    case FailureCategory::signing: return "signing";
+    case FailureCategory::timeout: return "timeout";
+    case FailureCategory::dns: return "dns";
+    case FailureCategory::tcp: return "tcp";
+    case FailureCategory::tls: return "tls";
+    case FailureCategory::websocket: return "websocket";
+    case FailureCategory::exchange_rejection: return "exchange_rejection";
+    case FailureCategory::malformed_response: return "malformed_response";
+    case FailureCategory::shutdown: return "shutdown";
+    case FailureCategory::capacity: return "capacity";
+    case FailureCategory::unknown: return "unknown";
+  }
+  return "unknown";
+}
 
 bool operator==(const Error& left, const Error& right) noexcept {
   return left.code == right.code && left.message == right.message;
@@ -265,7 +312,7 @@ void PrivateActionBoundary::submit_order(const OrderRequest& request,
                                          SubmitCallback callback) const {
   std::string payload;
   if (const auto error = order_payload(request, payload); error.has_value()) {
-    if (callback) callback(SubmitResult{false, error});
+    if (callback) callback(submit_failure(error));
     return;
   }
   submit_payload(std::move(payload), std::move(callback));
@@ -275,7 +322,7 @@ void PrivateActionBoundary::submit_cancel(const CancelRequest& request,
                                           SubmitCallback callback) const {
   std::string payload;
   if (const auto error = cancel_payload(request, payload); error.has_value()) {
-    if (callback) callback(SubmitResult{false, error});
+    if (callback) callback(submit_failure(error));
     return;
   }
   submit_payload(std::move(payload), std::move(callback));
@@ -285,27 +332,25 @@ void PrivateActionBoundary::submit_payload(std::string payload,
                                            SubmitCallback callback) const {
   if (!callback) return;
   if (signer_ == nullptr) {
-    callback(SubmitResult{false,
-                          make_error(ErrorCode::signer_unavailable,
-                                     "a signer is required")});
+    callback(submit_failure(make_error(ErrorCode::signer_unavailable,
+                                       "a signer is required")));
     return;
   }
   if (gateway_ == nullptr) {
-    callback(SubmitResult{false,
-                          make_error(ErrorCode::gateway_unavailable,
-                                     "an exchange gateway is required")});
+    callback(submit_failure(make_error(ErrorCode::gateway_unavailable,
+                                       "an exchange gateway is required")));
     return;
   }
 
   SignResult signed_payload = signer_->sign(payload);
   if (signed_payload.error.has_value()) {
-    callback(SubmitResult{false, std::move(signed_payload.error)});
+    signed_payload.error->category = FailureCategory::signing;
+    callback(submit_failure(std::move(signed_payload.error)));
     return;
   }
   if (signed_payload.signature.empty()) {
-    callback(SubmitResult{false,
-                          make_error(ErrorCode::signing_failed,
-                                     "signer returned an empty signature")});
+    callback(submit_failure(make_error(ErrorCode::signing_failed,
+                                       "signer returned an empty signature")));
     return;
   }
 

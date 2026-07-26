@@ -52,6 +52,8 @@ struct WebSocketConfig {
   std::chrono::milliseconds reconnect_initial_backoff{100};
   std::chrono::milliseconds reconnect_max_backoff{5000};
   ReconnectReconciler reconnect_reconciler{};
+  // Each accepted request receives an independent deadline.
+  std::chrono::milliseconds request_timeout{std::chrono::seconds{30}};
 };
 
 // Builds the documented Hyperliquid post envelope.  payload is injected raw

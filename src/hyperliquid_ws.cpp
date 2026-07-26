@@ -34,8 +34,17 @@ namespace websocket = beast::websocket;
 using tcp = asio::ip::tcp;
 using WsStream = websocket::stream<asio::ssl::stream<tcp::socket>>;
 
-[[nodiscard]] Error transport_error(std::string message) {
-  return Error{ErrorCode::gateway_unavailable, std::move(message)};
+[[nodiscard]] Error transport_error(FailureCategory category,
+                                     std::string message) {
+  return Error{ErrorCode::gateway_unavailable, std::move(message), category};
+}
+
+[[nodiscard]] SubmitResult failure_result(FailureCategory category,
+                                           std::string message) {
+  SubmitResult result;
+  result.error = transport_error(category, std::move(message));
+  result.category = category;
+  return result;
 }
 
 constexpr std::size_t kMaxResponseStringLength = 256U;
@@ -287,6 +296,7 @@ struct HyperliquidWebSocketGateway::Impl {
     SubmitCallback callback;
     std::shared_ptr<std::string> message;
     ReconnectPendingRequest metadata;
+    std::shared_ptr<asio::steady_timer> deadline;
   };
 
   struct Lifetime {
@@ -337,6 +347,9 @@ struct HyperliquidWebSocketGateway::Impl {
 
   void normalize() {
     if (config.max_pending_requests == 0U) config.max_pending_requests = 1U;
+    if (config.request_timeout <= std::chrono::milliseconds::zero()) {
+      config.request_timeout = std::chrono::milliseconds{1};
+    }
     if (config.reconnect_initial_backoff <= std::chrono::milliseconds::zero()) {
       config.reconnect_initial_backoff = std::chrono::milliseconds{1};
     }
@@ -367,8 +380,9 @@ struct HyperliquidWebSocketGateway::Impl {
     }
   }
 
-  void invoke_failure(SubmitCallback callback, std::string message) {
-    if (callback) callback(SubmitResult{false, transport_error(std::move(message))});
+  void invoke_failure(SubmitCallback callback, FailureCategory category,
+                      std::string message) {
+    if (callback) callback(failure_result(category, std::move(message)));
   }
 
   void clear_transport() {
@@ -385,23 +399,48 @@ struct HyperliquidWebSocketGateway::Impl {
     write_queue.clear();
   }
 
-  void fail_pending(std::string message) {
+  void fail_pending(FailureCategory category, std::string message) {
     write_queue.clear();
-    std::vector<SubmitCallback> callbacks;
+    std::vector<std::pair<SubmitCallback, std::shared_ptr<asio::steady_timer>>>
+        callbacks;
     callbacks.reserve(pending.size());
-    for (auto& entry : pending) callbacks.push_back(std::move(entry.second.callback));
+    for (auto& entry : pending) {
+      if (entry.second.deadline) entry.second.deadline->cancel();
+      callbacks.emplace_back(std::move(entry.second.callback),
+                             std::move(entry.second.deadline));
+      remember_completed(entry.first);
+    }
     pending.clear();
-    for (auto& callback : callbacks) invoke_failure(std::move(callback), message);
+    for (auto& callback : callbacks) {
+      invoke_failure(std::move(callback.first), category, message);
+    }
   }
 
-  void on_transport_failure(std::string message) {
+  void timeout_pending(std::uint64_t id) {
+    const auto found = pending.find(id);
+    if (found == pending.end()) return;
+    SubmitCallback callback = std::move(found->second.callback);
+    if (found->second.deadline) found->second.deadline->cancel();
+    pending.erase(found);
+    write_queue.erase(std::remove(write_queue.begin(), write_queue.end(), id),
+                      write_queue.end());
+    remember_completed(id);
+    if (pending.empty() && reconnect_scheduled) {
+      reconnect_timer.cancel();
+      reconnect_scheduled = false;
+    }
+    invoke_failure(std::move(callback), FailureCategory::timeout,
+                   "websocket request timeout");
+  }
+
+  void on_transport_failure(FailureCategory category, std::string message) {
     if (closed || state == State::closing) return;
     clear_transport();
     state = State::idle;
     reconnect_scheduled = false;
     if (!config.automatic_reconnect || pending.empty() ||
         reconnect_attempts >= config.max_reconnect_attempts) {
-      fail_pending(std::move(message));
+      fail_pending(category, std::move(message));
       return;
     }
 
@@ -438,7 +477,8 @@ struct HyperliquidWebSocketGateway::Impl {
       if (!lifetime_guard->alive.load(std::memory_order_acquire)) return;
       if (generation != transport_generation || closed) return;
       if (error) {
-        on_transport_failure("websocket read failed: " + error.message());
+        on_transport_failure(FailureCategory::websocket,
+                             "websocket read failed: " + error.message());
         return;
       }
       const std::string text = beast::buffers_to_string(read_buffer.data());
@@ -466,7 +506,8 @@ struct HyperliquidWebSocketGateway::Impl {
         if (generation != transport_generation || closed) return;
         write_active = false;
         if (error) {
-          on_transport_failure("websocket write failed: " + error.message());
+          on_transport_failure(FailureCategory::websocket,
+                               "websocket write failed: " + error.message());
           return;
         }
         start_write();
@@ -525,7 +566,8 @@ struct HyperliquidWebSocketGateway::Impl {
       if (!lifetime_guard->alive.load(std::memory_order_acquire)) return;
       if (generation != transport_generation || closed) return;
       if (error) {
-        on_transport_failure("websocket resolve failed: " + error.message());
+        on_transport_failure(FailureCategory::dns,
+                             "websocket resolve failed: " + error.message());
         return;
       }
       ws = std::make_unique<WsStream>(io, *tls);
@@ -537,12 +579,14 @@ struct HyperliquidWebSocketGateway::Impl {
         if (!lifetime_guard->alive.load(std::memory_order_acquire)) return;
         if (generation != transport_generation || closed) return;
         if (connect_error) {
-          on_transport_failure("websocket connect failed: " + connect_error.message());
+          on_transport_failure(FailureCategory::tcp,
+                               "websocket connect failed: " + connect_error.message());
           return;
         }
         if (SSL_set_tlsext_host_name(ws->next_layer().native_handle(),
                                      config.endpoint.host.c_str()) != 1) {
-          on_transport_failure("websocket TLS server-name setup failed");
+          on_transport_failure(FailureCategory::tls,
+                               "websocket TLS server-name setup failed");
           return;
         }
         state = State::tls_handshake;
@@ -552,8 +596,9 @@ struct HyperliquidWebSocketGateway::Impl {
               if (!lifetime_guard->alive.load(std::memory_order_acquire)) return;
               if (generation != transport_generation || closed) return;
               if (tls_error) {
-                on_transport_failure("websocket TLS handshake failed: " +
-                                     tls_error.message());
+                on_transport_failure(FailureCategory::tls,
+                                     "websocket TLS handshake failed: " +
+                                         tls_error.message());
                 return;
               }
               ws->set_option(websocket::stream_base::timeout::suggested(
@@ -565,8 +610,9 @@ struct HyperliquidWebSocketGateway::Impl {
                     if (!lifetime_guard->alive.load(std::memory_order_acquire)) return;
                     if (generation != transport_generation || closed) return;
                     if (ws_error) {
-                      on_transport_failure("websocket handshake failed: " +
-                                           ws_error.message());
+                      on_transport_failure(FailureCategory::websocket,
+                                           "websocket handshake failed: " +
+                                               ws_error.message());
                       return;
                     }
                     on_open();
@@ -611,7 +657,13 @@ struct HyperliquidWebSocketGateway::Impl {
   WebSocketResponseHandling handle_response(std::string_view text) {
     WebSocketResponseHandling handling;
     const auto response_id = json_number_member(text, "id");
-    if (!response_id.has_value()) return handling;
+    if (!response_id.has_value()) {
+      handling.result.error =
+          transport_error(FailureCategory::malformed_response,
+                          "malformed websocket response");
+      handling.result.category = FailureCategory::malformed_response;
+      return handling;
+    }
     handling.id = *response_id;
     const auto found = pending.find(*response_id);
     if (found == pending.end()) {
@@ -622,6 +674,7 @@ struct HyperliquidWebSocketGateway::Impl {
     }
 
     SubmitCallback callback = std::move(found->second.callback);
+    if (found->second.deadline) found->second.deadline->cancel();
     pending.erase(found);
     remember_completed(*response_id);
 
@@ -671,9 +724,13 @@ struct HyperliquidWebSocketGateway::Impl {
       result.error.reset();
     } else if (failed) {
       if (!status.has_value()) result.status = "rejected";
-      result.error = transport_error("Hyperliquid rejected post request");
+      result.category = FailureCategory::exchange_rejection;
+      result.error = transport_error(FailureCategory::exchange_rejection,
+                                     "Hyperliquid rejected post request");
     } else {
-      result.error = transport_error("unrecognized Hyperliquid post response");
+      result.category = FailureCategory::malformed_response;
+      result.error = transport_error(FailureCategory::malformed_response,
+                                     "unrecognized Hyperliquid post response");
     }
     handling.result = std::move(result);
     handling.status = WebSocketResponseStatus::delivered;
@@ -702,23 +759,35 @@ void HyperliquidWebSocketGateway::submit(
     SubmitCallback callback) {
   if (!callback) return;
   if (impl_->closed) {
-    callback(SubmitResult{false, transport_error("websocket gateway closed")});
+    callback(failure_result(FailureCategory::shutdown,
+                            "websocket gateway closed"));
     return;
   }
   if (impl_->pending.size() >= impl_->config.max_pending_requests) {
-    callback(SubmitResult{false, transport_error("pending websocket request limit reached")});
+    callback(failure_result(FailureCategory::capacity,
+                            "pending websocket request limit reached"));
     return;
   }
   const auto id = impl_->allocate_id();
   if (!id.has_value()) {
-    callback(SubmitResult{false, transport_error("websocket request id space exhausted")});
+    callback(failure_result(FailureCategory::capacity,
+                            "websocket request id space exhausted"));
     return;
   }
   metadata.id = *id;
   auto message = std::make_shared<std::string>(
       make_post_envelope(*id, payload, signature));
+  auto deadline = std::make_shared<asio::steady_timer>(impl_->io);
+  deadline->expires_after(impl_->config.request_timeout);
   impl_->pending.emplace(
-      *id, Impl::Pending{std::move(callback), std::move(message), std::move(metadata)});
+      *id, Impl::Pending{std::move(callback), std::move(message),
+                         std::move(metadata), deadline});
+  const auto lifetime_guard = impl_->lifetime;
+  deadline->async_wait([impl = impl_.get(), id = *id, lifetime_guard](
+                           boost::system::error_code error) {
+    if (error || !lifetime_guard->alive.load(std::memory_order_acquire)) return;
+    impl->timeout_pending(id);
+  });
   impl_->write_queue.push_back(*id);
   impl_->connect();
   impl_->start_write();
@@ -733,14 +802,13 @@ void HyperliquidWebSocketGateway::close() {
   impl_->reconnect_timer.cancel();
   impl_->reconnect_scheduled = false;
   impl_->clear_transport();
-  impl_->fail_pending("websocket gateway closed");
+  impl_->fail_pending(FailureCategory::shutdown, "websocket gateway closed");
 }
 
 WebSocketResponseHandling HyperliquidWebSocketGateway::handle_response(
     std::string_view text) {
   return impl_->handle_response(text);
 }
-
 WebSocketLifecycleSnapshot HyperliquidWebSocketGateway::lifecycle_snapshot() const noexcept {
   return impl_->lifecycle_snapshot();
 }

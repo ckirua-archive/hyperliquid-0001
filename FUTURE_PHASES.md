@@ -71,16 +71,21 @@ The current deterministic Debug suite passes 28/28 tests. No real exchange crede
 - Accepted, rejected, and cached action-completion JSON includes both `request_id` and `client_order_id`, and successful order state is correlated using the supplied client-order ID rather than the connection ID.
 
 ## Phase 8 — Failure and shutdown semantics
+**Status:** Complete — deterministic failure, deadline, and shutdown contracts pass in Debug and sanitized builds.
 
 **Goal:** Make failure behavior explicit and recoverable.
 
-- Add per-request deadlines.
 - Distinguish validation, signing, timeout, DNS/TCP/TLS, WebSocket, exchange rejection, and malformed-response errors.
 - Complete every pending request exactly once during shutdown.
 - Test shutdown during signing, write, reconnect, read, and reconciliation.
 - Define bounded retry and admission-release behavior for every terminal path.
 
-**Acceptance:** no request remains stuck, no callback fires twice, and every terminal failure has a stable machine-readable category.
+**Acceptance:**
+- Public `FailureCategory` values are stable and machine-readable: `validation`, `signing`, `timeout`, `dns`, `tcp`, `tls`, `websocket`, `exchange_rejection`, `malformed_response`, `shutdown`, `capacity`, and `unknown`; `Error` and `SubmitResult` expose the category without changing existing aggregate initialization or messages.
+- Every accepted pending request has a bounded deadline (with configured timeouts normalized to a nonzero minimum); timeout completes it exactly once with category `timeout`, removes it from pending state, and never replays it.
+- Shutdown completes every pending callback exactly once with category `shutdown` and leaves no request stuck, including shutdown during signing, write, reconnect, read, or reconciliation.
+- Every terminal path releases retry/admission state exactly once when retry is allowed, while definitive exchange outcomes remain available for deterministic identity-based retries and rejected outcomes use `exchange_rejection`.
+- Deterministic local tests cover resolver, connect, TLS, WebSocket handshake/read/write, malformed response, exchange rejection, timeout, shutdown, retry, and admission-release paths, including exactly-once callback and no-replay invariants.
 
 ## Phase 9 — Production observability and operations
 
