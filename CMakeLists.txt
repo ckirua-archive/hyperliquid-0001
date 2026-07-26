@@ -2,13 +2,29 @@ cmake_minimum_required(VERSION 3.28)
 project(hyperliquid_central_engine LANGUAGES CXX)
 
 set(CMAKE_CXX_EXTENSIONS OFF)
-if("cxx_std_26" IN_LIST CMAKE_CXX_COMPILE_FEATURES)
-  set(CMAKE_CXX_STANDARD 26)
-else()
-  message(WARNING "Compiler does not expose C++26 yet; using C++23-compatible implementation")
-  set(CMAKE_CXX_STANDARD 23)
-endif()
+set(CMAKE_CXX_STANDARD 26)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR
+   CMAKE_CXX_COMPILER_VERSION VERSION_LESS 16)
+  message(FATAL_ERROR
+    "This project requires GCC 16+ with C++26 reflection support; "
+    "found ${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION}.")
+endif()
+include(CheckCXXSourceCompiles)
+set(CMAKE_REQUIRED_FLAGS "-freflection")
+check_cxx_source_compiles([=[
+#ifndef __cpp_impl_reflection
+#error "GCC C++26 reflection is unavailable"
+#endif
+constexpr auto reflected_int = ^^int;
+int main() { (void)reflected_int; }
+]=] HAS_GCC_CXX26_REFLECTION)
+unset(CMAKE_REQUIRED_FLAGS)
+if(NOT HAS_GCC_CXX26_REFLECTION)
+  message(FATAL_ERROR
+    "GCC C++26 reflection is required; install GCC 16+ and enable -freflection.")
+endif()
+add_compile_options(-freflection)
 # Sanitizer instrumentation is opt-in so the default build keeps its existing
 # compile and link flags. AddressSanitizer and UndefinedBehaviorSanitizer are
 # enabled together; ThreadSanitizer is a separate mode because its runtime
