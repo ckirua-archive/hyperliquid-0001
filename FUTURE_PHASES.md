@@ -88,16 +88,24 @@ The current deterministic Debug suite passes 28/28 tests. No real exchange crede
 - Deterministic local tests cover resolver, connect, TLS, WebSocket handshake/read/write, malformed response, exchange rejection, timeout, shutdown, retry, and admission-release paths, including exactly-once callback and no-replay invariants.
 
 ## Phase 9 — Production observability and operations
+**Status:** Complete — observability, endpoint, redaction, and configuration contracts pass in Debug and sanitized builds.
 
 **Goal:** Operate the gateway safely.
 
-- Add liveness and readiness HTTP endpoints.
-- Export active clients, pending requests, queue depth, reconnect attempts, upstream latency, rejection counts, timeout counts, and reconciliation age.
-- Add structured redacted logs with request IDs and event IDs.
+- Add a local loopback-only HTTP server with liveness, readiness, and metrics endpoints.
+- Export active clients, pending requests, queue depth, reconnect attempts, upstream latency samples and aggregate statistics, accepted/rejected/timeout counts, and reconciliation age.
+- Add structured redacted logs with bounded request IDs and event IDs.
 - Add configuration validation for endpoint, reconnect, rate-limit, queue, and timeout bounds.
 - Add secret-manager or protected-environment loading and rotation behavior.
 
-**Acceptance:** operators can distinguish healthy, degraded, reconnecting, draining, and stopped states without exposing credentials or signed payloads.
+**Acceptance:**
+- `GET /health/live` returns deterministic JSON and HTTP 200 while lifecycle state is `starting`, `ready`, or `draining`; it returns HTTP 503 when the state is `stopped`.
+- `GET /health/ready` returns deterministic JSON and HTTP 200 only in the `ready` state; it returns HTTP 503 in `starting`, `draining`, and `stopped` states.
+- `GET /metrics` returns deterministic JSON containing active clients, pending requests, queue depth, reconnect attempts, upstream latency samples plus average/minimum/maximum, accepted requests, rejected requests, timeout count, and reconciliation age.
+- The local HTTP API is loopback-only, accepts bounded GET requests, exposes its bound port, and returns deterministic 404, 405, and 413 responses for unknown routes, non-GET methods, and oversized request lines respectively.
+- Lifecycle events identify `starting`, `ready`, `draining`, and `stopped` states; structured events contain only bounded redacted request/event IDs and never credentials, signed payloads, signatures, private keys, or request bodies.
+- Configuration validation rejects invalid endpoints and out-of-range reconnect, rate-limit, queue, and timeout values with stable machine-readable error codes while preserving compatible environment defaults.
+- Secret loading and rotation use protected environment or secret-manager inputs; credential values are never logged, serialized into health/metrics responses, or included in structured events.
 
 ## Phase 10 — Performance and release hardening
 

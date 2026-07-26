@@ -11,6 +11,9 @@
 #include "request_deduplicator.hpp"
 #include "client_order_registry.hpp"
 #include <span>
+#include "metrics.hpp"
+#include "observability.hpp"
+#include "health_http.hpp"
 #include "health.hpp"
 #include <boost/asio.hpp>
 #include <boost/beast/core.hpp>
@@ -304,6 +307,26 @@ std::string decorate_action_error(std::string response,
   return response;
 }
 
+std::uint16_t health_port_from_env() noexcept {
+  const char* raw = std::getenv("HL_HEALTH_PORT");
+  if (raw == nullptr || *raw == '\0') return 0;
+  std::uint32_t value = 0;
+  for (const char* cursor = raw; *cursor != '\0'; ++cursor) {
+    if (*cursor < '0' || *cursor > '9') return 0;
+    const auto digit = static_cast<std::uint32_t>(*cursor - '0');
+    if (value > (65535U - digit) / 10U) return 0;
+    value = value * 10U + digit;
+  }
+  return static_cast<std::uint16_t>(value);
+}
+
+class StdoutEventSink final : public central::EventSink {
+ public:
+  void write(std::string_view json) noexcept override {
+    std::cout << json << '\n';
+  }
+};
+
 }  // namespace
 
 
@@ -311,11 +334,13 @@ class Session : public std::enable_shared_from_this<Session> {
  public:
   Session(tcp::socket socket, asio::io_context::executor_type executor,
           Engine& engine, central::ClientId id,
-          std::shared_ptr<central::HealthState> health)
+          std::shared_ptr<central::HealthState> health,
+          central::Metrics* metrics)
       : ws_(std::move(socket)),
         strand_(std::move(executor)),
         engine_(engine),
         health_(std::move(health)),
+        metrics_(metrics),
         id_(id) {}
 
   void run() {
@@ -370,6 +395,7 @@ class Session : public std::enable_shared_from_this<Session> {
     });
     attached_ = true;
     health_->client_connected();
+    if (metrics_ != nullptr) metrics_->client_connected();
     start_read();
   }
 
@@ -444,11 +470,11 @@ class Session : public std::enable_shared_from_this<Session> {
       return;
     }
     closing_ = true;
-    close_reason_ = reason;
     if (attached_) {
       attached_ = false;
       engine_.detach(id_);
       health_->client_disconnected();
+      if (metrics_ != nullptr) metrics_->client_disconnected();
     }
     if (writing_ || read_in_progress_ || accept_in_progress_) {
       if (read_in_progress_ || accept_in_progress_) {
@@ -495,6 +521,7 @@ class Session : public std::enable_shared_from_this<Session> {
   std::size_t outgoing_bytes_{0};
   Engine& engine_;
   std::shared_ptr<central::HealthState> health_;
+  central::Metrics* metrics_;
   central::ClientId id_;
   websocket::close_reason close_reason_;
   bool attached_{false};
@@ -509,11 +536,13 @@ class Session : public std::enable_shared_from_this<Session> {
 class Listener : public std::enable_shared_from_this<Listener> {
  public:
   Listener(asio::io_context& io, tcp::endpoint endpoint, Engine& engine,
-           std::shared_ptr<central::HealthState> health)
+           std::shared_ptr<central::HealthState> health,
+           central::Metrics* metrics)
       : acceptor_(io),
         executor_(io.get_executor()),
         engine_(engine),
-        health_(std::move(health)) {
+        health_(std::move(health)),
+        metrics_(metrics) {
     beast::error_code ec;
     acceptor_.open(endpoint.protocol(), ec);
     if (ec) throw beast::system_error(ec);
@@ -550,7 +579,7 @@ class Listener : public std::enable_shared_from_this<Listener> {
                          [](const auto& session) { return session.expired(); }),
           sessions_.end());
       auto session = std::make_shared<Session>(
-          std::move(socket), executor_, engine_, next_id_++, health_);
+          std::move(socket), executor_, engine_, next_id_++, health_, metrics_);
       sessions_.push_back(session);
       session->run();
     } else if (!ec) {
@@ -567,6 +596,7 @@ class Listener : public std::enable_shared_from_this<Listener> {
   asio::io_context::executor_type executor_;
   Engine& engine_;
   std::shared_ptr<central::HealthState> health_;
+  central::Metrics* metrics_;
   central::ClientId next_id_{1};
   std::vector<std::weak_ptr<Session>> sessions_;
   bool stopping_{false};
@@ -942,25 +972,64 @@ int main(int argc, char** argv) {
                                client_order_id));
         }
       };
+  central::Metrics metrics;
   central::EngineConfig engine_config;
   engine_config.messages_per_second = 1000.0;
   engine_config.burst = 100.0;
   engine_config.shared_token = client_token;
+  engine_config.metrics = &metrics;
   engine_config.private_async_handler = private_async_handler;
   Engine engine(engine_config);
   auto health = std::make_shared<central::HealthState>();
   auto listener = std::make_shared<Listener>(
-      io, tcp::endpoint(tcp::v4(), port), engine, health);
+      io, tcp::endpoint(tcp::v4(), port), engine, health, &metrics);
   asio::signal_set signals(io, SIGINT, SIGTERM);
+  StdoutEventSink event_sink;
+  central::EventLogger event_logger(event_sink);
+  central::HealthHttpConfig health_http_config;
+  health_http_config.host = "127.0.0.1";
+  health_http_config.port = health_port_from_env();
+  central::HealthHttpProviders health_http_providers;
+  health_http_providers.live_json = [health] { return health->live_json(); };
+  health_http_providers.ready_json =
+      [health] { return health->readiness_json(); };
+  health_http_providers.metrics_json =
+      [&metrics] { return metrics.metrics_json(); };
+  health_http_providers.lifecycle_status =
+      [health](std::string_view route) {
+        if (route == "/ready") return health->is_ready() ? 200 : 503;
+        return health->is_live() ? 200 : 503;
+      };
+  central::HealthHttpServer health_http(
+      io, std::move(health_http_config), std::move(health_http_providers));
+  if (health_http.start()) {
+    event_logger.log(central::Severity::info, "health_http_started",
+                     {{"transport", "loopback"},
+                      {"port", std::to_string(health_http.bound_port())}});
+  } else {
+    event_logger.log(central::Severity::error, "health_http_start_failed",
+                     {{"transport", "loopback"}});
+  }
   listener->run();
+  event_logger.log(central::Severity::info, "websocket_listener_started",
+                   {{"transport", "websocket"}});
   health->mark_ready();
+  event_logger.log(central::Severity::info, "lifecycle_ready",
+                   {{"state", "ready"}});
   signals.async_wait(
-      [listener, health, websocket_gateway, &signals](beast::error_code ec,
-                                                       int) {
+      [listener, health, websocket_gateway, &signals, &health_http,
+       &event_logger](beast::error_code ec, int) {
         if (ec == asio::error::operation_aborted) return;
         if (ec) return;
         health->start_draining();
+        event_logger.log(central::Severity::info, "lifecycle_draining",
+                         {{"state", "draining"}});
         listener->stop();
+        event_logger.log(central::Severity::info, "websocket_listener_stopped",
+                         {{"transport", "websocket"}});
+        health_http.stop();
+        event_logger.log(central::Severity::info, "health_http_stopped",
+                         {{"transport", "loopback"}});
         if (websocket_gateway) websocket_gateway->close();
         beast::error_code ignored;
         signals.cancel(ignored);
@@ -968,4 +1037,6 @@ int main(int argc, char** argv) {
   std::cout << "central-engine listening on " << port << '\n';
   io.run();
   health->mark_stopped();
+  event_logger.log(central::Severity::info, "lifecycle_stopped",
+                   {{"state", "stopped"}});
 }

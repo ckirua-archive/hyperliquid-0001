@@ -1,6 +1,8 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <string>
@@ -33,6 +35,21 @@ struct Config {
   std::string agent_key;
   Endpoints endpoints;
   bool live_orders_enabled{false};
+
+  // The upstream websocket destination. These fields are deliberately
+  // separate from the full REST URLs in Endpoints so callers can validate the
+  // host, service, and request target before constructing a transport.
+  std::string endpoint_host{"api.hyperliquid-testnet.xyz"};
+  std::string endpoint_port{"443"};
+  std::string endpoint_target{"/ws"};
+
+  std::size_t max_reconnect_attempts{3};
+  std::chrono::milliseconds reconnect_initial_backoff{100};
+  std::chrono::milliseconds reconnect_max_backoff{5000};
+  double rate_limit{100.0};
+  double rate_burst{20.0};
+  std::size_t max_queue_depth{128};
+  std::chrono::milliseconds request_timeout{std::chrono::seconds{30}};
 };
 
 enum class ConfigErrorCode {
@@ -42,6 +59,11 @@ enum class ConfigErrorCode {
   invalid_network,
   invalid_user,
   invalid_agent_address,
+  invalid_endpoint,
+  invalid_reconnect,
+  invalid_rate_limit,
+  invalid_queue,
+  invalid_timeout,
 };
 
 struct ConfigError {
@@ -51,13 +73,21 @@ struct ConfigError {
 
 using ConfigResult = std::expected<Config, ConfigError>;
 
+// Validate transport and admission settings without reading the process
+// environment. The returned diagnostics contain only setting names and fixed
+// categories; values, including protected credentials, are never interpolated.
+[[nodiscard]] ConfigResult validate_config(const Config& config);
+
 // Read HL_USER, HL_AGENT_ADDRESS, HL_NETWORK, HL_AGENT_KEY,
 // HL_ENABLE_LIVE_ORDERS, and HL_CONFIRM_MAINNET_LIVE_ORDERS from the process
 // environment. HL_NETWORK defaults to testnet; all credentials are required
 // and user/address must be Ethereum addresses with an optional 0x/0X prefix
-// and exactly 40 hex digits. Error messages contain names and fixed
-// diagnostics, never the values read from the environment. Parse the opt-in
-// live-order settings without exposing any environment value.
+// and exactly 40 hex digits. Optional transport settings use the
+// HL_ENDPOINT_HOST, HL_ENDPOINT_PORT, HL_ENDPOINT_TARGET,
+// HL_MAX_RECONNECT_ATTEMPTS, HL_RECONNECT_INITIAL_BACKOFF_MS,
+// HL_RECONNECT_MAX_BACKOFF_MS, HL_RATE_LIMIT, HL_BURST,
+// HL_MAX_QUEUE_DEPTH, and HL_REQUEST_TIMEOUT_MS names. Error messages contain
+// names and fixed diagnostics, never values read from the environment.
 [[nodiscard]] bool parse_live_orders_enabled(
     std::string_view value) noexcept;
 [[nodiscard]] ConfigResult load_config();

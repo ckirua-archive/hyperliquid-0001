@@ -108,6 +108,7 @@ add_library(hyperliquid STATIC
   src/order_gateway_adapter.cpp
   src/reconciliation.cpp
   src/client_order_registry.cpp
+  src/health_http.cpp
   src/health.cpp
   src/observability.cpp
 )
@@ -229,6 +230,9 @@ if(BUILD_TESTING)
   add_executable(observability-contracts tests/observability_contracts.cpp)
   target_link_libraries(observability-contracts PRIVATE engine hyperliquid)
   add_test(NAME observability-contracts COMMAND observability-contracts)
+  add_executable(phase9-observability-contracts tests/phase9_observability_contracts.cpp)
+  target_link_libraries(phase9-observability-contracts PRIVATE engine hyperliquid)
+  add_test(NAME phase9-observability-contracts COMMAND phase9-observability-contracts)
   add_executable(runtime-wiring-contracts tests/runtime_wiring_contracts.cpp)
   target_link_libraries(runtime-wiring-contracts PRIVATE engine hyperliquid)
   add_test(NAME runtime-wiring-contracts COMMAND runtime-wiring-contracts)

@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstdint>
 #include <limits>
+#include <string>
 #include <type_traits>
 
 namespace central {
@@ -104,7 +105,67 @@ struct MetricsSnapshot {
   std::uint64_t backpressure_rejections{0};
   std::uint64_t duplicate_requests{0};
   std::uint64_t malformed_requests{0};
+  // Operational fields are appended so existing aggregate initialization
+  // remains source-compatible.
+  std::uint64_t pending_requests{0};
+  std::uint64_t queue_depth{0};
+  std::uint64_t reconnect_attempts{0};
+  std::uint64_t accepted_requests{0};
+  std::uint64_t rejected_requests{0};
+  std::uint64_t timeout_count{0};
+  std::uint64_t reconciliation_age_seconds{0};
 };
+
+[[nodiscard]] inline std::string metrics_json(
+    const MetricsSnapshot& snapshot) {
+  const auto& latency = snapshot.upstream_latency;
+  std::string output;
+  output.reserve(640);
+  output += R"({"active_clients":)";
+  output += std::to_string(snapshot.active_clients);
+  output += R"(,"pending_requests":)";
+  output += std::to_string(snapshot.pending_requests);
+  output += R"(,"queue_depth":)";
+  output += std::to_string(snapshot.queue_depth);
+  output += R"(,"reconnect_attempts":)";
+  output += std::to_string(snapshot.reconnect_attempts);
+  output += R"(,"upstream_latency":{"samples":)";
+  output += std::to_string(latency.samples);
+  output += R"(,"average_nanoseconds":)";
+  output += std::to_string(latency.average_nanoseconds());
+  output += R"(,"minimum_nanoseconds":)";
+  output += std::to_string(latency.minimum_nanoseconds);
+  output += R"(,"maximum_nanoseconds":)";
+  output += std::to_string(latency.maximum_nanoseconds);
+  output += R"(},"accepted_requests":)";
+  output += std::to_string(snapshot.accepted_requests);
+  output += R"(,"rejected_requests":)";
+  output += std::to_string(snapshot.rejected_requests);
+  output += R"(,"timeout_count":)";
+  output += std::to_string(snapshot.timeout_count);
+  output += R"(,"reconciliation_age_seconds":)";
+  output += std::to_string(snapshot.reconciliation_age_seconds);
+  output += R"(,"ingress_messages":)";
+  output += std::to_string(snapshot.ingress_messages);
+  output += R"(,"auth_failures":)";
+  output += std::to_string(snapshot.auth_failures);
+  output += R"(,"rate_limits":)";
+  output += std::to_string(snapshot.rate_limits);
+  output += R"(,"upstream_requests":)";
+  output += std::to_string(snapshot.upstream_requests);
+  output += R"(,"upstream_errors":)";
+  output += std::to_string(snapshot.upstream_errors);
+  output += R"(,"queue_overflows":)";
+  output += std::to_string(snapshot.queue_overflows);
+  output += R"(,"backpressure_rejections":)";
+  output += std::to_string(snapshot.backpressure_rejections);
+  output += R"(,"duplicate_requests":)";
+  output += std::to_string(snapshot.duplicate_requests);
+  output += R"(,"malformed_requests":)";
+  output += std::to_string(snapshot.malformed_requests);
+  output.push_back('}');
+  return output;
+}
 
 // Process-local instrumentation intended to be owned by an integration layer
 // and passed by pointer/reference to request handlers. Increment methods do not
@@ -225,6 +286,99 @@ class Metrics {
   void queue_overflow(std::uint64_t count = 1) noexcept {
     record_queue_overflow(count);
   }
+  void set_queue_depth(std::uint64_t depth) noexcept {
+    queue_depth_.store(depth, std::memory_order_relaxed);
+  }
+  void record_queue_depth(std::uint64_t depth) noexcept {
+    set_queue_depth(depth);
+  }
+  [[nodiscard]] std::uint64_t queue_depth() const noexcept {
+    return queue_depth_.load(std::memory_order_relaxed);
+  }
+
+  void record_reconnect_attempt(std::uint64_t count = 1) noexcept {
+    reconnect_attempts_.fetch_add(count, std::memory_order_relaxed);
+  }
+  void reconnect_attempt(std::uint64_t count = 1) noexcept {
+    record_reconnect_attempt(count);
+  }
+  void record_reconnect_attempts(std::uint64_t count = 1) noexcept {
+    record_reconnect_attempt(count);
+  }
+  [[nodiscard]] std::uint64_t reconnect_attempts() const noexcept {
+    return reconnect_attempts_.load(std::memory_order_relaxed);
+  }
+
+  void record_accepted_request(std::uint64_t count = 1) noexcept {
+    accepted_requests_.fetch_add(count, std::memory_order_relaxed);
+  }
+  void accepted_request(std::uint64_t count = 1) noexcept {
+    record_accepted_request(count);
+  }
+  void record_accepted_action(std::uint64_t count = 1) noexcept {
+    record_accepted_request(count);
+  }
+  [[nodiscard]] std::uint64_t accepted_requests() const noexcept {
+    return accepted_requests_.load(std::memory_order_relaxed);
+  }
+
+  void record_rejected_request(std::uint64_t count = 1) noexcept {
+    rejected_requests_.fetch_add(count, std::memory_order_relaxed);
+  }
+  void rejected_request(std::uint64_t count = 1) noexcept {
+    record_rejected_request(count);
+  }
+  void record_rejected_action(std::uint64_t count = 1) noexcept {
+    record_rejected_request(count);
+  }
+  [[nodiscard]] std::uint64_t rejected_requests() const noexcept {
+    return rejected_requests_.load(std::memory_order_relaxed);
+  }
+
+  void record_timeout(std::uint64_t count = 1) noexcept {
+    timeout_count_.fetch_add(count, std::memory_order_relaxed);
+  }
+  void record_timeout_count(std::uint64_t count = 1) noexcept {
+    record_timeout(count);
+  }
+  void timeout(std::uint64_t count = 1) noexcept { record_timeout(count); }
+  [[nodiscard]] std::uint64_t timeout_count() const noexcept {
+    return timeout_count_.load(std::memory_order_relaxed);
+  }
+
+  void set_reconciliation_age_seconds(std::uint64_t age) noexcept {
+    reconciliation_age_seconds_.store(age, std::memory_order_relaxed);
+  }
+  void record_reconciliation_age_seconds(std::uint64_t age) noexcept {
+    set_reconciliation_age_seconds(age);
+  }
+  [[nodiscard]] std::uint64_t reconciliation_age_seconds() const noexcept {
+    return reconciliation_age_seconds_.load(std::memory_order_relaxed);
+  }
+
+  void request_started(std::uint64_t count = 1) noexcept {
+    pending_requests_.fetch_add(count, std::memory_order_relaxed);
+  }
+  void increment_pending_requests(std::uint64_t count = 1) noexcept {
+    request_started(count);
+  }
+  void request_completed(std::uint64_t count = 1) noexcept {
+    auto current = pending_requests_.load(std::memory_order_relaxed);
+    while (count != 0 && current != 0) {
+      const auto next = current < count ? 0 : current - count;
+      if (pending_requests_.compare_exchange_weak(
+              current, next, std::memory_order_relaxed,
+              std::memory_order_relaxed)) {
+        return;
+      }
+    }
+  }
+  void decrement_pending_requests(std::uint64_t count = 1) noexcept {
+    request_completed(count);
+  }
+  [[nodiscard]] std::uint64_t pending_requests() const noexcept {
+    return pending_requests_.load(std::memory_order_relaxed);
+  }
 
   [[nodiscard]] Snapshot snapshot() const noexcept {
     return Snapshot{
@@ -238,10 +392,24 @@ class Metrics {
         upstream_latency_.snapshot(),
         backpressure_rejections_.load(std::memory_order_relaxed),
         duplicate_requests_.load(std::memory_order_relaxed),
-        malformed_requests_.load(std::memory_order_relaxed)};
+        malformed_requests_.load(std::memory_order_relaxed),
+        pending_requests_.load(std::memory_order_relaxed),
+        queue_depth_.load(std::memory_order_relaxed),
+        reconnect_attempts_.load(std::memory_order_relaxed),
+        accepted_requests_.load(std::memory_order_relaxed),
+        rejected_requests_.load(std::memory_order_relaxed),
+        timeout_count_.load(std::memory_order_relaxed),
+        reconciliation_age_seconds_.load(std::memory_order_relaxed)};
   }
 
   [[nodiscard]] Snapshot take_snapshot() const noexcept { return snapshot(); }
+
+  [[nodiscard]] std::string metrics_json() const {
+    return central::metrics_json(snapshot());
+  }
+  [[nodiscard]] static std::string metrics_json(const Snapshot& value) {
+    return central::metrics_json(value);
+  }
 
   void reset() noexcept {
     ingress_messages_.store(0, std::memory_order_relaxed);
@@ -254,6 +422,13 @@ class Metrics {
     backpressure_rejections_.store(0, std::memory_order_relaxed);
     duplicate_requests_.store(0, std::memory_order_relaxed);
     malformed_requests_.store(0, std::memory_order_relaxed);
+    pending_requests_.store(0, std::memory_order_relaxed);
+    queue_depth_.store(0, std::memory_order_relaxed);
+    reconnect_attempts_.store(0, std::memory_order_relaxed);
+    accepted_requests_.store(0, std::memory_order_relaxed);
+    rejected_requests_.store(0, std::memory_order_relaxed);
+    timeout_count_.store(0, std::memory_order_relaxed);
+    reconciliation_age_seconds_.store(0, std::memory_order_relaxed);
     upstream_latency_.reset();
   }
 
@@ -262,6 +437,7 @@ class Metrics {
     reset();
     return result;
   }
+
 
  private:
   std::atomic<std::uint64_t> ingress_messages_{0};
@@ -275,6 +451,13 @@ class Metrics {
   std::atomic<std::uint64_t> duplicate_requests_{0};
   std::atomic<std::uint64_t> malformed_requests_{0};
   AtomicLatency upstream_latency_;
+  std::atomic<std::uint64_t> pending_requests_{0};
+  std::atomic<std::uint64_t> queue_depth_{0};
+  std::atomic<std::uint64_t> reconnect_attempts_{0};
+  std::atomic<std::uint64_t> accepted_requests_{0};
+  std::atomic<std::uint64_t> rejected_requests_{0};
+  std::atomic<std::uint64_t> timeout_count_{0};
+  std::atomic<std::uint64_t> reconciliation_age_seconds_{0};
 };
 
 }  // namespace central
