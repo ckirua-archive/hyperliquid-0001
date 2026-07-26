@@ -8,9 +8,12 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace hyperliquid {
 
@@ -26,6 +29,17 @@ struct WebSocketEndpoint {
 
 [[nodiscard]] WebSocketEndpoint websocket_endpoint(HyperliquidNetwork network);
 
+struct ReconnectPendingRequest {
+  std::uint64_t id{0};
+  std::string account;
+  std::string client_order_id;
+  std::string exchange_order_id;
+};
+
+using ReconnectReconciler =
+    std::function<std::vector<std::uint64_t>(
+        std::span<const ReconnectPendingRequest>)>;
+
 struct WebSocketConfig {
   WebSocketEndpoint endpoint{};
   // A zero value is normalized to one by the gateway.  This keeps the bound
@@ -37,6 +51,7 @@ struct WebSocketConfig {
   std::size_t max_reconnect_attempts{3};
   std::chrono::milliseconds reconnect_initial_backoff{100};
   std::chrono::milliseconds reconnect_max_backoff{5000};
+  ReconnectReconciler reconnect_reconciler{};
 };
 
 // Builds the documented Hyperliquid post envelope.  payload is injected raw
@@ -91,6 +106,8 @@ class HyperliquidWebSocketGateway final : public ExchangeGateway {
 
   void submit(std::string payload, std::string signature,
               SubmitCallback callback) override;
+  void submit(std::string payload, std::string signature,
+              ReconnectPendingRequest metadata, SubmitCallback callback);
 
   // Starts connection establishment if it is not already open or in flight.
   void connect();

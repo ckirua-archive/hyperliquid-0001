@@ -31,6 +31,8 @@ The current deterministic Debug suite passes 28/28 tests. No real exchange crede
 
 ## Phase 6 — Reconnect reconciliation
 
+**Status:** Complete — deterministic Phase 6 contracts pass in Debug and sanitizer builds.
+
 **Goal:** Converge local order state after transport disruption.
 
 - Trigger reconciliation after a successful WebSocket reconnect.
@@ -41,7 +43,12 @@ The current deterministic Debug suite passes 28/28 tests. No real exchange crede
 - Prevent duplicate submissions while an order is pending reconciliation.
 - Add a local TLS/WebSocket upstream fixture for deterministic reconnect tests.
 
-**Acceptance:** disconnect, reconnect, replay, snapshot update, missing order, duplicate response, and delayed response scenarios converge without duplicate placement.
+**Acceptance:**
+- Strict typed snapshot parsing accepts complete `frontendOpenOrders` arrays and valid `{"ok":true,"open_orders":[...]}` wrappers while rejecting malformed, unidentified, terminal, nonfinite, negative, or inconsistent order quantities.
+- Validated snapshots are reconciled atomically through `OrderGatewayAdapter::reconcile()`; invalid or incomplete snapshots cause no mutation of the local order model.
+- Reconciliation and pending replay are gated to successful reconnects only, not the initial connection; pending requests whose order identity is present in the validated snapshot are suppressed.
+- All other pending requests replay exactly once in deterministic request-ID order, with duplicate and delayed responses converging without duplicate placement.
+- Disconnect, reconnect, replay, snapshot update, and missing-order scenarios converge according to the protocol policy.
 
 ## Phase 7 — Client identity and idempotency
 

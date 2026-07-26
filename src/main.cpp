@@ -3,10 +3,12 @@
 #include "command_router.hpp"
 #include "hyperliquid_http.hpp"
 #include "order_state.hpp"
+#include "reconciliation.hpp"
 #include "hyperliquid_ws.hpp"
 #include "evm_signer.hpp"
 #include "signed_action.hpp"
 #include "runtime.hpp"
+#include <span>
 #include "health.hpp"
 #include <boost/asio.hpp>
 #include <boost/beast/core.hpp>
@@ -488,18 +490,6 @@ int main(int argc, char** argv) {
             : hyperliquid::Network::testnet;
     transport = std::make_shared<hyperliquid::HttpTransport>(http_config);
 
-    hyperliquid::WebSocketConfig websocket_config;
-    websocket_config.endpoint = hyperliquid::websocket_endpoint(
-        runtime_config->network == hyperliquid::runtime::Network::mainnet
-            ? hyperliquid::HyperliquidNetwork::mainnet
-            : hyperliquid::HyperliquidNetwork::testnet);
-    websocket_config.automatic_reconnect = true;
-    websocket_config.max_reconnect_attempts = 5;
-    websocket_config.reconnect_initial_backoff = std::chrono::milliseconds{100};
-    websocket_config.reconnect_max_backoff = std::chrono::seconds{5};
-    websocket_gateway = std::make_shared<
-        hyperliquid::HyperliquidWebSocketGateway>(io, websocket_config);
-    websocket_gateway->connect();
 
     try {
       const auto signer_network =
@@ -535,6 +525,7 @@ int main(int argc, char** argv) {
   const bool live_orders_enabled =
       configured && runtime_config->live_orders_enabled;
 
+  auto reconciliation_info_post = info_post;
   auto queries = std::make_shared<hyperliquid::ClientQueryHandlers>(
       std::move(info_post));
   auto router = std::make_shared<hyperliquid::CommandRouter>(
@@ -554,6 +545,51 @@ int main(int argc, char** argv) {
                 R"({"ok":false,"error":"unsupported_command"})"};
           }});
   auto order_state = std::make_shared<hyperliquid::OrderStateModel>();
+  auto reconciliation_coordinator =
+      std::make_shared<hyperliquid::ReconciliationCoordinator>(
+          reconciliation_info_post, *order_state);
+  if (configured) {
+    hyperliquid::WebSocketConfig websocket_config;
+    websocket_config.endpoint = hyperliquid::websocket_endpoint(
+        runtime_config->network == hyperliquid::runtime::Network::mainnet
+            ? hyperliquid::HyperliquidNetwork::mainnet
+            : hyperliquid::HyperliquidNetwork::testnet);
+    websocket_config.automatic_reconnect = true;
+    websocket_config.max_reconnect_attempts = 5;
+    websocket_config.reconnect_initial_backoff = std::chrono::milliseconds{100};
+    websocket_config.reconnect_max_backoff = std::chrono::seconds{5};
+    websocket_config.reconnect_reconciler =
+        [reconciliation_coordinator, order_state, configured_user](
+            std::span<const hyperliquid::ReconnectPendingRequest> pending) {
+          std::vector<std::uint64_t> dropped;
+          try {
+            if (!reconciliation_coordinator->reconcile(configured_user).has_value())
+              return dropped;
+            const auto snapshot = order_state->snapshot(configured_user);
+            for (const auto& request : pending) {
+              if (request.client_order_id.empty() &&
+                  request.exchange_order_id.empty())
+                continue;
+              const auto found = std::any_of(
+                  snapshot.begin(), snapshot.end(),
+                  [&request](const hyperliquid::OrderRecord& record) {
+                    return (!request.client_order_id.empty() &&
+                            record.client_order_id == request.client_order_id) ||
+                           (!request.exchange_order_id.empty() &&
+                            record.exchange_order_id ==
+                                request.exchange_order_id);
+                  });
+              if (found) dropped.push_back(request.id);
+            }
+          } catch (...) {
+            dropped.clear();
+          }
+          return dropped;
+        };
+    websocket_gateway = std::make_shared<
+        hyperliquid::HyperliquidWebSocketGateway>(io, websocket_config);
+    websocket_gateway->connect();
+  }
   auto private_async_handler =
       [router, websocket_gateway, signer, nonce_allocator, order_state,
        configured, configured_user, signer_available, live_orders_enabled](
@@ -642,10 +678,19 @@ int main(int argc, char** argv) {
           auto completion_holder =
               std::make_shared<central::EngineConfig::PrivateCompletion>(
                   std::move(completion));
+          const auto* cancel_request = routed->cancel();
+          hyperliquid::ReconnectPendingRequest request_metadata{
+              0U,
+              configured_user,
+              {},
+              (is_cancel && cancel_request != nullptr)
+                  ? std::to_string(cancel_request->order_id)
+                  : std::string{}};
           try {
             websocket_gateway->submit(
                 std::string(signed_action->action_json()),
                 std::string(signed_action->signature_json()),
+                request_metadata,
                 [completion_holder, order_state, configured_user, client_id,
                  is_cancel](hyperliquid::SubmitResult result) {
                   if (result.ok()) {

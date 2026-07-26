@@ -106,6 +106,7 @@ add_library(hyperliquid STATIC
   src/order_state.cpp
   src/subscription_registry.cpp
   src/order_gateway_adapter.cpp
+  src/reconciliation.cpp
   src/health.cpp
   src/observability.cpp
 )
@@ -202,6 +203,11 @@ if(BUILD_TESTING)
   target_link_libraries(websocket-reconnect-contracts PRIVATE engine hyperliquid)
   add_test(NAME websocket-reconnect-contracts
            COMMAND websocket-reconnect-contracts)
+  add_executable(reconnect-reconciliation-contracts
+    tests/reconnect_reconciliation_contracts.cpp)
+  target_link_libraries(reconnect-reconciliation-contracts PRIVATE engine hyperliquid)
+  add_test(NAME reconnect-reconciliation-contracts
+           COMMAND reconnect-reconciliation-contracts)
   add_executable(reconciliation-contracts tests/reconciliation_contracts.cpp)
   target_link_libraries(reconciliation-contracts PRIVATE engine hyperliquid)
   add_test(NAME reconciliation-contracts COMMAND reconciliation-contracts)

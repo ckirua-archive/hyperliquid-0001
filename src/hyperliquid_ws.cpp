@@ -286,6 +286,7 @@ struct HyperliquidWebSocketGateway::Impl {
   struct Pending {
     SubmitCallback callback;
     std::shared_ptr<std::string> message;
+    ReconnectPendingRequest metadata;
   };
 
   struct Lifetime {
@@ -312,6 +313,7 @@ struct HyperliquidWebSocketGateway::Impl {
   State state{State::idle};
   bool write_active{false};
   bool reconnect_scheduled{false};
+  bool connection_established{false};
   bool closed{false};
 
   Impl(asio::io_context& context, WebSocketConfig cfg)
@@ -472,13 +474,42 @@ struct HyperliquidWebSocketGateway::Impl {
       return;
     }
   }
-
   void on_open() {
+    const bool reconnect = connection_established;
+    connection_established = true;
     reconnect_attempts = 0;
     state = State::open;
     start_read();
     write_queue.clear();
-    for (const auto& entry : pending) write_queue.push_back(entry.first);
+
+    std::vector<std::uint64_t> ids;
+    ids.reserve(pending.size());
+    for (const auto& entry : pending) ids.push_back(entry.first);
+    std::sort(ids.begin(), ids.end());
+
+    std::unordered_set<std::uint64_t> suppressed;
+    if (reconnect && config.reconnect_reconciler) {
+      std::vector<ReconnectPendingRequest> descriptors;
+      descriptors.reserve(ids.size());
+      for (const auto id : ids) {
+        const auto found = pending.find(id);
+        if (found != pending.end()) descriptors.push_back(found->second.metadata);
+      }
+      try {
+        const auto dropped = config.reconnect_reconciler(
+            std::span<const ReconnectPendingRequest>(descriptors));
+        suppressed.reserve(dropped.size());
+        for (const auto id : dropped) {
+          if (pending.contains(id)) suppressed.insert(id);
+        }
+      } catch (...) {
+        suppressed.clear();
+      }
+    }
+
+    for (const auto id : ids) {
+      if (!suppressed.contains(id)) write_queue.push_back(id);
+    }
     start_write();
   }
 
@@ -650,7 +681,6 @@ struct HyperliquidWebSocketGateway::Impl {
     return handling;
   }
 };
-
 HyperliquidWebSocketGateway::HyperliquidWebSocketGateway(asio::io_context& io,
                                                          WebSocketConfig config)
     : impl_(std::make_unique<Impl>(io, std::move(config))) {}
@@ -663,6 +693,13 @@ HyperliquidWebSocketGateway::~HyperliquidWebSocketGateway() { close(); }
 
 void HyperliquidWebSocketGateway::submit(std::string payload, std::string signature,
                                          SubmitCallback callback) {
+  submit(std::move(payload), std::move(signature), ReconnectPendingRequest{},
+         std::move(callback));
+}
+
+void HyperliquidWebSocketGateway::submit(
+    std::string payload, std::string signature, ReconnectPendingRequest metadata,
+    SubmitCallback callback) {
   if (!callback) return;
   if (impl_->closed) {
     callback(SubmitResult{false, transport_error("websocket gateway closed")});
@@ -677,9 +714,11 @@ void HyperliquidWebSocketGateway::submit(std::string payload, std::string signat
     callback(SubmitResult{false, transport_error("websocket request id space exhausted")});
     return;
   }
+  metadata.id = *id;
   auto message = std::make_shared<std::string>(
       make_post_envelope(*id, payload, signature));
-  impl_->pending.emplace(*id, Impl::Pending{std::move(callback), std::move(message)});
+  impl_->pending.emplace(
+      *id, Impl::Pending{std::move(callback), std::move(message), std::move(metadata)});
   impl_->write_queue.push_back(*id);
   impl_->connect();
   impl_->start_write();
