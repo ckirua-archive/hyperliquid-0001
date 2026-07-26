@@ -59,6 +59,19 @@ struct WebSocketResponseHandling {
   SubmitResult result{};
 };
 
+enum class WebSocketLifecycle {
+  idle,
+  open,
+  reconnecting,
+  closing,
+};
+
+struct WebSocketLifecycleSnapshot {
+  WebSocketLifecycle status{WebSocketLifecycle::idle};
+  std::size_t reconnect_attempts{0};
+  bool retry_scheduled{false};
+};
+
 // SSL websocket gateway for asynchronous Hyperliquid post requests.  The
 // io_context must outlive this object.  The default constructor owns a TLS
 // context; the overload taking a context lets an application inject trust and
@@ -86,6 +99,15 @@ class HyperliquidWebSocketGateway final : public ExchangeGateway {
   // Exposed for deterministic tests and adapters that own their read loop.
   // A response is definitive only when its id is pending; unknown and repeated
   // ids are returned explicitly and never invoke an unrelated callback.
+  // Returns a coarse transport lifecycle suitable for health and deterministic
+  // tests without exposing resolver, TCP, or TLS implementation states.
+  [[nodiscard]] WebSocketLifecycleSnapshot lifecycle_snapshot() const noexcept;
+  [[nodiscard]] std::size_t reconnect_attempts() const noexcept;
+
+  // Advances a pending retry immediately instead of waiting for its backoff
+  // timer.  Returns true only when a retry was scheduled and is now started.
+  [[nodiscard]] bool process_scheduled_retry();
+
   [[nodiscard]] WebSocketResponseHandling handle_response(std::string_view text);
   [[nodiscard]] std::size_t pending_size() const noexcept;
   [[nodiscard]] const WebSocketConfig& config() const noexcept;

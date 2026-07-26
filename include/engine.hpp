@@ -2,7 +2,7 @@
 #include "backpressure.hpp"
 #include "metrics.hpp"
 
-#include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <functional>
@@ -23,6 +23,10 @@ using Clock = std::chrono::steady_clock;
 using ClientId = std::uint64_t;
 
 struct EngineConfig {
+  using PrivateCompletion = std::function<void(std::string)>;
+  using AsyncPrivateHandler =
+      std::function<void(ClientId, std::string_view, PrivateCompletion)>;
+
   double messages_per_second{100.0};
   double burst{20.0};
   std::string shared_token;
@@ -31,6 +35,12 @@ struct EngineConfig {
   std::function<std::string(ClientId, std::string_view)> private_handler;
   std::shared_ptr<BackpressureController> backpressure;
   Metrics* metrics{nullptr};
+  // The asynchronous handler receives a request view valid only for the
+  // duration of its call. It must invoke completion at most once.
+  // Completion owns a copy of response, so it may be invoked later and does
+  // not borrow the handler's storage. When both handlers are configured, this
+  // asynchronous handler is selected.
+  AsyncPrivateHandler private_async_handler;
 };
 
 class TokenBucket {
@@ -102,6 +112,8 @@ template <typename Send> class Engine {
 
     AdmissionLease admission;
     std::shared_ptr<Send> sender;
+    EngineConfig::PrivateCompletion private_completion;
+    EngineConfig::AsyncPrivateHandler private_async_handler;
     std::function<std::string(ClientId, std::string_view)> private_handler;
     std::string private_request;
     std::string private_response;
@@ -181,11 +193,16 @@ template <typename Send> class Engine {
         } else if (*parsed.request.op == "ping") {
           response = R"({"ok":true,"event":"pong"})";
         } else if (*parsed.request.op == "private") {
-          private_handler = config_.private_handler;
-          if (private_handler) {
+          private_async_handler = config_.private_async_handler;
+          if (private_async_handler) {
             private_request.assign(message);
           } else {
-            response = R"({"error":"upstream_unconfigured"})";
+            private_handler = config_.private_handler;
+            if (private_handler) {
+              private_request.assign(message);
+            } else {
+              response = R"({"error":"upstream_unconfigured"})";
+            }
           }
         } else {
           response = R"({"error":"unknown_operation"})";
@@ -194,6 +211,21 @@ template <typename Send> class Engine {
       // Keep the sender alive after unlock. In particular, this permits a
       // sender to re-enter attach, detach, or receive without deadlocking.
       sender = client.sender;
+    }
+    if (private_async_handler) {
+      auto pending = std::make_shared<AsyncPrivateRequest>(
+          id, std::move(sender), std::move(admission));
+      private_completion = [pending](std::string owned_response) {
+        pending->complete(std::move(owned_response));
+      };
+      try {
+        // Keep a local copy so a throwing handler cannot consume the only
+        // completion callback before the fallback error is delivered.
+        private_async_handler(id, private_request, private_completion);
+      } catch (...) {
+        private_completion(R"({"error":"upstream_error"})");
+      }
+      return;
     }
     if (private_handler) {
       try {
@@ -504,12 +536,64 @@ template <typename Send> class Engine {
   }
 
   struct AdmissionLease {
+    AdmissionLease() = default;
+    AdmissionLease(const AdmissionLease&) = delete;
+    AdmissionLease& operator=(const AdmissionLease&) = delete;
+
+    AdmissionLease(AdmissionLease&& other) noexcept
+        : controller(std::move(other.controller)),
+          held(std::exchange(other.held, false)) {}
+
+    AdmissionLease& operator=(AdmissionLease&& other) noexcept {
+      if (this != &other) {
+        release();
+        controller = std::move(other.controller);
+        held = std::exchange(other.held, false);
+      }
+      return *this;
+    }
+
+    void release() noexcept {
+      if (std::exchange(held, false) && controller) {
+        controller->release();
+      }
+    }
+
+    ~AdmissionLease() { release(); }
+
     std::shared_ptr<BackpressureController> controller;
     bool held{false};
+  };
 
-    ~AdmissionLease() {
-      if (held) controller->release();
+  struct AsyncPrivateRequest {
+    AsyncPrivateRequest(ClientId id, std::shared_ptr<Send> sender,
+                        AdmissionLease admission)
+        : id(id),
+          sender(std::move(sender)),
+          admission(std::move(admission)) {}
+
+    void complete(std::string owned_response) {
+      if (completed.exchange(true)) return;
+      if (owned_response.empty()) {
+        owned_response = R"({"error":"upstream_invalid_response"})";
+      }
+
+      // Keep the sender and response owned through the entire callback. The
+      // callback runs without the Engine mutex, so it may re-enter Engine.
+      auto retained_sender = sender;
+      try {
+        if (retained_sender) (*retained_sender)(id, owned_response);
+      } catch (...) {
+        admission.release();
+        throw;
+      }
+      admission.release();
     }
+  private:
+    ClientId id;
+    std::shared_ptr<Send> sender;
+    AdmissionLease admission;
+    std::atomic_bool completed{false};
   };
 
   struct Client {

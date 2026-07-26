@@ -15,6 +15,25 @@ namespace hyperliquid {
 
 // Metadata needed to turn a gateway result into an order event. It deliberately
 // contains no request body, signature, credential, or key material.
+enum class OrderGatewayEventKind {
+  placement,
+  fill,
+  cancel,
+};
+
+[[nodiscard]] constexpr std::string_view to_string(
+    OrderGatewayEventKind kind) noexcept {
+  switch (kind) {
+    case OrderGatewayEventKind::placement:
+      return "placement";
+    case OrderGatewayEventKind::fill:
+      return "fill";
+    case OrderGatewayEventKind::cancel:
+      return "cancel";
+  }
+  return "placement";
+}
+
 struct OrderGatewayRequestMetadata {
   std::string account;
   std::string client_order_id;
@@ -23,6 +42,7 @@ struct OrderGatewayRequestMetadata {
   long double filled_quantity{0.0L};
   long double remaining_quantity{0.0L};
   std::uint64_t sequence{0};
+  OrderGatewayEventKind kind{OrderGatewayEventKind::placement};
 };
 
 // A typed open-order snapshot record. The shape mirrors the state model and

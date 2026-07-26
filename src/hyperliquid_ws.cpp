@@ -410,6 +410,29 @@ struct HyperliquidWebSocketGateway::Impl {
     start_resolution();
   }
 
+  WebSocketLifecycleSnapshot lifecycle_snapshot() const noexcept {
+    WebSocketLifecycleSnapshot snapshot;
+    snapshot.status = closed
+                          ? WebSocketLifecycle::closing
+                          : state == State::open
+                                ? WebSocketLifecycle::open
+                                : (state == State::idle && !reconnect_scheduled
+                                       ? WebSocketLifecycle::idle
+                                       : WebSocketLifecycle::reconnecting);
+    snapshot.reconnect_attempts = reconnect_attempts;
+    snapshot.retry_scheduled = reconnect_scheduled;
+    return snapshot;
+  }
+
+  bool process_scheduled_retry() {
+    if (closed || !reconnect_scheduled || state != State::idle) return false;
+    reconnect_timer.cancel();
+    reconnect_scheduled = false;
+    start_resolution();
+    return true;
+  }
+
+
   WebSocketResponseHandling handle_response(std::string_view text) {
     WebSocketResponseHandling handling;
     const auto response_id = json_number_member(text, "id");
@@ -491,6 +514,18 @@ void HyperliquidWebSocketGateway::close() {
 WebSocketResponseHandling HyperliquidWebSocketGateway::handle_response(
     std::string_view text) {
   return impl_->handle_response(text);
+}
+
+WebSocketLifecycleSnapshot HyperliquidWebSocketGateway::lifecycle_snapshot() const noexcept {
+  return impl_->lifecycle_snapshot();
+}
+
+std::size_t HyperliquidWebSocketGateway::reconnect_attempts() const noexcept {
+  return impl_->reconnect_attempts;
+}
+
+bool HyperliquidWebSocketGateway::process_scheduled_retry() {
+  return impl_->process_scheduled_retry();
 }
 
 std::size_t HyperliquidWebSocketGateway::pending_size() const noexcept {

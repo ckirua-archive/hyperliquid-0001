@@ -2,7 +2,8 @@
 #include "client_queries.hpp"
 #include "command_router.hpp"
 #include "hyperliquid_http.hpp"
-#include "exchange_gateway.hpp"
+#include "order_state.hpp"
+#include "hyperliquid_ws.hpp"
 #include "evm_signer.hpp"
 #include "signed_action.hpp"
 #include "runtime.hpp"
@@ -13,8 +14,9 @@
 #include <algorithm>
 #include <csignal>
 #include <cstdlib>
-#include <deque>
+#include <chrono>
 #include <functional>
+#include <deque>
 #include <iostream>
 #include <memory>
 #include <optional>
@@ -472,7 +474,8 @@ int main(int argc, char** argv) {
       configured ? runtime_config->user : std::string{};
 
   std::shared_ptr<hyperliquid::HttpTransport> transport;
-  std::shared_ptr<hyperliquid::transport::ExchangeGateway> gateway;
+  std::shared_ptr<hyperliquid::HyperliquidWebSocketGateway>
+      websocket_gateway;
   std::shared_ptr<hyperliquid::Secp256k1ActionSigner> signer;
   std::shared_ptr<hyperliquid::runtime::NonceAllocator> nonce_allocator;
   hyperliquid::ClientQueryHandlers::InfoPost info_post;
@@ -484,8 +487,20 @@ int main(int argc, char** argv) {
             ? hyperliquid::Network::mainnet
             : hyperliquid::Network::testnet;
     transport = std::make_shared<hyperliquid::HttpTransport>(http_config);
-    gateway =
-        std::make_shared<hyperliquid::transport::ExchangeGateway>(*transport);
+
+    hyperliquid::WebSocketConfig websocket_config;
+    websocket_config.endpoint = hyperliquid::websocket_endpoint(
+        runtime_config->network == hyperliquid::runtime::Network::mainnet
+            ? hyperliquid::HyperliquidNetwork::mainnet
+            : hyperliquid::HyperliquidNetwork::testnet);
+    websocket_config.automatic_reconnect = true;
+    websocket_config.max_reconnect_attempts = 5;
+    websocket_config.reconnect_initial_backoff = std::chrono::milliseconds{100};
+    websocket_config.reconnect_max_backoff = std::chrono::seconds{5};
+    websocket_gateway = std::make_shared<
+        hyperliquid::HyperliquidWebSocketGateway>(io, websocket_config);
+    websocket_gateway->connect();
+
     try {
       const auto signer_network =
           runtime_config->network == hyperliquid::runtime::Network::mainnet
@@ -538,97 +553,133 @@ int main(int argc, char** argv) {
             return std::string{
                 R"({"ok":false,"error":"unsupported_command"})"};
           }});
-  auto private_handler =
-      [router, gateway, signer, nonce_allocator, configured,
-       signer_available, live_orders_enabled](central::ClientId client_id,
-                                              std::string_view request)
-      -> std::string {
-    const std::string command = private_command(request);
-    if (command.empty())
-      return hyperliquid::CommandRouter::error_json(
-          hyperliquid::CommandError{
-              hyperliquid::CommandErrorCode::missing_command,
-              "missing private command", "command", "private"});
-    const auto routed = router->route(command);
-    if (!routed.has_value()) return routed.error().json();
-    if (routed->kind == hyperliquid::RoutedCommand::Kind::read_only)
-      return routed->response;
-    if (!configured)
-      return R"({"ok":false,"error":"configuration_unavailable"})";
-    if (!signer_available || !signer || !nonce_allocator)
-      return R"({"ok":false,"error":"signer_unavailable"})";
-
-    std::string action_payload;
-    if (routed->kind == hyperliquid::RoutedCommand::Kind::place_order) {
-      const auto* order = routed->order();
-      if (order == nullptr ||
-          hyperliquid::order_payload(*order, action_payload).has_value())
-        return R"({"ok":false,"error":"invalid_action"})";
-    } else if (routed->kind ==
-               hyperliquid::RoutedCommand::Kind::cancel_order) {
-      const auto* cancel = routed->cancel();
-      if (cancel == nullptr ||
-          hyperliquid::cancel_payload(*cancel, action_payload).has_value())
-        return R"({"ok":false,"error":"invalid_action"})";
-    } else {
-      return routed->response;
-    }
-
-    try {
-      hyperliquid::SignedActionBuilder builder(*nonce_allocator, *signer);
-      auto signed_action = builder.build(action_payload);
-      if (!signed_action.has_value()) {
-        switch (signed_action.error().code) {
-          case hyperliquid::SignedActionErrorCode::nonce_allocator_unavailable:
-            return R"({"ok":false,"error":"nonce_allocator_unavailable"})";
-          case hyperliquid::SignedActionErrorCode::signer_unavailable:
-            return R"({"ok":false,"error":"signer_unavailable"})";
-          default:
-            return R"({"ok":false,"error":"signing_failed"})";
+  auto order_state = std::make_shared<hyperliquid::OrderStateModel>();
+  auto private_async_handler =
+      [router, websocket_gateway, signer, nonce_allocator, order_state,
+       configured, configured_user, signer_available, live_orders_enabled](
+          central::ClientId client_id, std::string_view request,
+          central::EngineConfig::PrivateCompletion completion) {
+        const auto respond = [&completion](std::string response) {
+          completion(std::move(response));
+        };
+        const std::string command = private_command(request);
+        if (command.empty()) {
+          respond(hyperliquid::CommandRouter::error_json(
+              hyperliquid::CommandError{
+                  hyperliquid::CommandErrorCode::missing_command,
+                  "missing private command", "command", "private"}));
+          return;
         }
-      }
-      const std::string envelope = signed_action->serialize_http();
-      if (!live_orders_enabled) {
-        std::string response =
-            R"({"ok":true,"dry_run":true,"envelope":)";
-        response += envelope;
-        response += '}';
-        return response;
-      }
-      if (!gateway)
-        return R"({"ok":false,"error":"upstream_unavailable"})";
-      try {
-        const hyperliquid::transport::ExchangeRequest exchange_request{
-            std::to_string(client_id), envelope};
-        const auto exchange_response = gateway->submit(exchange_request);
-        switch (exchange_response.category()) {
-          case hyperliquid::transport::ExchangeErrorCategory::none:
-            return exchange_response.ok()
-                       ? std::string(exchange_response.exchange_body())
-                       : std::string{
-                             R"({"ok":false,"error":"upstream_error"})"};
-          case hyperliquid::transport::ExchangeErrorCategory::invalid_request:
-          case hyperliquid::transport::ExchangeErrorCategory::upstream_http_error:
-          case hyperliquid::transport::ExchangeErrorCategory::transport_failure:
-          case hyperliquid::transport::ExchangeErrorCategory::response_parse_error:
-            return R"({"ok":false,"error":"upstream_error"})";
+        const auto routed = router->route(command);
+        if (!routed.has_value()) {
+          respond(routed.error().json());
+          return;
         }
-        return R"({"ok":false,"error":"upstream_error"})";
-      } catch (...) {
-        return R"({"ok":false,"error":"upstream_error"})";
-      }
-    } catch (...) {
-      return R"({"ok":false,"error":"signing_failed"})";
-    }
-  };
+        if (routed->kind == hyperliquid::RoutedCommand::Kind::read_only) {
+          respond(routed->response);
+          return;
+        }
+        if (!configured) {
+          respond(R"({"ok":false,"error":"configuration_unavailable"})");
+          return;
+        }
+        if (!signer_available || !signer || !nonce_allocator) {
+          respond(R"({"ok":false,"error":"signer_unavailable"})");
+          return;
+        }
+
+        std::string action_payload;
+        if (routed->kind == hyperliquid::RoutedCommand::Kind::place_order) {
+          const auto* order = routed->order();
+          if (order == nullptr ||
+              hyperliquid::order_payload(*order, action_payload).has_value()) {
+            respond(R"({"ok":false,"error":"invalid_action"})");
+            return;
+          }
+        } else if (routed->kind ==
+                   hyperliquid::RoutedCommand::Kind::cancel_order) {
+          const auto* cancel = routed->cancel();
+          if (cancel == nullptr ||
+              hyperliquid::cancel_payload(*cancel, action_payload).has_value()) {
+            respond(R"({"ok":false,"error":"invalid_action"})");
+            return;
+          }
+        } else {
+          respond(routed->response);
+          return;
+        }
+
+        try {
+          hyperliquid::SignedActionBuilder builder(*nonce_allocator, *signer);
+          auto signed_action = builder.build(action_payload);
+          if (!signed_action.has_value()) {
+            switch (signed_action.error().code) {
+              case hyperliquid::SignedActionErrorCode::nonce_allocator_unavailable:
+                respond(R"({"ok":false,"error":"nonce_allocator_unavailable"})");
+                return;
+              case hyperliquid::SignedActionErrorCode::signer_unavailable:
+                respond(R"({"ok":false,"error":"signer_unavailable"})");
+                return;
+              default:
+                respond(R"({"ok":false,"error":"signing_failed"})");
+                return;
+            }
+          }
+          if (!live_orders_enabled) {
+            std::string response =
+                R"({"ok":true,"dry_run":true,"envelope":)";
+            response += signed_action->serialize_http();
+            response += '}';
+            respond(std::move(response));
+            return;
+          }
+          if (!websocket_gateway) {
+            respond(R"({"ok":false,"error":"upstream_unavailable"})");
+            return;
+          }
+          const bool is_cancel =
+              routed->kind == hyperliquid::RoutedCommand::Kind::cancel_order;
+          auto completion_holder =
+              std::make_shared<central::EngineConfig::PrivateCompletion>(
+                  std::move(completion));
+          try {
+            websocket_gateway->submit(
+                std::string(signed_action->action_json()),
+                std::string(signed_action->signature_json()),
+                [completion_holder, order_state, configured_user, client_id,
+                 is_cancel](hyperliquid::SubmitResult result) {
+                  if (result.ok()) {
+                    hyperliquid::OrderEvent event{
+                        configured_user, std::to_string(client_id),
+                        is_cancel ? hyperliquid::OrderStatus::canceled
+                                  : hyperliquid::OrderStatus::open,
+                        "runtime:" + std::to_string(client_id) +
+                            (is_cancel ? ":cancel:1" : ":placement:1")};
+                    event.sequence = 1U;
+                    (void)order_state->apply_event(event);
+                  }
+                  (*completion_holder)(
+                      result.ok()
+                          ? std::string{R"({"ok":true,"accepted":true})"}
+                          : std::string{
+                                R"({"ok":false,"error":"upstream_error"})"});
+                });
+          } catch (...) {
+            (*completion_holder)(R"({"ok":false,"error":"upstream_error"})");
+          }
+          return;
+        } catch (...) {
+          respond(R"({"ok":false,"error":"upstream_error"})");
+        }
+      };
 
   auto backpressure = std::make_shared<central::BackpressureController>(
       central::BackpressureConfig{100.0, 20.0, 100.0, 20.0, 1024});
   Engine engine({.messages_per_second = 100.0,
                  .burst = 20.0,
                  .shared_token = client_token,
-                 .private_handler = std::move(private_handler),
-                 .backpressure = std::move(backpressure)});
+                 .backpressure = std::move(backpressure),
+                 .private_async_handler = std::move(private_async_handler)});
   auto health = std::make_shared<central::HealthState>();
   auto listener = std::make_shared<Listener>(
       io, tcp::endpoint(tcp::v4(), port), engine, health);
@@ -636,11 +687,13 @@ int main(int argc, char** argv) {
   listener->run();
   health->mark_ready();
   signals.async_wait(
-      [listener, health, &signals](beast::error_code ec, int) {
+      [listener, health, websocket_gateway, &signals](beast::error_code ec,
+                                                       int) {
         if (ec == asio::error::operation_aborted) return;
         if (ec) return;
         health->start_draining();
         listener->stop();
+        if (websocket_gateway) websocket_gateway->close();
         beast::error_code ignored;
         signals.cancel(ignored);
       });

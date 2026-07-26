@@ -66,17 +66,41 @@ enum class Outcome { accepted, rejected, parse_error, transport_error };
   return "rejected";
 }
 
-[[nodiscard]] OrderStatus status_for(Outcome outcome) noexcept {
-  return outcome == Outcome::accepted ? OrderStatus::open : OrderStatus::rejected;
+[[nodiscard]] OrderStatus status_for(
+    Outcome outcome, const OrderGatewayRequestMetadata& metadata) noexcept {
+  if (outcome != Outcome::accepted) return OrderStatus::rejected;
+
+  switch (metadata.kind) {
+    case OrderGatewayEventKind::placement:
+      return OrderStatus::open;
+    case OrderGatewayEventKind::cancel:
+      return OrderStatus::canceled;
+    case OrderGatewayEventKind::fill:
+      // A fill with complete quantities is terminal. If only a positive
+      // partial quantity is available, retain the active partial state; zero
+      // quantities preserve the placement-compatible open state.
+      if (metadata.quantity > 0.0L &&
+          (metadata.filled_quantity >= metadata.quantity ||
+           metadata.remaining_quantity <= 0.0L)) {
+        return OrderStatus::filled;
+      }
+      if (metadata.filled_quantity > 0.0L ||
+          (metadata.quantity > 0.0L &&
+           metadata.remaining_quantity < metadata.quantity)) {
+        return OrderStatus::partially_filled;
+      }
+      return OrderStatus::open;
+  }
+  return OrderStatus::rejected;
 }
 
-
-[[nodiscard]] std::string make_event_id(const ExchangeResponse& response,
-                                         const OrderGatewayRequestMetadata& metadata,
-                                         Outcome outcome) {
+[[nodiscard]] std::string make_event_id(
+    const ExchangeResponse& response,
+    const OrderGatewayRequestMetadata& metadata,
+    Outcome outcome) {
   std::string id;
   id.reserve(response.id.size() + metadata.account.size() +
-             metadata.client_order_id.size() + 32U);
+             metadata.client_order_id.size() + 64U);
   id = "gateway:";
   if (!response.id.empty()) {
     id += response.id;
@@ -87,9 +111,15 @@ enum class Outcome { accepted, rejected, parse_error, transport_error };
     id += metadata.client_order_id;
   }
   id += ':';
+  id += to_string(metadata.kind);
+  id += ":seq=";
+  id += std::to_string(metadata.sequence);
+  id += ':';
   id += outcome_name(outcome);
   return id;
 }
+
+
 
 }  // namespace
 
@@ -111,7 +141,8 @@ OrderEvent OrderGatewayAdapter::to_event(
     const OrderGatewayRequestMetadata& metadata) {
   const Outcome outcome = outcome_for(response);
   OrderEvent event(metadata.account, metadata.client_order_id,
-                   status_for(outcome), make_event_id(response, metadata, outcome));
+                   status_for(outcome, metadata),
+                   make_event_id(response, metadata, outcome));
   event.exchange_order_id = metadata.exchange_order_id;
   event.quantity = metadata.quantity;
   event.filled_quantity = metadata.filled_quantity;

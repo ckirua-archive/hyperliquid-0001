@@ -182,6 +182,22 @@ if(BUILD_TESTING)
   target_link_libraries(subscription-registry-contracts PRIVATE engine hyperliquid)
   add_test(NAME subscription-registry-contracts COMMAND subscription-registry-contracts)
   target_link_libraries(websocket-lifecycle-contracts PRIVATE engine hyperliquid)
+  add_executable(order-gateway-adapter-contracts
+    tests/order_gateway_adapter_contracts.cpp)
+  target_link_libraries(order-gateway-adapter-contracts PRIVATE engine hyperliquid)
+  add_test(NAME order-gateway-adapter-contracts
+           COMMAND order-gateway-adapter-contracts)
+  add_executable(engine-async-contracts tests/engine_async_contracts.cpp)
+  target_link_libraries(engine-async-contracts PRIVATE engine hyperliquid)
+  add_test(NAME engine-async-contracts COMMAND engine-async-contracts)
+  add_executable(websocket-reconnect-contracts
+    tests/websocket_reconnect_contracts.cpp)
+  target_link_libraries(websocket-reconnect-contracts PRIVATE engine hyperliquid)
+  add_test(NAME websocket-reconnect-contracts
+           COMMAND websocket-reconnect-contracts)
+  add_executable(reconciliation-contracts tests/reconciliation_contracts.cpp)
+  target_link_libraries(reconciliation-contracts PRIVATE engine hyperliquid)
+  add_test(NAME reconciliation-contracts COMMAND reconciliation-contracts)
   add_executable(backpressure-contracts tests/backpressure_contracts.cpp)
   target_link_libraries(backpressure-contracts PRIVATE engine hyperliquid)
   add_test(NAME backpressure-contracts COMMAND backpressure-contracts)
