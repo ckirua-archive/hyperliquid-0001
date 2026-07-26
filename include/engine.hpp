@@ -104,7 +104,8 @@ template <typename Send> class Engine {
     std::shared_ptr<Send> sender;
     std::function<std::string(ClientId, std::string_view)> private_handler;
     std::string private_request;
-    std::string response;
+    std::string private_response;
+    std::string_view response;
     {
       std::scoped_lock lock(mutex_);
       const auto it = clients_.find(id);
@@ -146,6 +147,13 @@ template <typename Send> class Engine {
       } else if (response.empty() && !client.bucket.consume()) {
         response = R"({"error":"rate_limited"})";
         if (config_.metrics) config_.metrics->record_rate_limit();
+      } else if (response.empty() && message == R"({"op":"ping"})") {
+        if (!client.authenticated) {
+          response = R"({"error":"unauthorized"})";
+          if (config_.metrics) config_.metrics->record_auth_failure();
+        } else {
+          response = R"({"ok":true,"event":"pong"})";
+        }
       } else if (response.empty()) {
         const auto parsed = JsonObjectParser(message).parse();
         if (parsed.duplicate && config_.metrics) {
@@ -189,9 +197,11 @@ template <typename Send> class Engine {
     }
     if (private_handler) {
       try {
-        response = private_handler(id, private_request);
-        if (response.empty()) {
+        private_response = private_handler(id, private_request);
+        if (private_response.empty()) {
           response = R"({"error":"upstream_invalid_response"})";
+        } else {
+          response = private_response;
         }
       } catch (...) {
         response = R"({"error":"upstream_error"})";

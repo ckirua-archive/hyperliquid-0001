@@ -142,6 +142,8 @@ Measurement run_benchmark(std::size_t messages, bool use_backpressure) {
   engine.detach(kClientId);
 
   if (completed != messages) valid = false;
+  const auto allocations = g_allocations.load(std::memory_order_relaxed);
+  if (allocations != 0U) valid = false;
   std::sort(latencies.begin(), latencies.end());
   const auto elapsed = run_end - run_start;
   const double elapsed_seconds =
@@ -150,8 +152,7 @@ Measurement run_benchmark(std::size_t messages, bool use_backpressure) {
       ? static_cast<double>(messages) / elapsed_seconds : 0.0;
   return {messages, elapsed_seconds, throughput,
           percentile(latencies, 50), percentile(latencies, 95),
-          percentile(latencies, 99),
-          g_allocations.load(std::memory_order_relaxed), valid};
+          percentile(latencies, 99), allocations, valid};
 }
 
 void print_measurement(std::string_view configuration,
