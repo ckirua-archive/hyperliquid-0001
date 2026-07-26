@@ -118,6 +118,69 @@ enum class Outcome { accepted, rejected, parse_error, transport_error };
   id += outcome_name(outcome);
   return id;
 }
+[[nodiscard]] long double result_or_metadata(long double result_value,
+                                              long double metadata_value) noexcept {
+  return result_value != 0.0L ? result_value : metadata_value;
+}
+
+[[nodiscard]] std::string result_or_metadata(const std::string& result_value,
+                                             const std::string& metadata_value) {
+  return result_value.empty() ? metadata_value : result_value;
+}
+
+[[nodiscard]] OrderStatus status_for(
+    const SubmitResult& result, const OrderGatewayRequestMetadata& metadata,
+    long double quantity, long double filled_quantity,
+    long double remaining_quantity) noexcept {
+  if (!result.ok()) return OrderStatus::rejected;
+
+  const bool canceled = metadata.kind == OrderGatewayEventKind::cancel ||
+                        contains_marker(result.status, "cancel");
+  if (canceled) return OrderStatus::canceled;
+
+  const bool explicitly_filled = contains_marker(result.status, "filled") ||
+                                 contains_marker(result.status, "full");
+  const bool explicitly_partial = contains_marker(result.status, "partial");
+  const bool has_complete_quantities =
+      (quantity > 0.0L && filled_quantity >= quantity) ||
+      (quantity > 0.0L && remaining_quantity <= 0.0L);
+  const bool has_partial_quantities =
+      (filled_quantity > 0.0L && remaining_quantity > 0.0L) ||
+      (quantity > 0.0L && filled_quantity > 0.0L &&
+       filled_quantity < quantity) ||
+      (quantity > 0.0L && remaining_quantity > 0.0L &&
+       remaining_quantity < quantity);
+
+  if (explicitly_filled || has_complete_quantities)
+    return OrderStatus::filled;
+  if (explicitly_partial || has_partial_quantities)
+    return OrderStatus::partially_filled;
+  return OrderStatus::open;
+}
+
+[[nodiscard]] std::string submit_event_id(
+    const SubmitResult& result, const OrderGatewayRequestMetadata& metadata,
+    std::string_view client_order_id, std::string_view exchange_order_id,
+    std::uint64_t sequence) {
+  std::string id{"gateway:"};
+  if (!result.request_id.empty()) {
+    id += result.request_id;
+  } else {
+    id += "missing:";
+    id += metadata.account;
+    id += ':';
+    id += client_order_id;
+    id += ':';
+    id += exchange_order_id;
+  }
+  id += ':';
+  id += to_string(metadata.kind);
+  id += ":seq=";
+  id += std::to_string(sequence);
+  id += result.ok() ? ":accepted" : ":rejected";
+  return id;
+}
+
 
 
 
@@ -150,6 +213,34 @@ OrderEvent OrderGatewayAdapter::to_event(
   event.sequence = metadata.sequence;
   return event;
 }
+OrderEvent OrderGatewayAdapter::to_event(
+    const SubmitResult& result, const OrderGatewayRequestMetadata& metadata) {
+  const std::string client_order_id =
+      result_or_metadata(result.client_order_id, metadata.client_order_id);
+  const std::string exchange_order_id =
+      result_or_metadata(result.exchange_order_id, metadata.exchange_order_id);
+  const long double quantity =
+      result_or_metadata(result.quantity, metadata.quantity);
+  const long double filled_quantity =
+      result_or_metadata(result.filled_quantity, metadata.filled_quantity);
+  const long double remaining_quantity =
+      result_or_metadata(result.remaining_quantity, metadata.remaining_quantity);
+  const std::uint64_t sequence =
+      result.sequence != 0U ? result.sequence : metadata.sequence;
+
+  OrderEvent event(
+      metadata.account, client_order_id,
+      status_for(result, metadata, quantity, filled_quantity, remaining_quantity),
+      submit_event_id(result, metadata, client_order_id, exchange_order_id,
+                      sequence));
+  event.exchange_order_id = exchange_order_id;
+  event.quantity = quantity;
+  event.filled_quantity = filled_quantity;
+  event.remaining_quantity = remaining_quantity;
+  event.sequence = sequence;
+  return event;
+}
+
 
 std::optional<std::string> OrderGatewayAdapter::bounded_raw_response(
     std::string_view raw_response, std::size_t max_bytes) {

@@ -13,6 +13,7 @@ Completed in the current implementation:
 The current deterministic Debug suite passes 28/28 tests. No real exchange credentials or live testnet traffic are part of the local verification.
 
 ## Phase 5 — Exchange response fidelity
+**Status:** Complete — deterministic response fidelity contracts pass in Debug and sanitizer builds.
 
 **Goal:** Preserve enough exchange data to model order state correctly.
 
@@ -22,7 +23,11 @@ The current deterministic Debug suite passes 28/28 tests. No real exchange crede
 - Map typed responses through `OrderGatewayAdapter` into `OrderStateModel`.
 - Keep raw payload retention bounded and redacted.
 
-**Acceptance:** placement, partial fill, full fill, cancel, rejection, malformed response, and transport failure each produce the correct state transition and stable client response.
+**Acceptance:**
+- Typed `SubmitResult` metadata is optional and preserves request/correlation ID, exchange order ID, client order ID, status, reason/category, quantity, filled quantity, remaining quantity, and sequence; absent fields retain defaults.
+- The WebSocket response parser reads top-level metadata when present and maps accepted placement to open, fills to partial/filled based on quantities, cancels to canceled, and failures to rejected while retaining structured reason/category.
+- `OrderGatewayAdapter` maps the typed response metadata and lifecycle outcome into the corresponding `OrderStateModel` transition without losing correlation or order identity.
+- Client serialization exposes only the stable redacted response contract and never retains or emits signatures, private keys, signed payloads, or unbounded raw response bodies.
 
 ## Phase 6 — Reconnect reconciliation
 

@@ -10,6 +10,7 @@
 #include <boost/system/error_code.hpp>
 
 #include <openssl/ssl.h>
+#include <cmath>
 #include <atomic>
 
 
@@ -37,79 +38,222 @@ using WsStream = websocket::stream<asio::ssl::stream<tcp::socket>>;
   return Error{ErrorCode::gateway_unavailable, std::move(message)};
 }
 
-[[nodiscard]] bool json_string_member(std::string_view text, std::string_view key,
-                                      std::string_view expected) noexcept {
-  const std::string needle = std::string{"\""} + std::string{key} + "\"";
-  std::size_t at = text.find(needle);
-  while (at != std::string_view::npos) {
-    std::size_t cursor = at + needle.size();
-    while (cursor < text.size() && (text[cursor] == ' ' || text[cursor] == '\t' ||
-                                    text[cursor] == '\n' || text[cursor] == '\r')) {
-      ++cursor;
-    }
-    if (cursor >= text.size() || text[cursor] != ':') {
-      at = text.find(needle, at + 1U);
-      continue;
-    }
+constexpr std::size_t kMaxResponseStringLength = 256U;
+constexpr std::size_t kMaxResponseNumberLength = 64U;
+
+void skip_json_whitespace(std::string_view text, std::size_t& cursor) noexcept {
+  while (cursor < text.size() &&
+         (text[cursor] == ' ' || text[cursor] == '\t' || text[cursor] == '\n' ||
+          text[cursor] == '\r')) {
     ++cursor;
-    while (cursor < text.size() && (text[cursor] == ' ' || text[cursor] == '\t' ||
-                                    text[cursor] == '\n' || text[cursor] == '\r')) {
+  }
+}
+
+bool skip_json_string(std::string_view text, std::size_t& cursor) noexcept {
+  if (cursor >= text.size() || text[cursor] != '"') return false;
+  ++cursor;
+  bool escaped = false;
+  for (; cursor < text.size(); ++cursor) {
+    const char character = text[cursor];
+    if (escaped) {
+      escaped = false;
+    } else if (character == '\\') {
+      escaped = true;
+    } else if (character == '"') {
       ++cursor;
+      return true;
     }
-    if (cursor >= text.size() || text[cursor] != '"') return false;
-    ++cursor;
-    std::string value;
-    value.reserve(expected.size());
-    bool escaped = false;
-    for (; cursor < text.size(); ++cursor) {
-      const char character = text[cursor];
-      if (escaped) {
-        value.push_back(character);
-        escaped = false;
-      } else if (character == '\\') {
-        escaped = true;
-      } else if (character == '"') {
-        return value == expected;
-      } else {
-        value.push_back(character);
-      }
-    }
-    return false;
   }
   return false;
 }
 
-[[nodiscard]] std::optional<std::uint64_t> json_number_member(
-    std::string_view text, std::string_view key) noexcept {
-  const std::string needle = std::string{"\""} + std::string{key} + "\"";
-  std::size_t at = text.find(needle);
-  while (at != std::string_view::npos) {
-    std::size_t cursor = at + needle.size();
-    while (cursor < text.size() && (text[cursor] == ' ' || text[cursor] == '\t' ||
-                                    text[cursor] == '\n' || text[cursor] == '\r')) {
-      ++cursor;
+bool skip_json_value(std::string_view text, std::size_t& cursor) noexcept {
+  if (cursor >= text.size()) return false;
+  if (text[cursor] == '"') return skip_json_string(text, cursor);
+  if (text[cursor] == '{' || text[cursor] == '[') {
+    std::size_t depth = 0U;
+    for (; cursor < text.size(); ++cursor) {
+      if (text[cursor] == '"') {
+        if (!skip_json_string(text, cursor)) return false;
+        --cursor;
+      } else if (text[cursor] == '{' || text[cursor] == '[') {
+        ++depth;
+      } else if (text[cursor] == '}' || text[cursor] == ']') {
+        if (depth == 0U) return false;
+        --depth;
+        ++cursor;
+        if (depth == 0U) return true;
+      }
     }
-    if (cursor >= text.size() || text[cursor] != ':') {
-      at = text.find(needle, at + 1U);
-      continue;
-    }
+    return false;
+  }
+  const std::size_t begin = cursor;
+  while (cursor < text.size() && text[cursor] != ',' && text[cursor] != '}' &&
+         text[cursor] != ']' && text[cursor] != ' ' && text[cursor] != '\t' &&
+         text[cursor] != '\n' && text[cursor] != '\r') {
     ++cursor;
-    while (cursor < text.size() && (text[cursor] == ' ' || text[cursor] == '\t' ||
-                                    text[cursor] == '\n' || text[cursor] == '\r')) {
-      ++cursor;
+  }
+  return begin != cursor;
+}
+
+std::optional<std::size_t> json_top_level_value(std::string_view text,
+                                                std::string_view key) noexcept {
+  std::size_t cursor = 0U;
+  skip_json_whitespace(text, cursor);
+  if (cursor >= text.size() || text[cursor] != '{') return std::nullopt;
+  ++cursor;
+  for (;;) {
+    skip_json_whitespace(text, cursor);
+    if (cursor >= text.size()) return std::nullopt;
+    if (text[cursor] == '}') return std::nullopt;
+    ++cursor;
+    bool escaped = false;
+    bool key_matches = true;
+    std::size_t key_offset = 0U;
+    for (; cursor < text.size(); ++cursor) {
+      const char character = text[cursor];
+      if (escaped) {
+        escaped = false;
+        key_matches = false;
+      } else if (character == '\\') {
+        escaped = true;
+        key_matches = false;
+      } else if (character == '"') {
+        break;
+      } else {
+        if (key_offset >= key.size() || character != key[key_offset]) {
+          key_matches = false;
+        }
+        ++key_offset;
+      }
     }
-    const std::size_t begin = cursor;
-    while (cursor < text.size() && text[cursor] >= '0' && text[cursor] <= '9') ++cursor;
-    if (begin == cursor) return std::nullopt;
-    std::uint64_t value = 0;
-    const auto parsed = std::from_chars(text.data() + begin, text.data() + cursor,
-                                        value);
-    if (parsed.ec != std::errc{} || parsed.ptr != text.data() + cursor) {
-      return std::nullopt;
+    if (cursor >= text.size() || escaped) return std::nullopt;
+    const bool exact_key = key_matches && key_offset == key.size();
+    ++cursor;
+    skip_json_whitespace(text, cursor);
+    if (cursor >= text.size() || text[cursor] != ':') return std::nullopt;
+    ++cursor;
+    skip_json_whitespace(text, cursor);
+    if (cursor >= text.size()) return std::nullopt;
+    if (exact_key) return cursor;
+    if (!skip_json_value(text, cursor)) return std::nullopt;
+    skip_json_whitespace(text, cursor);
+    if (cursor >= text.size() || text[cursor] == '}') return std::nullopt;
+    if (text[cursor] != ',') return std::nullopt;
+    ++cursor;
+  }
+}
+
+std::optional<std::string> json_string_at(std::string_view text,
+                                          std::size_t cursor) {
+  if (cursor >= text.size() || text[cursor] != '"') return std::nullopt;
+  ++cursor;
+  std::string value;
+  value.reserve(kMaxResponseStringLength);
+  bool escaped = false;
+  for (; cursor < text.size(); ++cursor) {
+    const char character = text[cursor];
+    if (escaped) {
+      if (value.size() == kMaxResponseStringLength) return std::nullopt;
+      value.push_back(character);
+      escaped = false;
+    } else if (character == '\\') {
+      escaped = true;
+    } else if (character == '"') {
+      return value;
+    } else {
+      if (value.size() == kMaxResponseStringLength) return std::nullopt;
+      value.push_back(character);
     }
-    return value;
   }
   return std::nullopt;
+}
+
+[[nodiscard]] std::optional<std::string> json_string_member(
+    std::string_view text, std::string_view key) {
+  const auto value = json_top_level_value(text, key);
+  if (!value.has_value()) return std::nullopt;
+  return json_string_at(text, *value);
+}
+
+[[nodiscard]] bool json_string_member(std::string_view text, std::string_view key,
+                                      std::string_view expected) {
+  const auto value = json_string_member(text, key);
+  return value.has_value() && *value == expected;
+}
+
+std::optional<std::string_view> json_number_at(std::string_view text,
+                                               std::size_t cursor) noexcept {
+  if (cursor >= text.size()) return std::nullopt;
+  const std::size_t begin = cursor;
+  while (cursor < text.size() && text[cursor] != ',' && text[cursor] != '}' &&
+         text[cursor] != ']' && text[cursor] != ' ' && text[cursor] != '\t' &&
+         text[cursor] != '\n' && text[cursor] != '\r') {
+    ++cursor;
+  }
+  if (begin == cursor || cursor - begin > kMaxResponseNumberLength) {
+    return std::nullopt;
+  }
+  return text.substr(begin, cursor - begin);
+}
+
+[[nodiscard]] std::optional<std::uint64_t> json_number_member(
+    std::string_view text, std::string_view key) noexcept {
+  const auto value_at = json_top_level_value(text, key);
+  if (!value_at.has_value()) return std::nullopt;
+  std::size_t cursor = *value_at;
+  if (cursor < text.size() && text[cursor] == '"') {
+    const auto string = json_string_at(text, cursor);
+    if (!string.has_value() || string->size() > kMaxResponseNumberLength) {
+      return std::nullopt;
+    }
+    std::uint64_t result = 0U;
+    const auto parsed = std::from_chars(string->data(),
+                                        string->data() + string->size(), result);
+    if (parsed.ec != std::errc{} ||
+        parsed.ptr != string->data() + string->size()) {
+      return std::nullopt;
+    }
+    return result;
+  }
+  const auto number = json_number_at(text, cursor);
+  if (!number.has_value()) return std::nullopt;
+  std::uint64_t result = 0U;
+  const auto parsed = std::from_chars(number->data(),
+                                      number->data() + number->size(), result);
+  if (parsed.ec != std::errc{} || parsed.ptr != number->data() + number->size()) {
+    return std::nullopt;
+  }
+  return result;
+}
+
+[[nodiscard]] std::optional<long double> json_decimal_member(
+    std::string_view text, std::string_view key) noexcept {
+  const auto value_at = json_top_level_value(text, key);
+  if (!value_at.has_value()) return std::nullopt;
+  std::size_t cursor = *value_at;
+  std::string owned;
+  std::string_view number;
+  if (cursor < text.size() && text[cursor] == '"') {
+    const auto string = json_string_at(text, cursor);
+    if (!string.has_value() || string->size() > kMaxResponseNumberLength) {
+      return std::nullopt;
+    }
+    owned = *string;
+    number = owned;
+  } else {
+    const auto raw = json_number_at(text, cursor);
+    if (!raw.has_value()) return std::nullopt;
+    number = *raw;
+  }
+  long double result = 0.0L;
+  const auto parsed = std::from_chars(number.data(), number.data() + number.size(),
+                                      result, std::chars_format::general);
+  if (parsed.ec != std::errc{} || parsed.ptr != number.data() + number.size() ||
+      !std::isfinite(result)) {
+    return std::nullopt;
+  }
+  return result;
 }
 
 
@@ -449,16 +593,58 @@ struct HyperliquidWebSocketGateway::Impl {
     SubmitCallback callback = std::move(found->second.callback);
     pending.erase(found);
     remember_completed(*response_id);
+
+    const auto status = json_string_member(text, "status");
     const bool failed = json_string_member(text, "type", "error") ||
                         json_string_member(text, "status", "err") ||
                         json_string_member(text, "status", "error");
-    if (!failed && json_string_member(text, "status", "ok")) {
-      handling.result = SubmitResult{true, std::nullopt};
-    } else if (failed) {
-      handling.result = SubmitResult{false, transport_error("Hyperliquid rejected post request")};
-    } else {
-      handling.result = SubmitResult{false, transport_error("unrecognized Hyperliquid post response")};
+    SubmitResult result{false, std::nullopt};
+    if (status.has_value()) result.status = *status;
+    if (const auto value = json_string_member(text, "request_id"); value.has_value()) {
+      result.request_id = *value;
+    } else if (const auto value = json_string_member(text, "correlation_id");
+               value.has_value()) {
+      result.request_id = *value;
     }
+    if (const auto value = json_string_member(text, "exchange_order_id");
+        value.has_value()) {
+      result.exchange_order_id = *value;
+    }
+    if (const auto value = json_string_member(text, "client_order_id");
+        value.has_value()) {
+      result.client_order_id = *value;
+    }
+    if (const auto value = json_string_member(text, "reason"); value.has_value()) {
+      result.reason = *value;
+    } else if (const auto value = json_string_member(text, "category");
+               value.has_value()) {
+      result.reason = *value;
+    }
+    if (const auto value = json_decimal_member(text, "quantity"); value.has_value()) {
+      result.quantity = *value;
+    }
+    if (const auto value = json_decimal_member(text, "filled_quantity");
+        value.has_value()) {
+      result.filled_quantity = *value;
+    }
+    if (const auto value = json_decimal_member(text, "remaining_quantity");
+        value.has_value()) {
+      result.remaining_quantity = *value;
+    }
+    if (const auto value = json_number_member(text, "sequence"); value.has_value()) {
+      result.sequence = *value;
+    }
+
+    if (!failed && status.has_value() && *status == "ok") {
+      result.accepted = true;
+      result.error.reset();
+    } else if (failed) {
+      if (!status.has_value()) result.status = "rejected";
+      result.error = transport_error("Hyperliquid rejected post request");
+    } else {
+      result.error = transport_error("unrecognized Hyperliquid post response");
+    }
+    handling.result = std::move(result);
     handling.status = WebSocketResponseStatus::delivered;
     if (callback) callback(handling.result);
     return handling;

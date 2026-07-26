@@ -114,6 +114,22 @@ class Signer {
 struct SubmitResult {
   bool accepted{false};
   std::optional<Error> error;
+
+  // Correlation and order identifiers; empty when the response omits them.
+  std::string request_id;
+  std::string exchange_order_id;
+  std::string client_order_id;
+  // Bounded, redacted textual metadata only; raw responses and credentials are
+  // never retained in this result.
+  std::string status;
+  std::string reason;
+  // Quantities are base-asset units; zero means the response omitted the value.
+  long double quantity{0.0L};
+  long double filled_quantity{0.0L};
+  long double remaining_quantity{0.0L};
+  // Exchange sequence number; zero means unavailable.
+  std::uint64_t sequence{0};
+
   [[nodiscard]] bool ok() const noexcept { return accepted && !error.has_value(); }
 };
 

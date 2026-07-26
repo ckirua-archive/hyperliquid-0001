@@ -187,6 +187,13 @@ if(BUILD_TESTING)
   target_link_libraries(order-gateway-adapter-contracts PRIVATE engine hyperliquid)
   add_test(NAME order-gateway-adapter-contracts
            COMMAND order-gateway-adapter-contracts)
+  add_executable(response-fidelity-contracts
+    tests/response_fidelity_contracts.cpp)
+  target_link_libraries(response-fidelity-contracts PRIVATE engine hyperliquid)
+  add_test(NAME response-fidelity-contracts COMMAND response-fidelity-contracts)
+  add_executable(client-response-contracts tests/client_response_contracts.cpp)
+  target_link_libraries(client-response-contracts PRIVATE engine hyperliquid)
+  add_test(NAME client-response-contracts COMMAND client-response-contracts)
   add_executable(engine-async-contracts tests/engine_async_contracts.cpp)
   target_link_libraries(engine-async-contracts PRIVATE engine hyperliquid)
   add_test(NAME engine-async-contracts COMMAND engine-async-contracts)

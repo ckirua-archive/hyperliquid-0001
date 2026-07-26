@@ -1,6 +1,8 @@
 #pragma once
 
 #include "exchange_gateway.hpp"
+#include "hyperliquid.hpp"
+
 #include "order_state.hpp"
 
 #include <cstddef>
@@ -77,11 +79,21 @@ class OrderGatewayAdapter final {
       const transport::ExchangeResponse& response,
       const OrderGatewayRequestMetadata& metadata);
 
+  [[nodiscard]] static OrderEvent to_event(
+      const SubmitResult& result,
+      const OrderGatewayRequestMetadata& metadata);
+
   [[nodiscard]] static OrderEvent event_from_response(
       const transport::ExchangeResponse& response,
       const OrderGatewayRequestMetadata& metadata) {
     return to_event(response, metadata);
   }
+  [[nodiscard]] static OrderEvent event_from_response(
+      const SubmitResult& result,
+      const OrderGatewayRequestMetadata& metadata) {
+    return to_event(result, metadata);
+  }
+
 
   // Returns a bounded diagnostic copy only for response text that does not
   // contain key/signature material. No signed request payload is accepted by
