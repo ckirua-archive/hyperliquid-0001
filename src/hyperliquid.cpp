@@ -82,6 +82,38 @@ std::optional<Error> validate(const CancelRequest& request) {
   return std::nullopt;
 }
 
+std::optional<Error> validate(const AmendRequest& request) {
+  if (request.order_id == 0) {
+    return make_error(ErrorCode::invalid_order_id,
+                      "order_id must be greater than zero");
+  }
+  return validate(request.order);
+}
+
+std::optional<Error> validate(const BatchOrderRequest& request) {
+  if (request.orders.empty()) {
+    return make_error(ErrorCode::empty_batch, "orders must not be empty");
+  }
+  for (const auto& order : request.orders) {
+    if (const auto error = validate(order); error.has_value()) {
+      return make_error(ErrorCode::invalid_batch, error->message);
+    }
+  }
+  return std::nullopt;
+}
+
+std::optional<Error> validate(const BatchCancelRequest& request) {
+  if (request.cancels.empty()) {
+    return make_error(ErrorCode::empty_batch, "cancels must not be empty");
+  }
+  for (const auto& cancel : request.cancels) {
+    if (const auto error = validate(cancel); error.has_value()) {
+      return make_error(ErrorCode::invalid_batch, error->message);
+    }
+  }
+  return std::nullopt;
+}
+
 std::string escape_json_string(std::string_view value) {
   std::string escaped;
   escaped.reserve(value.size());
@@ -123,13 +155,10 @@ std::string escape_json_string(std::string_view value) {
   return escaped;
 }
 
-std::optional<Error> order_payload(const OrderRequest& request,
-                                   std::string& payload) {
-  if (const auto error = validate(request); error.has_value()) return error;
+namespace {
 
-  payload.clear();
-  payload.reserve(128U + request.price.size() + request.size.size());
-  payload += R"({"action":"order","orders":[{"a":)";
+void append_order_json(std::string& payload, const OrderRequest& request) {
+  payload += R"({"a":)";
   payload += std::to_string(request.asset);
   payload += R"(,"b":)";
   payload += request.is_buy ? "true" : "false";
@@ -141,7 +170,20 @@ std::optional<Error> order_payload(const OrderRequest& request,
   payload += request.reduce_only ? "true" : "false";
   payload += R"(,"t":{"limit":{"tif":")";
   payload += escape_json_string(request.time_in_force);
-  payload += R"("}}}],"grouping":"na"})";
+  payload += R"("}}})";
+}
+
+}  // namespace
+
+std::optional<Error> order_payload(const OrderRequest& request,
+                                   std::string& payload) {
+  if (const auto error = validate(request); error.has_value()) return error;
+
+  payload.clear();
+  payload.reserve(128U + request.price.size() + request.size.size());
+  payload += R"({"action":"order","orders":[)";
+  append_order_json(payload, request);
+  payload += R"(],"grouping":"na"})";
   return std::nullopt;
 }
 
@@ -157,6 +199,62 @@ std::optional<Error> cancel_payload(const CancelRequest& request,
   payload += std::to_string(request.order_id);
   payload += R"(}]})";
   return std::nullopt;
+}
+
+std::optional<Error> amend_payload(const AmendRequest& request,
+                                   std::string& payload) {
+  if (const auto error = validate(request); error.has_value()) return error;
+
+  payload.clear();
+  payload.reserve(160U + request.order.price.size() + request.order.size.size());
+  payload += R"({"action":"batchModify","modifies":[{"oid":)";
+  payload += std::to_string(request.order_id);
+  payload += R"(,"order":)";
+  append_order_json(payload, request.order);
+  payload += R"(}]})";
+  return std::nullopt;
+}
+
+std::optional<Error> batch_order_payload(const BatchOrderRequest& request,
+                                         std::string& payload) {
+  if (const auto error = validate(request); error.has_value()) return error;
+
+  payload.clear();
+  payload += R"({"action":"order","orders":[)";
+  for (std::size_t index = 0; index < request.orders.size(); ++index) {
+    if (index != 0) payload.push_back(',');
+    append_order_json(payload, request.orders[index]);
+  }
+  payload += R"(],"grouping":"na"})";
+  return std::nullopt;
+}
+
+std::optional<Error> batch_cancel_payload(const BatchCancelRequest& request,
+                                           std::string& payload) {
+  if (const auto error = validate(request); error.has_value()) return error;
+
+  payload.clear();
+  payload += R"({"action":"cancel","cancels":[)";
+  for (std::size_t index = 0; index < request.cancels.size(); ++index) {
+    if (index != 0) payload.push_back(',');
+    payload += R"({"a":)";
+    payload += std::to_string(request.cancels[index].asset);
+    payload += R"(,"o":)";
+    payload += std::to_string(request.cancels[index].order_id);
+    payload += "}";
+  }
+  payload += R"(]})";
+  return std::nullopt;
+}
+
+std::optional<Error> modify_payload(const ModifyRequest& request,
+                                    std::string& payload) {
+  return amend_payload(request, payload);
+}
+
+std::optional<Error> batch_place_payload(const BatchPlaceRequest& request,
+                                         std::string& payload) {
+  return batch_order_payload(request, payload);
 }
 
 PrivateActionBoundary::PrivateActionBoundary(Signer* signer,

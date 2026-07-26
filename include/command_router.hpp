@@ -40,10 +40,24 @@ struct CommandError {
 };
 
 struct RoutedCommand {
-  enum class Kind { place_order, cancel_order, read_only };
+  enum class Kind {
+    place_order,
+    cancel_order,
+    amend_order,
+    modify_order = amend_order,
+    batch_place_orders,
+    batch_place_order = batch_place_orders,
+    batch_place = batch_place_orders,
+    batch_cancel_orders,
+    batch_cancel_order = batch_cancel_orders,
+    batch_cancel = batch_cancel_orders,
+    read_only
+  };
 
   Kind kind{Kind::read_only};
-  std::variant<std::monostate, OrderRequest, CancelRequest> request;
+  std::variant<std::monostate, OrderRequest, CancelRequest, AmendRequest,
+               BatchOrderRequest, BatchCancelRequest>
+      request;
   // For actions this is the deterministic local acknowledgement.  For a
   // read-only command this is the handler's response body, byte-for-byte.
   std::string response;
@@ -51,6 +65,16 @@ struct RoutedCommand {
 
   [[nodiscard]] const OrderRequest* order() const noexcept;
   [[nodiscard]] const CancelRequest* cancel() const noexcept;
+  [[nodiscard]] const AmendRequest* amend() const noexcept;
+  [[nodiscard]] const BatchOrderRequest* batch_orders() const noexcept;
+  [[nodiscard]] const BatchCancelRequest* batch_cancels() const noexcept;
+  [[nodiscard]] const AmendRequest* modify() const noexcept { return amend(); }
+  [[nodiscard]] const BatchOrderRequest* batch_place() const noexcept {
+    return batch_orders();
+  }
+  [[nodiscard]] const BatchCancelRequest* batch_cancel() const noexcept {
+    return batch_cancels();
+  }
   [[nodiscard]] bool is_read_only() const noexcept {
     return kind == Kind::read_only;
   }

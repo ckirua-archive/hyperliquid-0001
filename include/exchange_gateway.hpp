@@ -2,6 +2,8 @@
 
 #include "hyperliquid_http.hpp"
 
+#include <optional>
+
 #include <string>
 #include <string_view>
 #include <utility>
@@ -20,12 +22,41 @@ enum class ExchangeErrorCategory {
   invalid_request,
   upstream_http_error,
   transport_failure,
+  response_parse_error,
 
   // Descriptive aliases retained as part of the stable category vocabulary.
   accepted = none,
   invalid = invalid_request,
   upstream_error = upstream_http_error,
   transport_error = transport_failure,
+};
+
+// The exchange protocol's decision, decoded without discarding the original
+// response. A response is accepted only when it does not explicitly report a
+// rejection and its body is a valid JSON object.
+struct ExchangeDecision {
+  enum class Kind {
+    accepted,
+    rejected,
+    malformed,
+  };
+
+  Kind kind{Kind::rejected};
+  std::optional<std::string> status;
+  std::optional<std::string> reason;
+  std::string raw_body;
+
+  [[nodiscard]] bool is_accepted() const noexcept {
+    return kind == Kind::accepted;
+  }
+  [[nodiscard]] bool is_rejected() const noexcept {
+    return kind == Kind::rejected;
+  }
+  [[nodiscard]] bool is_malformed() const noexcept {
+    return kind == Kind::malformed;
+  }
+  [[nodiscard]] bool accepted() const noexcept { return is_accepted(); }
+  [[nodiscard]] bool rejected() const noexcept { return is_rejected(); }
 };
 
 // The result of one synchronous exchange submission. id is copied from the
@@ -38,6 +69,7 @@ struct ExchangeResponse {
   std::string body;
   ExchangeErrorCategory error_category{ExchangeErrorCategory::none};
   std::string error;
+  ExchangeDecision decision;
 
   [[nodiscard]] bool ok() const noexcept {
     return accepted && error_category == ExchangeErrorCategory::none;
@@ -50,6 +82,7 @@ struct ExchangeResponse {
 };
 
 using ExchangeErrorCode = ExchangeErrorCategory;
+
 
 // Synchronous /exchange wrapper. It performs exactly one HttpTransport call;
 // retries and payload logging are intentionally outside this boundary.

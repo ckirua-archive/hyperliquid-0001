@@ -5,6 +5,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace hyperliquid {
 
@@ -24,6 +25,25 @@ struct CancelRequest {
   std::uint64_t order_id{0};
 };
 
+// A modify/amend action identifies the existing order and supplies a complete
+// replacement limit order.  Partial updates are intentionally not represented.
+struct AmendRequest {
+  std::uint64_t order_id{0};
+  OrderRequest order;
+};
+
+using ModifyRequest = AmendRequest;
+
+struct BatchOrderRequest {
+  std::vector<OrderRequest> orders;
+};
+
+using BatchPlaceRequest = BatchOrderRequest;
+
+struct BatchCancelRequest {
+  std::vector<CancelRequest> cancels;
+};
+
 enum class ErrorCode {
   invalid_asset,
   missing_price,
@@ -32,6 +52,8 @@ enum class ErrorCode {
   invalid_size,
   invalid_time_in_force,
   invalid_order_id,
+  empty_batch,
+  invalid_batch,
   signer_unavailable,
   signing_failed,
   gateway_unavailable,
@@ -49,6 +71,9 @@ struct Error {
 [[nodiscard]] std::optional<Error> validate(const OrderRequest& request);
 [[nodiscard]] std::optional<Error> validate(const CancelRequest& request);
 
+[[nodiscard]] std::optional<Error> validate(const AmendRequest& request);
+[[nodiscard]] std::optional<Error> validate(const BatchOrderRequest& request);
+[[nodiscard]] std::optional<Error> validate(const BatchCancelRequest& request);
 // Escapes a UTF-8 string according to JSON string rules.  The input is not
 // otherwise interpreted or normalized.
 [[nodiscard]] std::string escape_json_string(std::string_view value);
@@ -59,6 +84,18 @@ struct Error {
                                                  std::string& payload);
 [[nodiscard]] std::optional<Error> cancel_payload(const CancelRequest& request,
                                                   std::string& payload);
+[[nodiscard]] std::optional<Error> amend_payload(const AmendRequest& request,
+                                                 std::string& payload);
+[[nodiscard]] std::optional<Error> batch_order_payload(
+    const BatchOrderRequest& request, std::string& payload);
+[[nodiscard]] std::optional<Error> batch_cancel_payload(
+    const BatchCancelRequest& request, std::string& payload);
+
+// Descriptive aliases retained for callers that use the command terminology.
+[[nodiscard]] std::optional<Error> modify_payload(const ModifyRequest& request,
+                                                  std::string& payload);
+[[nodiscard]] std::optional<Error> batch_place_payload(
+    const BatchPlaceRequest& request, std::string& payload);
 
 struct SignResult {
   std::string signature;

@@ -1,0 +1,94 @@
+#pragma once
+
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+
+namespace hyperliquid {
+
+// Only identifiers are retained. In particular, a signed request payload is
+// never part of this key or of the deduplicator's state.
+struct RequestKey {
+  std::uint64_t client_id{0};
+  std::string request_id;
+
+  friend bool operator==(const RequestKey&, const RequestKey&) = default;
+};
+
+struct RequestKeyHash {
+  [[nodiscard]] std::size_t operator()(const RequestKey& key) const noexcept;
+};
+
+enum class Reservation {
+  reserved,
+  in_flight,
+  completed,
+  capacity_exhausted,
+};
+
+[[nodiscard]] std::string_view to_string(Reservation status) noexcept;
+
+class RequestDeduplicator final {
+ public:
+  using Clock = std::chrono::steady_clock;
+  using Duration = Clock::duration;
+  using Reservation = hyperliquid::Reservation;
+
+  struct Config {
+    std::size_t max_entries{1024};
+    Duration ttl{std::chrono::minutes(5)};
+  };
+
+  explicit RequestDeduplicator(Config config);
+  RequestDeduplicator(std::size_t max_entries, Duration ttl);
+
+  RequestDeduplicator(const RequestDeduplicator&) = delete;
+  RequestDeduplicator& operator=(const RequestDeduplicator&) = delete;
+  RequestDeduplicator(RequestDeduplicator&&) = delete;
+  RequestDeduplicator& operator=(RequestDeduplicator&&) = delete;
+
+  // Reserves a new key, or reports why an existing reservation cannot be
+  // reused. The map stores only client_id and request_id.
+  [[nodiscard]] Reservation reserve(const RequestKey& key);
+  [[nodiscard]] Reservation reserve(std::uint64_t client_id,
+                                     std::string_view request_id);
+
+  // Marks an in-flight key as completed. Completion starts the TTL. Unknown
+  // keys and already-completed keys are harmless no-ops.
+  void complete(const RequestKey& key);
+  void complete(std::uint64_t client_id, std::string_view request_id);
+
+  // Releases an in-flight key without retaining a completed marker. Unknown
+  // keys and already-expired keys are harmless no-ops.
+  void release(const RequestKey& key);
+  void release(std::uint64_t client_id, std::string_view request_id);
+
+  // Removes completed markers whose TTL has elapsed and returns the number
+  // removed. In-flight reservations are never expired implicitly.
+  [[nodiscard]] std::size_t purge_expired();
+
+  [[nodiscard]] std::size_t size() const;
+  [[nodiscard]] std::size_t max_entries() const noexcept { return config_.max_entries; }
+  [[nodiscard]] Duration ttl() const noexcept { return config_.ttl; }
+
+ private:
+  struct Entry {
+    bool completed{false};
+    Clock::time_point completed_at{};
+  };
+
+  using Entries = std::unordered_map<RequestKey, Entry, RequestKeyHash>;
+
+  [[nodiscard]] bool expired(const Entry& entry, Clock::time_point now) const noexcept;
+  std::size_t purge_expired_unlocked(Clock::time_point now) noexcept;
+
+  Config config_;
+  mutable std::mutex mutex_;
+  Entries entries_;
+};
+
+}  // namespace hyperliquid

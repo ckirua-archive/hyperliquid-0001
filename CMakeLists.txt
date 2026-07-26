@@ -57,6 +57,7 @@ add_library(hyperliquid STATIC
   src/evm_signer.cpp
   src/action_hash.cpp
   src/exchange_gateway.cpp
+  src/request_deduplicator.cpp
 )
 target_include_directories(hyperliquid PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_compile_options(hyperliquid PRIVATE -Wall -Wextra -Wpedantic -Wconversion)
@@ -100,5 +101,14 @@ if(BUILD_TESTING)
   target_link_libraries(identity-binding-contracts PRIVATE engine hyperliquid)
   add_test(NAME identity-binding-contracts COMMAND identity-binding-contracts)
   add_test(NAME exchange-gateway-contracts COMMAND exchange-gateway-contracts)
+  add_executable(action-semantics-contracts tests/action_semantics_contracts.cpp)
+  target_link_libraries(action-semantics-contracts PRIVATE engine hyperliquid)
+  add_test(NAME action-semantics-contracts COMMAND action-semantics-contracts)
+  add_executable(exchange-response-contracts tests/exchange_response_contracts.cpp)
+  target_link_libraries(exchange-response-contracts PRIVATE engine hyperliquid)
+  add_test(NAME exchange-response-contracts COMMAND exchange-response-contracts)
+  add_executable(request-deduplicator-contracts tests/request_deduplicator_contracts.cpp)
+  target_link_libraries(request-deduplicator-contracts PRIVATE engine hyperliquid)
+  add_test(NAME request-deduplicator-contracts COMMAND request-deduplicator-contracts)
   add_test(NAME guarded-signer-contracts COMMAND guarded-signer-contracts)
 endif()
