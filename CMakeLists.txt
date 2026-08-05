@@ -132,6 +132,7 @@ add_library(hyperliquid STATIC
 
   # Client protocol and request identity.
   src/protocol/client_queries.cpp
+  src/protocol/client_outcome_serializer.cpp
   src/protocol/command_router.cpp
   src/protocol/request_deduplicator.cpp
 

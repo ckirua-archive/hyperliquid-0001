@@ -1,186 +1,401 @@
-#include "hyperliquid.hpp"
+#include "client_outcome_serializer.hpp"
 
+#include <array>
 #include <cassert>
-#include <iomanip>
-#include <sstream>
+#include <cstdint>
+#include <limits>
+#include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace {
 
-std::string json_string(std::string_view value) {
-  std::string escaped;
-  escaped.reserve(value.size() + 2U);
-  escaped.push_back('"');
-  for (const char character : value) {
-    if (character == '"' || character == '\\') {
-      escaped.push_back('\\');
+central::PrincipalId principal(std::string_view value = "desk/alice") {
+  auto parsed = central::PrincipalId::parse(value);
+  assert(parsed.has_value());
+  return std::move(*parsed);
+}
+
+hyperliquid::DecimalQuantity quantity(std::string_view value) {
+  auto parsed = hyperliquid::parse_decimal_quantity(value);
+  assert(parsed.has_value());
+  return std::move(*parsed);
+}
+
+hyperliquid::PersistedOrderOutcome baseline() {
+  return {
+      {
+          hyperliquid::CanonicalOrderOutcome::accepted,
+          hyperliquid::OutcomeSource::exchange_response,
+          hyperliquid::OutcomeFailureCategory::none,
+          hyperliquid::OutcomeReason::acknowledged,
+          {principal(), "request-1", "client-1", std::nullopt, 91U},
+          {},
+          std::nullopt,
+          hyperliquid::SubmissionPhase::awaiting_reply,
+          false,
+          true,
+          false,
+      },
+      1007U,
+      {},
+  };
+}
+
+constexpr std::string_view internal_error_response() {
+  return R"({"schema_version":2,"ok":false,"accepted":false,"outcome":"indeterminate","source":"exchange_response","error":"internal_error","failure":{"category":"internal","reason":"internal_error","retryable":false},"quantities":{},"sequences":{},"reconciliation_required":true,"simulated":false})";
+}
+
+void test_all_canonical_outcomes_have_exact_golden_responses() {
+  using Outcome = hyperliquid::CanonicalOrderOutcome;
+  using Category = hyperliquid::OutcomeFailureCategory;
+  using Reason = hyperliquid::OutcomeReason;
+
+  struct Golden {
+    Outcome outcome;
+    Category category;
+    Reason reason;
+    bool reconciliation_required;
+    std::string_view response;
+  };
+  constexpr std::array goldens{
+      Golden{
+          Outcome::accepted,
+          Category::none,
+          Reason::acknowledged,
+          true,
+          R"({"schema_version":2,"ok":true,"accepted":true,"outcome":"accepted","source":"exchange_response","request_id":"request-1","client_order_id":"client-1","failure":null,"quantities":{},"sequences":{"durable":1007,"transport":91},"reconciliation_required":true,"simulated":false})",
+      },
+      Golden{
+          Outcome::open,
+          Category::none,
+          Reason::resting,
+          false,
+          R"({"schema_version":2,"ok":true,"accepted":true,"outcome":"open","source":"exchange_response","request_id":"request-1","client_order_id":"client-1","failure":null,"quantities":{},"sequences":{"durable":1007,"transport":91},"reconciliation_required":false,"simulated":false})",
+      },
+      Golden{
+          Outcome::partially_filled,
+          Category::none,
+          Reason::partial_fill,
+          false,
+          R"({"schema_version":2,"ok":true,"accepted":true,"outcome":"partially_filled","source":"exchange_response","request_id":"request-1","client_order_id":"client-1","failure":null,"quantities":{},"sequences":{"durable":1007,"transport":91},"reconciliation_required":false,"simulated":false})",
+      },
+      Golden{
+          Outcome::filled,
+          Category::none,
+          Reason::full_fill,
+          false,
+          R"({"schema_version":2,"ok":true,"accepted":true,"outcome":"filled","source":"exchange_response","request_id":"request-1","client_order_id":"client-1","failure":null,"quantities":{},"sequences":{"durable":1007,"transport":91},"reconciliation_required":false,"simulated":false})",
+      },
+      Golden{
+          Outcome::canceled,
+          Category::none,
+          Reason::canceled_by_exchange,
+          false,
+          R"({"schema_version":2,"ok":true,"accepted":true,"outcome":"canceled","source":"exchange_response","request_id":"request-1","client_order_id":"client-1","failure":null,"quantities":{},"sequences":{"durable":1007,"transport":91},"reconciliation_required":false,"simulated":false})",
+      },
+      Golden{
+          Outcome::rejected,
+          Category::exchange_rejection,
+          Reason::exchange_rejected,
+          false,
+          R"({"schema_version":2,"ok":false,"accepted":false,"outcome":"rejected","source":"exchange_response","request_id":"request-1","client_order_id":"client-1","error":"exchange_rejected","failure":{"category":"exchange_rejection","reason":"exchange_rejected","retryable":false},"quantities":{},"sequences":{"durable":1007,"transport":91},"reconciliation_required":false,"simulated":false})",
+      },
+      Golden{
+          Outcome::indeterminate,
+          Category::timeout,
+          Reason::response_timeout,
+          true,
+          R"({"schema_version":2,"ok":false,"accepted":false,"outcome":"indeterminate","source":"timeout","request_id":"request-1","client_order_id":"client-1","error":"response_timeout","failure":{"category":"timeout","reason":"response_timeout","retryable":false},"quantities":{},"sequences":{"durable":1007,"transport":91},"reconciliation_required":true,"simulated":false})",
+      },
+  };
+
+  for (const auto& golden : goldens) {
+    auto persisted = baseline();
+    persisted.normalized.outcome = golden.outcome;
+    if (golden.outcome == Outcome::indeterminate) {
+      persisted.normalized.source = hyperliquid::OutcomeSource::timeout;
     }
-    escaped.push_back(character);
+    persisted.normalized.failure_category = golden.category;
+    persisted.normalized.reason = golden.reason;
+    persisted.normalized.reconciliation_required =
+        golden.reconciliation_required;
+    assert(serialize_client_outcome(persisted) == golden.response);
   }
-  escaped.push_back('"');
-  return escaped;
 }
 
-std::string error_category(const hyperliquid::ErrorCode code) {
-  switch (code) {
-    case hyperliquid::ErrorCode::invalid_asset:
-      return "invalid_asset";
-    case hyperliquid::ErrorCode::missing_price:
-      return "missing_price";
-    case hyperliquid::ErrorCode::invalid_price:
-      return "invalid_price";
-    case hyperliquid::ErrorCode::missing_size:
-      return "missing_size";
-    case hyperliquid::ErrorCode::invalid_size:
-      return "invalid_size";
-    case hyperliquid::ErrorCode::invalid_time_in_force:
-      return "invalid_time_in_force";
-    case hyperliquid::ErrorCode::invalid_order_id:
-      return "invalid_order_id";
-    case hyperliquid::ErrorCode::empty_batch:
-      return "empty_batch";
-    case hyperliquid::ErrorCode::invalid_batch:
-      return "invalid_batch";
-    case hyperliquid::ErrorCode::signer_unavailable:
-      return "signer_unavailable";
-    case hyperliquid::ErrorCode::signing_failed:
-      return "signing_failed";
-    case hyperliquid::ErrorCode::gateway_unavailable:
-      return "gateway_unavailable";
-    case hyperliquid::ErrorCode::callback_unavailable:
-      return "callback_unavailable";
-  }
-  return "unknown";
-}
-
-// This intentionally models only the bounded client-visible contract.  It is
-// not a production serializer and has no input for signatures or raw responses.
-std::string serialize_client_result(const hyperliquid::SubmitResult& result) {
-  std::ostringstream output;
-  output << std::setprecision(20);
-  bool first = true;
-  output << '{';
-
-  const auto append_separator = [&output, &first]() {
-    if (!first) {
-      output << ',';
-    }
-    first = false;
+void test_all_sources_have_exact_golden_responses() {
+  using Outcome = hyperliquid::CanonicalOrderOutcome;
+  using Source = hyperliquid::OutcomeSource;
+  using Category = hyperliquid::OutcomeFailureCategory;
+  using Reason = hyperliquid::OutcomeReason;
+  struct Golden {
+    Source source;
+    Outcome outcome;
+    Category category;
+    Reason reason;
+    bool reconciliation_required;
+    bool simulated;
+    std::string_view response;
   };
-  const auto append_string = [&output, &append_separator](
-                                std::string_view key, std::string_view value) {
-    append_separator();
-    output << json_string(key) << ':' << json_string(value);
-  };
-  const auto append_number = [&output, &append_separator](std::string_view key,
-                                                            long double value) {
-    append_separator();
-    output << json_string(key) << ':' << value;
+  constexpr std::array goldens{
+      Golden{
+          Source::exchange_response,
+          Outcome::accepted,
+          Category::none,
+          Reason::acknowledged,
+          true,
+          false,
+          R"({"schema_version":2,"ok":true,"accepted":true,"outcome":"accepted","source":"exchange_response","request_id":"request-1","client_order_id":"client-1","failure":null,"quantities":{},"sequences":{"durable":1007,"transport":91},"reconciliation_required":true,"simulated":false})",
+      },
+      Golden{
+          Source::local_pre_submit,
+          Outcome::rejected,
+          Category::validation,
+          Reason::invalid_request,
+          false,
+          false,
+          R"({"schema_version":2,"ok":false,"accepted":false,"outcome":"rejected","source":"local_pre_submit","request_id":"request-1","client_order_id":"client-1","error":"invalid_request","failure":{"category":"validation","reason":"invalid_request","retryable":false},"quantities":{},"sequences":{"durable":1007,"transport":91},"reconciliation_required":false,"simulated":false})",
+      },
+      Golden{
+          Source::transport_failure,
+          Outcome::indeterminate,
+          Category::websocket,
+          Reason::websocket_failure,
+          true,
+          false,
+          R"({"schema_version":2,"ok":false,"accepted":false,"outcome":"indeterminate","source":"transport_failure","request_id":"request-1","client_order_id":"client-1","error":"websocket_failure","failure":{"category":"websocket","reason":"websocket_failure","retryable":false},"quantities":{},"sequences":{"durable":1007,"transport":91},"reconciliation_required":true,"simulated":false})",
+      },
+      Golden{
+          Source::timeout,
+          Outcome::indeterminate,
+          Category::timeout,
+          Reason::response_timeout,
+          true,
+          false,
+          R"({"schema_version":2,"ok":false,"accepted":false,"outcome":"indeterminate","source":"timeout","request_id":"request-1","client_order_id":"client-1","error":"response_timeout","failure":{"category":"timeout","reason":"response_timeout","retryable":false},"quantities":{},"sequences":{"durable":1007,"transport":91},"reconciliation_required":true,"simulated":false})",
+      },
+      Golden{
+          Source::simulation,
+          Outcome::accepted,
+          Category::none,
+          Reason::acknowledged,
+          false,
+          true,
+          R"({"schema_version":2,"ok":true,"accepted":true,"outcome":"accepted","source":"simulation","request_id":"request-1","client_order_id":"client-1","failure":null,"quantities":{},"sequences":{"durable":1007,"transport":91},"reconciliation_required":false,"simulated":true})",
+      },
+      Golden{
+          Source::reconciliation,
+          Outcome::open,
+          Category::none,
+          Reason::resting,
+          false,
+          false,
+          R"({"schema_version":2,"ok":true,"accepted":true,"outcome":"open","source":"reconciliation","request_id":"request-1","client_order_id":"client-1","failure":null,"quantities":{},"sequences":{"durable":1007,"transport":91},"reconciliation_required":false,"simulated":false})",
+      },
   };
 
-  append_separator();
-  output << "\"accepted\":" << (result.accepted ? "true" : "false");
-  if (!result.request_id.empty()) {
-    append_string("request_id", result.request_id);
+  for (const auto& golden : goldens) {
+    auto persisted = baseline();
+    persisted.normalized.source = golden.source;
+    persisted.normalized.outcome = golden.outcome;
+    persisted.normalized.failure_category = golden.category;
+    persisted.normalized.reason = golden.reason;
+    persisted.normalized.reconciliation_required =
+        golden.reconciliation_required;
+    persisted.normalized.simulated = golden.simulated;
+    assert(serialize_client_outcome(persisted) == golden.response);
   }
-  if (!result.exchange_order_id.empty()) {
-    append_string("exchange_order_id", result.exchange_order_id);
-  }
-  if (!result.client_order_id.empty()) {
-    append_string("client_order_id", result.client_order_id);
-  }
-  if (!result.status.empty()) {
-    append_string("status", result.status);
-  }
-  if (!result.reason.empty()) {
-    append_string("reason", result.reason);
-  }
-  if (result.quantity != 0.0L) {
-    append_number("quantity", result.quantity);
-  }
-  if (result.filled_quantity != 0.0L) {
-    append_number("filled_quantity", result.filled_quantity);
-  }
-  if (result.remaining_quantity != 0.0L) {
-    append_number("remaining_quantity", result.remaining_quantity);
-  }
-  if (result.sequence != 0U) {
-    append_separator();
-    output << "\"sequence\":" << result.sequence;
-  }
-  if (result.error.has_value()) {
-    append_string("error_category", error_category(result.error->code));
-  }
-  output << '}';
-  return output.str();
 }
 
-void test_accepted_metadata_serializes_stably() {
-  hyperliquid::SubmitResult result{true, std::nullopt};
-  result.request_id = "req-42";
-  result.exchange_order_id = "ex-9001";
-  result.client_order_id = "cli-7";
-  result.status = "open";
-  result.reason = "accepted";
-  result.quantity = 12.5L;
-  result.filled_quantity = 2.5L;
-  result.remaining_quantity = 10.0L;
-  result.sequence = 77U;
+void test_optional_fields_and_exact_decimal_text() {
+  auto persisted = baseline();
+  persisted.normalized.outcome =
+      hyperliquid::CanonicalOrderOutcome::partially_filled;
+  persisted.normalized.reason = hyperliquid::OutcomeReason::partial_fill;
+  persisted.normalized.reconciliation_required = false;
+  persisted.normalized.correlation.exchange_order_id = "789";
+  persisted.normalized.quantities.quantity = quantity("10");
+  persisted.normalized.quantities.filled = quantity("3.25");
+  persisted.normalized.quantities.remaining = quantity("6.75");
+  persisted.normalized.exchange_sequence = 42U;
 
-  assert(result.ok());
-  assert(serialize_client_result(result) ==
-         "{\"accepted\":true,\"request_id\":\"req-42\","
-         "\"exchange_order_id\":\"ex-9001\",\"client_order_id\":\"cli-7\","
-         "\"status\":\"open\",\"reason\":\"accepted\",\"quantity\":12.5,"
-         "\"filled_quantity\":2.5,\"remaining_quantity\":10,\"sequence\":77}");
+  assert(serialize_client_outcome(persisted) ==
+         R"({"schema_version":2,"ok":true,"accepted":true,"outcome":"partially_filled","source":"exchange_response","request_id":"request-1","client_order_id":"client-1","exchange_order_id":"789","failure":null,"quantities":{"quantity":"10","filled":"3.25","remaining":"6.75"},"sequences":{"exchange":42,"durable":1007,"transport":91},"reconciliation_required":false,"simulated":false})");
+
+  persisted = baseline();
+  persisted.normalized.quantities.quantity = quantity("0");
+  assert(serialize_client_outcome(persisted) ==
+         R"({"schema_version":2,"ok":true,"accepted":true,"outcome":"accepted","source":"exchange_response","request_id":"request-1","client_order_id":"client-1","failure":null,"quantities":{"quantity":"0"},"sequences":{"durable":1007,"transport":91},"reconciliation_required":true,"simulated":false})");
+
+  persisted = baseline();
+  persisted.normalized.quantities.filled = quantity("0.000000000000000001");
+  assert(serialize_client_outcome(persisted) ==
+         R"({"schema_version":2,"ok":true,"accepted":true,"outcome":"accepted","source":"exchange_response","request_id":"request-1","client_order_id":"client-1","failure":null,"quantities":{"filled":"0.000000000000000001"},"sequences":{"durable":1007,"transport":91},"reconciliation_required":true,"simulated":false})");
+
+  persisted = baseline();
+  persisted.normalized.quantities.remaining =
+      quantity("9999999999999999999999999999999999999999999999999999999999999999");
+  assert(serialize_client_outcome(persisted) ==
+         R"({"schema_version":2,"ok":true,"accepted":true,"outcome":"accepted","source":"exchange_response","request_id":"request-1","client_order_id":"client-1","failure":null,"quantities":{"remaining":"9999999999999999999999999999999999999999999999999999999999999999"},"sequences":{"durable":1007,"transport":91},"reconciliation_required":true,"simulated":false})");
 }
 
-void test_rejected_metadata_keeps_reason_and_category_only() {
-  hyperliquid::SubmitResult result{
-      false, hyperliquid::Error{hyperliquid::ErrorCode::gateway_unavailable,
-                               "internal transport detail"}};
-  result.request_id = "req-43";
-  result.client_order_id = "cli-8";
-  result.status = "rejected";
-  result.reason = "risk limit";
-  result.quantity = 3.0L;
-  result.filled_quantity = 0.0L;
-  result.remaining_quantity = 0.0L;
-  result.sequence = 78U;
+void test_valid_utf8_identifiers_and_json_escaping_are_preserved() {
+  auto persisted = baseline();
+  persisted.normalized.correlation.request_id = "request\"\\";
+  persisted.normalized.correlation.client_order_id =
+      std::string{"client-"} + "\xe2\x82\xac";
+  persisted.normalized.correlation.exchange_order_id = "exchange/order";
 
-  assert(!result.ok());
-  const auto serialized = serialize_client_result(result);
+  const auto serialized = serialize_client_outcome(persisted);
   assert(serialized ==
-         "{\"accepted\":false,\"request_id\":\"req-43\","
-         "\"client_order_id\":\"cli-8\",\"status\":\"rejected\","
-         "\"reason\":\"risk limit\",\"quantity\":3,\"sequence\":78,"
-         "\"error_category\":\"gateway_unavailable\"}");
-  assert(serialized.find("internal transport detail") == std::string::npos);
-  assert(serialized.find("signature") == std::string::npos);
-  assert(serialized.find("private_key") == std::string::npos);
-  assert(serialized.find("signed_payload") == std::string::npos);
+         std::string{
+             R"({"schema_version":2,"ok":true,"accepted":true,"outcome":"accepted","source":"exchange_response","request_id":"request\"\\","client_order_id":"client-)"}
+             + "\xe2\x82\xac" +
+             R"(","exchange_order_id":"exchange/order","failure":null,"quantities":{},"sequences":{"durable":1007,"transport":91},"reconciliation_required":true,"simulated":false})");
 }
 
-void test_legacy_result_has_bounded_defaults() {
-  const hyperliquid::SubmitResult legacy{false, std::nullopt};
-  assert(!legacy.ok());
-  assert(legacy.request_id.empty());
-  assert(legacy.exchange_order_id.empty());
-  assert(legacy.client_order_id.empty());
-  assert(legacy.status.empty());
-  assert(legacy.reason.empty());
-  assert(legacy.quantity == 0.0L);
-  assert(legacy.filled_quantity == 0.0L);
-  assert(legacy.remaining_quantity == 0.0L);
-  assert(legacy.sequence == 0U);
-  assert(serialize_client_result(legacy) == "{\"accepted\":false}");
+void test_invalid_utf8_and_control_identifiers_fail_closed() {
+  auto persisted = baseline();
+  persisted.normalized.correlation.request_id = "\xc0\xaf";
+  assert(serialize_client_outcome(persisted) == internal_error_response());
+
+  persisted = baseline();
+  persisted.normalized.correlation.request_id = "\xe2\x82";
+  assert(serialize_client_outcome(persisted) == internal_error_response());
+
+  persisted = baseline();
+  persisted.normalized.correlation.request_id = "request\n";
+  assert(serialize_client_outcome(persisted) == internal_error_response());
+
+  persisted = baseline();
+  persisted.normalized.correlation.client_order_id = "client\x7f";
+  assert(serialize_client_outcome(persisted) == internal_error_response());
+
+  persisted = baseline();
+  persisted.normalized.correlation.exchange_order_id = "exchange\xc2\x80";
+  assert(serialize_client_outcome(persisted) == internal_error_response());
+}
+
+void test_failure_parity_and_unsigned_sequence_boundaries() {
+  auto persisted = baseline();
+  persisted.normalized.source =
+      hyperliquid::OutcomeSource::transport_failure;
+  persisted.normalized.outcome =
+      hyperliquid::CanonicalOrderOutcome::rejected;
+  persisted.normalized.failure_category =
+      hyperliquid::OutcomeFailureCategory::capacity;
+  persisted.normalized.reason =
+      hyperliquid::OutcomeReason::gateway_capacity;
+  persisted.normalized.retryable = true;
+  persisted.normalized.reconciliation_required = false;
+  persisted.normalized.correlation.exchange_order_id = "exchange-maximum";
+  persisted.normalized.correlation.transport_id =
+      std::numeric_limits<std::uint64_t>::max();
+  persisted.normalized.exchange_sequence =
+      std::numeric_limits<std::uint64_t>::max();
+  persisted.durable_sequence = std::numeric_limits<std::uint64_t>::max();
+
+  assert(serialize_client_outcome(persisted) ==
+         R"({"schema_version":2,"ok":false,"accepted":false,"outcome":"rejected","source":"transport_failure","request_id":"request-1","client_order_id":"client-1","exchange_order_id":"exchange-maximum","error":"gateway_capacity","failure":{"category":"capacity","reason":"gateway_capacity","retryable":true},"quantities":{},"sequences":{"exchange":18446744073709551615,"durable":18446744073709551615,"transport":18446744073709551615},"reconciliation_required":false,"simulated":false})");
+}
+
+void test_bounds_and_canonical_values_are_enforced() {
+  auto persisted = baseline();
+  persisted.normalized.correlation.request_id = std::string(128U, 'r');
+  const auto bounded = serialize_client_outcome(persisted);
+  assert(bounded.find(std::string(128U, 'r')) != std::string::npos);
+
+  persisted.normalized.correlation.request_id.push_back('r');
+  assert(serialize_client_outcome(persisted) == internal_error_response());
+
+  persisted = baseline();
+  persisted.normalized.quantities.quantity =
+      hyperliquid::DecimalQuantity{"10.00"};
+  assert(serialize_client_outcome(persisted) == internal_error_response());
+
+  persisted = baseline();
+  persisted.normalized.correlation.exchange_order_id = std::string{};
+  assert(serialize_client_outcome(persisted) == internal_error_response());
+}
+
+void test_contradictory_outcome_category_reason_and_source_fail_closed() {
+  using Category = hyperliquid::OutcomeFailureCategory;
+  using Outcome = hyperliquid::CanonicalOrderOutcome;
+  using Reason = hyperliquid::OutcomeReason;
+  using Source = hyperliquid::OutcomeSource;
+
+  auto persisted = baseline();
+  persisted.normalized.outcome = Outcome::open;
+  persisted.normalized.reason = Reason::acknowledged;
+  persisted.normalized.reconciliation_required = false;
+  assert(serialize_client_outcome(persisted) == internal_error_response());
+
+  persisted = baseline();
+  persisted.normalized.outcome = Outcome::rejected;
+  persisted.normalized.source = Source::local_pre_submit;
+  persisted.normalized.failure_category = Category::timeout;
+  persisted.normalized.reason = Reason::full_fill;
+  persisted.normalized.reconciliation_required = false;
+  assert(serialize_client_outcome(persisted) == internal_error_response());
+
+  persisted = baseline();
+  persisted.normalized.outcome = Outcome::rejected;
+  persisted.normalized.failure_category = Category::malformed_response;
+  persisted.normalized.reason = Reason::invalid_quantity;
+  persisted.normalized.reconciliation_required = false;
+  assert(serialize_client_outcome(persisted) == internal_error_response());
+
+  persisted = baseline();
+  persisted.normalized.outcome = Outcome::indeterminate;
+  persisted.normalized.failure_category = Category::exchange_rejection;
+  persisted.normalized.reason = Reason::exchange_rejected;
+  assert(serialize_client_outcome(persisted) == internal_error_response());
+
+  persisted = baseline();
+  persisted.normalized.source = Source::local_pre_submit;
+  assert(serialize_client_outcome(persisted) == internal_error_response());
+
+  persisted = baseline();
+  persisted.normalized.outcome = Outcome::indeterminate;
+  persisted.normalized.source = Source::timeout;
+  persisted.normalized.failure_category = Category::websocket;
+  persisted.normalized.reason = Reason::websocket_failure;
+  assert(serialize_client_outcome(persisted) == internal_error_response());
+}
+
+void test_committed_replay_is_byte_for_byte_authoritative() {
+  auto persisted = baseline();
+  const std::string committed = serialize_client_outcome(persisted);
+  persisted.response_json = committed;
+  persisted.normalized.correlation.request_id = "must-not-regenerate";
+  persisted.normalized.outcome = hyperliquid::CanonicalOrderOutcome::rejected;
+  persisted.normalized.failure_category =
+      hyperliquid::OutcomeFailureCategory::internal;
+  persisted.normalized.reason = hyperliquid::OutcomeReason::internal_error;
+  assert(serialize_client_outcome(persisted) == committed);
+
+  persisted.response_json = std::string(4097U, 'x');
+  bool threw = false;
+  try {
+    static_cast<void>(serialize_client_outcome(persisted));
+  } catch (const std::length_error&) {
+    threw = true;
+  }
+  assert(threw);
 }
 
 }  // namespace
 
 int main() {
-  test_accepted_metadata_serializes_stably();
-  test_rejected_metadata_keeps_reason_and_category_only();
-  test_legacy_result_has_bounded_defaults();
+  test_all_canonical_outcomes_have_exact_golden_responses();
+  test_all_sources_have_exact_golden_responses();
+  test_optional_fields_and_exact_decimal_text();
+  test_valid_utf8_identifiers_and_json_escaping_are_preserved();
+  test_invalid_utf8_and_control_identifiers_fail_closed();
+  test_failure_parity_and_unsigned_sequence_boundaries();
+  test_bounds_and_canonical_values_are_enforced();
+  test_contradictory_outcome_category_reason_and_source_fail_closed();
+  test_committed_replay_is_byte_for_byte_authoritative();
 }

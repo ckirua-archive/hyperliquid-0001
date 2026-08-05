@@ -267,6 +267,92 @@ void test_event_ids_are_stable_and_raw_response_is_bounded_redacted() {
                 .has_value());
 }
 
+hyperliquid::SubmissionContext fidelity_context(
+    hyperliquid::SubmissionPhase phase =
+        hyperliquid::SubmissionPhase::awaiting_reply) {
+  auto principal = central::PrincipalId::parse("principal-fidelity");
+  assert(principal);
+  return hyperliquid::SubmissionContext{
+      hyperliquid::OutcomeCorrelation{
+          std::move(*principal), "request-fidelity", "client-fidelity",
+          std::nullopt, 77U},
+      OrderGatewayEventKind::placement,
+      phase,
+      {},
+      std::nullopt,
+  };
+}
+
+void test_decimal_quantity_is_bounded_exact_and_canonical() {
+  using hyperliquid::OutcomeReason;
+  using hyperliquid::parse_decimal_quantity;
+
+  const auto zero = parse_decimal_quantity("0");
+  assert(zero);
+  assert(zero->value == "0");
+  const auto normalized = parse_decimal_quantity("00012.34000");
+  assert(normalized);
+  assert(normalized->value == "12.34");
+  const auto max = parse_decimal_quantity(std::string(64U, '9'));
+  assert(max);
+  assert(max->value.size() == 64U);
+
+  for (const std::string invalid :
+       {"", "-0", "+1", ".1", "1.", "1e2", "nan", "inf", "1..0"}) {
+    const auto parsed = parse_decimal_quantity(invalid);
+    assert(!parsed);
+    assert(parsed.error() == OutcomeReason::invalid_quantity);
+  }
+  const auto overlong = parse_decimal_quantity(std::string(65U, '9'));
+  assert(!overlong);
+  assert(overlong.error() == OutcomeReason::invalid_quantity);
+}
+
+void test_canonical_ack_preserves_absence_and_reserved_identity() {
+  const hyperliquid::ParsedExchangeResponse response{
+      77U,
+      std::nullopt,
+      false,
+      std::nullopt,
+      std::nullopt,
+      std::nullopt,
+      std::nullopt,
+      {},
+      std::nullopt,
+  };
+  const auto outcome =
+      OrderGatewayAdapter::normalize_exchange(fidelity_context(), response);
+  assert(outcome);
+  assert(outcome->outcome ==
+         hyperliquid::CanonicalOrderOutcome::accepted);
+  assert(outcome->source == hyperliquid::OutcomeSource::exchange_response);
+  assert(outcome->correlation.request_id == "request-fidelity");
+  assert(outcome->correlation.client_order_id == "client-fidelity");
+  assert(!outcome->correlation.exchange_order_id);
+  assert(!outcome->quantities.quantity);
+  assert(!outcome->quantities.filled);
+  assert(!outcome->quantities.remaining);
+  assert(!outcome->exchange_sequence);
+  assert(outcome->reconciliation_required);
+  assert(!outcome->simulated);
+}
+
+void test_persisted_outcome_retains_exact_committed_response() {
+  auto normalized =
+      OrderGatewayAdapter::normalize_local_rejection(
+          fidelity_context(hyperliquid::SubmissionPhase::reserved),
+          hyperliquid::OutcomeFailureCategory::validation,
+          hyperliquid::OutcomeReason::invalid_request);
+  const std::string committed =
+      R"({"schema_version":2,"error":"invalid_request"})";
+  const hyperliquid::PersistedOrderOutcome persisted{
+      std::move(normalized), 123U, committed};
+  assert(persisted.durable_sequence == 123U);
+  assert(persisted.response_json == committed);
+  assert(persisted.normalized.correlation.request_id ==
+         "request-fidelity");
+}
+
 }  // namespace
 
 int main() {
@@ -277,4 +363,7 @@ int main() {
   test_adapter_maps_accepted_placement_and_fills();
   test_adapter_maps_cancel_rejection_and_malformed_response();
   test_event_ids_are_stable_and_raw_response_is_bounded_redacted();
+  test_decimal_quantity_is_bounded_exact_and_canonical();
+  test_canonical_ack_preserves_absence_and_reserved_identity();
+  test_persisted_outcome_retains_exact_committed_response();
 }
