@@ -99,8 +99,8 @@ The current deterministic Debug suite passes 28/28 tests. No real exchange crede
 - Add secret-manager or protected-environment loading and rotation behavior.
 
 **Acceptance:**
-- `GET /health/live` returns deterministic JSON and HTTP 200 while lifecycle state is `starting`, `ready`, or `draining`; it returns HTTP 503 when the state is `stopped`.
-- `GET /health/ready` returns deterministic JSON and HTTP 200 only in the `ready` state; it returns HTTP 503 in `starting`, `draining`, and `stopped` states.
+- `GET /live` returns deterministic JSON and HTTP 200 while lifecycle state is `starting`, `ready`, or `draining`; it returns HTTP 503 when the state is `stopped`.
+- `GET /ready` returns deterministic JSON and HTTP 200 only in the `ready` state; it returns HTTP 503 in `starting`, `draining`, and `stopped` states.
 - `GET /metrics` returns deterministic JSON containing active clients, pending requests, queue depth, reconnect attempts, upstream latency samples plus average/minimum/maximum, accepted requests, rejected requests, timeout count, and reconciliation age.
 - The local HTTP API is loopback-only, accepts bounded GET requests, exposes its bound port, and returns deterministic 404, 405, and 413 responses for unknown routes, non-GET methods, and oversized request lines respectively.
 - Lifecycle events identify `starting`, `ready`, `draining`, and `stopped` states; structured events contain only bounded redacted request/event IDs and never credentials, signed payloads, signatures, private keys, or request bodies.
@@ -108,6 +108,11 @@ The current deterministic Debug suite passes 28/28 tests. No real exchange crede
 - Secret loading and rotation use protected environment or secret-manager inputs; credential values are never logged, serialized into health/metrics responses, or included in structured events.
 
 ## Phase 10 — Performance and release hardening
+
+**Status:** Implementation complete — GCC 16 Debug, AddressSanitizer/UBSan,
+and ThreadSanitizer contract suites pass 34/34 locally; clean-root release
+builds are byte-identical. Live testnet validation remains an explicit
+protected-environment workflow that records a redacted result artifact.
 
 **Goal:** Validate production latency and deployment behavior.
 
