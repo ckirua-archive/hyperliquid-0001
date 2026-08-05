@@ -82,6 +82,15 @@ AdmissionResult BackpressureController::admit(std::uint64_t client_id) {
   return admit_key(std::move(key));
 }
 
+bool BackpressureController::forget_client(std::uint64_t client_id) noexcept {
+  AccountKey key;
+  key.is_client = true;
+  key.client_id = client_id;
+
+  std::scoped_lock lock(mutex_);
+  return account_buckets_.erase(key) != 0U;
+}
+
 AdmissionResult BackpressureController::admit_key(AccountKey key) {
   std::scoped_lock lock(mutex_);
 
@@ -119,6 +128,11 @@ bool BackpressureController::release() noexcept {
 std::size_t BackpressureController::pending_size() const noexcept {
   std::scoped_lock lock(mutex_);
   return pending_;
+}
+
+std::size_t BackpressureController::bucket_size() const noexcept {
+  std::scoped_lock lock(mutex_);
+  return account_buckets_.size();
 }
 
 }  // namespace central

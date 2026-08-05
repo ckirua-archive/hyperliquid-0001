@@ -489,7 +489,8 @@ struct HyperliquidWebSocketGateway::Impl {
   }
 
   void start_write() {
-    if (state != State::open || write_active || !ws) return;
+    if (state != State::open || write_active) return;
+    if (!config.write_observer && !ws) return;
     while (!write_queue.empty()) {
       const std::uint64_t id = write_queue.front();
       write_queue.pop_front();
@@ -498,8 +499,26 @@ struct HyperliquidWebSocketGateway::Impl {
       write_active = true;
       auto message = found->second.message;
       const auto generation = transport_generation;
+      const auto lifetime_guard = lifetime;
+      if (config.write_observer) {
+        asio::post(io, [this, id, message, generation, lifetime_guard] {
+          if (!lifetime_guard->alive.load(std::memory_order_acquire)) return;
+          if (generation != transport_generation || closed) return;
+          try {
+            config.write_observer(id, *message);
+          } catch (...) {
+            write_active = false;
+            on_transport_failure(FailureCategory::websocket,
+                                 "websocket write observer failed");
+            return;
+          }
+          write_active = false;
+          start_write();
+        });
+        return;
+      }
       ws->async_write(asio::buffer(*message), [this, id, message, generation,
-                                               lifetime_guard = lifetime](
+                                               lifetime_guard](
                                                   boost::system::error_code error,
                                                   std::size_t) {
         if (!lifetime_guard->alive.load(std::memory_order_acquire)) return;
@@ -556,6 +575,10 @@ struct HyperliquidWebSocketGateway::Impl {
 
   void start_resolution() {
     if (closed || state != State::idle) return;
+    if (config.write_observer) {
+      on_open();
+      return;
+    }
     state = State::resolving;
     const auto generation = transport_generation;
     const auto lifetime_guard = lifetime;
@@ -823,6 +846,10 @@ bool HyperliquidWebSocketGateway::process_scheduled_retry() {
 
 std::size_t HyperliquidWebSocketGateway::pending_size() const noexcept {
   return impl_->pending.size();
+}
+
+std::size_t HyperliquidWebSocketGateway::pending_write_size() const noexcept {
+  return impl_->write_queue.size() + (impl_->write_active ? 1U : 0U);
 }
 
 const WebSocketConfig& HyperliquidWebSocketGateway::config() const noexcept {

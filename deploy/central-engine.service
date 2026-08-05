@@ -9,6 +9,7 @@ Type=simple
 User=central-engine
 Group=central-engine
 WorkingDirectory=/var/lib/central-engine
+Environment=HL_MAX_QUEUE_DEPTH=1000
 EnvironmentFile=/etc/central-engine/central-engine.env
 ExecStart=/usr/local/bin/central-engine 8080
 ExecStartPost=/usr/bin/curl --fail --silent --show-error --max-time 5 http://127.0.0.1:8081/ready
@@ -22,10 +23,14 @@ PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
-LimitNOFILE=65536
-TasksMax=128
+LimitNOFILE=8192
+LimitMSGQUEUE=0
+TasksMax=64
+MemoryHigh=384M
 MemoryMax=512M
-CPUQuota=200%
+MemorySwapMax=0
+OOMPolicy=stop
+CPUQuota=100%
 
 [Install]
 WantedBy=multi-user.target

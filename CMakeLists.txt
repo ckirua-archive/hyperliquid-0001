@@ -54,6 +54,36 @@ elseif(ENABLE_THREAD_SANITIZER)
   add_link_options(-fsanitize=thread)
 endif()
 
+# Reproducible release builds are opt-in so local developer builds retain their
+# usual paths and timestamps. GCC consumes SOURCE_DATE_EPOCH for date/time
+# macros; prefix maps remove source and build-root differences from objects.
+option(ENABLE_REPRODUCIBLE_BUILD
+  "Normalize paths and archives for byte-for-byte reproducible builds" OFF)
+if(ENABLE_REPRODUCIBLE_BUILD)
+  if(NOT DEFINED ENV{SOURCE_DATE_EPOCH} OR
+     NOT "$ENV{SOURCE_DATE_EPOCH}" MATCHES "^[0-9]+$")
+    message(FATAL_ERROR
+      "ENABLE_REPRODUCIBLE_BUILD requires SOURCE_DATE_EPOCH as Unix seconds")
+  endif()
+
+  add_compile_options(
+    "-ffile-prefix-map=${CMAKE_SOURCE_DIR}=/usr/src/central-engine"
+    "-fmacro-prefix-map=${CMAKE_SOURCE_DIR}=/usr/src/central-engine"
+    "-fdebug-prefix-map=${CMAKE_SOURCE_DIR}=/usr/src/central-engine"
+    "-ffile-prefix-map=${CMAKE_BINARY_DIR}=/usr/src/central-engine/build"
+    "-fmacro-prefix-map=${CMAKE_BINARY_DIR}=/usr/src/central-engine/build"
+    "-fdebug-prefix-map=${CMAKE_BINARY_DIR}=/usr/src/central-engine/build"
+    -Wdate-time)
+
+  # GNU ar/ranlib deterministic mode removes member timestamps, ownership, and
+  # permissions rather than relying on the toolchain's ambient default.
+  set(CMAKE_CXX_ARCHIVE_CREATE
+    "<CMAKE_AR> qcD <TARGET> <LINK_FLAGS> <OBJECTS>")
+  set(CMAKE_CXX_ARCHIVE_APPEND
+    "<CMAKE_AR> qD <TARGET> <LINK_FLAGS> <OBJECTS>")
+  set(CMAKE_CXX_ARCHIVE_FINISH "<CMAKE_RANLIB> -D <TARGET>")
+endif()
+
 
 find_package(Boost 1.74 REQUIRED COMPONENTS system)
 find_package(OpenSSL REQUIRED)
@@ -86,43 +116,51 @@ else()
   set(HYPERLIQUID_SECP256K1_TARGET hyperliquid-secp256k1)
 endif()
 
-add_library(engine STATIC src/backpressure.cpp)
+add_library(engine STATIC src/engine/backpressure.cpp)
 target_include_directories(engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(engine PUBLIC Boost::system Threads::Threads)
 target_compile_options(engine PUBLIC -Wall -Wextra -Wpedantic -Wconversion)
 add_library(hyperliquid STATIC
-  src/hyperliquid.cpp
-  src/hyperliquid_http.cpp
-  src/hyperliquid_ws.cpp
-  src/account_state.cpp
-  src/runtime.cpp
-  src/command_router.cpp
-  src/client_queries.cpp
-  src/signed_action.cpp
-  src/evm_signer.cpp
-  src/action_hash.cpp
-  src/exchange_gateway.cpp
-  src/request_deduplicator.cpp
-  src/order_state.cpp
-  src/subscription_registry.cpp
-  src/order_gateway_adapter.cpp
-  src/reconciliation.cpp
-  src/client_order_registry.cpp
-  src/health_http.cpp
-  src/health.cpp
-  src/observability.cpp
+  # Exchange protocol, signing, and transports.
+  src/exchange/action_hash.cpp
+  src/exchange/evm_signer.cpp
+  src/exchange/exchange_gateway.cpp
+  src/exchange/hyperliquid.cpp
+  src/exchange/hyperliquid_http.cpp
+  src/exchange/hyperliquid_ws.cpp
+  src/exchange/signed_action.cpp
+
+  # Client protocol and request identity.
+  src/protocol/client_queries.cpp
+  src/protocol/command_router.cpp
+  src/protocol/request_deduplicator.cpp
+
+  # Account and order lifecycle.
+  src/orders/account_state.cpp
+  src/orders/client_order_registry.cpp
+  src/orders/order_gateway_adapter.cpp
+  src/orders/order_state.cpp
+  src/orders/reconciliation.cpp
+  src/orders/subscription_registry.cpp
+
+  # Runtime configuration and operations.
+  src/runtime/health.cpp
+  src/runtime/health_http.cpp
+  src/runtime/observability.cpp
+  src/runtime/runtime.cpp
+  src/runtime/runtime_wiring.cpp
 )
 target_include_directories(hyperliquid PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_compile_options(hyperliquid PRIVATE -Wall -Wextra -Wpedantic -Wconversion)
 target_link_libraries(hyperliquid PUBLIC
   Boost::system Threads::Threads OpenSSL::SSL OpenSSL::Crypto
   nlohmann_json::nlohmann_json msgpack-cxx ${HYPERLIQUID_SECP256K1_TARGET})
-add_executable(central-engine src/main.cpp)
+add_executable(central-engine src/app/main.cpp)
 target_link_libraries(central-engine PRIVATE engine hyperliquid)
 add_executable(engine-benchmark benchmarks/engine_benchmark.cpp)
 target_compile_options(engine-benchmark PRIVATE
   $<$<CONFIG:Release>:-O3>)
-target_link_libraries(engine-benchmark PRIVATE engine)
+target_link_libraries(engine-benchmark PRIVATE engine hyperliquid)
 
 add_executable(concurrency-stress tests/concurrency_stress.cpp)
 target_link_libraries(concurrency-stress PRIVATE engine hyperliquid)
@@ -133,8 +171,8 @@ target_link_libraries(reentrancy-shutdown-contracts PRIVATE engine hyperliquid)
 include(CTest)
 if(BUILD_TESTING)
   # Contract tests use assertions as their executable oracle in every build.
-  add_compile_options($<$<CONFIG:Release>:-UNDEBUG>)
-  add_test(NAME engine-benchmark COMMAND engine-benchmark)
+  add_compile_options(-UNDEBUG)
+  add_test(NAME engine-benchmark COMMAND engine-benchmark 100)
   add_test(NAME concurrency-stress COMMAND concurrency-stress)
   add_test(NAME reentrancy-shutdown-contracts
            COMMAND reentrancy-shutdown-contracts)

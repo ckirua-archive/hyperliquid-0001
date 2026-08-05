@@ -103,8 +103,15 @@ template <typename Send> class Engine {
   }
 
   void detach(ClientId id) {
-    std::scoped_lock lock(mutex_);
-    clients_.erase(id);
+    // Extracting the node keeps destruction of the sender (user-owned code)
+    // outside the engine mutex. The controller has no callbacks into Engine,
+    // and every Engine path takes these locks in this same order.
+    typename decltype(clients_)::node_type detached;
+    {
+      std::scoped_lock lock(mutex_);
+      detached = clients_.extract(id);
+      if (config_.backpressure) config_.backpressure->forget_client(id);
+    }
   }
 
   void receive(ClientId id, std::string_view message) {

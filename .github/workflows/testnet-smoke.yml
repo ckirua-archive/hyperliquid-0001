@@ -1,0 +1,123 @@
+name: Testnet smoke
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Protected GitHub environment containing testnet credentials
+        required: true
+        type: environment
+      confirmation:
+        description: Type I_UNDERSTAND_THIS_SUBMITS_ONE_TESTNET_ORDER exactly
+        required: true
+        type: string
+      asset:
+        description: Testnet asset index
+        required: true
+        type: string
+      side:
+        description: Order side
+        required: true
+        type: choice
+        options:
+          - buy
+          - sell
+      price:
+        description: Positive testnet limit price
+        required: true
+        type: string
+      size:
+        description: Positive order size
+        required: true
+        type: string
+      max_size:
+        description: Conservative positive maximum order size
+        required: true
+        type: string
+      max_notional:
+        description: Conservative positive maximum order notional
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    name: One bounded testnet order
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment:
+      name: ${{ inputs.environment }}
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Seed redacted smoke result
+        run: |
+          timestamp="$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+          printf '%s\n' \
+            "{\"timestamp\":\"${timestamp}\",\"testnet\":true,\"success\":false,\"category\":\"workflow_not_executed\",\"correlation_ids\":{},\"limits\":{\"max_size\":null,\"max_notional\":null}}" \
+            > testnet-smoke-result.json
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install Python client
+        run: python -m pip install .
+
+      - name: Validate required manual inputs
+        env:
+          INPUT_CONFIRMATION: ${{ inputs.confirmation }}
+          INPUT_ASSET: ${{ inputs.asset }}
+          INPUT_SIDE: ${{ inputs.side }}
+          INPUT_PRICE: ${{ inputs.price }}
+          INPUT_SIZE: ${{ inputs.size }}
+          INPUT_MAX_SIZE: ${{ inputs.max_size }}
+          INPUT_MAX_NOTIONAL: ${{ inputs.max_notional }}
+        run: |
+          test "$INPUT_CONFIRMATION" = "I_UNDERSTAND_THIS_SUBMITS_ONE_TESTNET_ORDER"
+          test -n "$INPUT_ASSET"
+          test "$INPUT_SIDE" = "buy" || test "$INPUT_SIDE" = "sell"
+          test -n "$INPUT_PRICE"
+          test -n "$INPUT_SIZE"
+          test -n "$INPUT_MAX_SIZE"
+          test -n "$INPUT_MAX_NOTIONAL"
+
+      - name: Authenticate, ping, and submit bounded smoke order
+        env:
+          HL_NETWORK: ${{ vars.HL_NETWORK }}
+          HL_TESTNET_ENGINE_URL: ${{ secrets.HL_TESTNET_ENGINE_URL }}
+          HL_TESTNET_ENGINE_TOKEN: ${{ secrets.HL_TESTNET_ENGINE_TOKEN }}
+          HL_TESTNET_SMOKE_LIVE_OPT_IN: ${{ secrets.HL_TESTNET_SMOKE_LIVE_OPT_IN }}
+          INPUT_CONFIRMATION: ${{ inputs.confirmation }}
+          INPUT_ASSET: ${{ inputs.asset }}
+          INPUT_SIDE: ${{ inputs.side }}
+          INPUT_PRICE: ${{ inputs.price }}
+          INPUT_SIZE: ${{ inputs.size }}
+          INPUT_MAX_SIZE: ${{ inputs.max_size }}
+          INPUT_MAX_NOTIONAL: ${{ inputs.max_notional }}
+        run: |
+          python scripts/testnet_smoke.py \
+            --network "$HL_NETWORK" \
+            --live-confirmation "$INPUT_CONFIRMATION" \
+            --asset "$INPUT_ASSET" \
+            --side "$INPUT_SIDE" \
+            --price "$INPUT_PRICE" \
+            --size "$INPUT_SIZE" \
+            --max-size "$INPUT_MAX_SIZE" \
+            --max-notional "$INPUT_MAX_NOTIONAL" \
+            --result testnet-smoke-result.json
+
+      - name: Upload redacted smoke result
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: testnet-smoke-result
+          path: testnet-smoke-result.json
+          if-no-files-found: error
+          retention-days: 7

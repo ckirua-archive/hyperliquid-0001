@@ -93,6 +93,8 @@ void test_read_only_callbacks_are_injected() {
     ++calls;
     seen_operation = std::string(operation);
     seen_request = std::string(request);
+    if (operation == "runtime_info")
+      return std::string{R"({"ok":true,"network":"testnet"})"};
     return std::string{R"({"balances":[{"coin":"USDC","total":"12"}]})"};
   });
   const std::string request = R"({"op":"balances"})";
@@ -115,12 +117,27 @@ void test_read_only_callbacks_are_injected() {
   assert(open_orders.has_value());
   assert(open_orders->is_read_only());
   assert(open_orders->operation == "open_orders");
-  assert(calls == 3);
+  const std::string runtime_request = R"({"op":"runtime_info"})";
+  const auto runtime_info = router.route(runtime_request);
+  assert(runtime_info.has_value());
+  assert(runtime_info->is_read_only());
+  assert(runtime_info->kind == RoutedCommand::Kind::read_only);
+  assert(runtime_info->operation == "runtime_info");
+  assert(runtime_info->response == R"({"ok":true,"network":"testnet"})");
+  assert(seen_operation == "runtime_info");
+  assert(seen_request == runtime_request);
+  assert(calls == 4);
+
+  const auto runtime_extra =
+      router.parse(R"({"op":"runtime_info","network":"testnet"})");
+  assert(!runtime_extra.has_value());
+  assert(runtime_extra.error().code == CommandErrorCode::invalid_field);
+  assert(runtime_extra.error().field == "network");
 
   const auto parsed = router.parse(R"({"op":"positions"})");
   assert(parsed.has_value());
   assert(parsed->is_read_only());
-  assert(calls == 3);  // parse is pure and never invokes the callback
+  assert(calls == 4);  // parse is pure and never invokes the callback
 
   CommandRouter unavailable;
   const auto no_handler = unavailable.route(R"({"op":"open_orders"})");

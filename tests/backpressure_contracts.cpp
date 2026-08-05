@@ -1,14 +1,19 @@
 #include "backpressure.hpp"
+#include "engine.hpp"
 #include "metrics.hpp"
 
 #include <atomic>
 #include <cassert>
 #include <cmath>
+#include <functional>
+#include <memory>
 #include <cstddef>
 #include <limits>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -16,6 +21,29 @@ namespace {
 using central::AdmissionResult;
 using central::BackpressureConfig;
 using central::BackpressureController;
+using central::ClientId;
+using Sender = std::function<void(ClientId, std::string_view)>;
+
+class ReentrantDestructionSender {
+ public:
+  explicit ReentrantDestructionSender(std::function<void()> on_destroy)
+      : on_destroy_(std::move(on_destroy)) {}
+  ReentrantDestructionSender(const ReentrantDestructionSender&) = delete;
+  ReentrantDestructionSender& operator=(const ReentrantDestructionSender&) =
+      delete;
+  ReentrantDestructionSender(ReentrantDestructionSender&& other) noexcept
+      : on_destroy_(std::exchange(other.on_destroy_, {})) {}
+  ReentrantDestructionSender& operator=(ReentrantDestructionSender&&) = delete;
+
+  void operator()(ClientId, std::string_view) {}
+
+  ~ReentrantDestructionSender() {
+    if (on_destroy_) std::move(on_destroy_)();
+  }
+
+ private:
+  std::function<void()> on_destroy_;
+};
 
 BackpressureConfig config(double global_rate, double global_burst,
                           double account_rate, double account_burst,
@@ -68,6 +96,106 @@ void test_per_key_limits_isolate_string_and_client_keys() {
   assert(clients.admit(std::uint64_t{8}) == AdmissionResult::accepted);
   assert(clients.admit(std::string_view("7")) == AdmissionResult::accepted);
   release_all(clients, 3U);
+}
+
+void test_forget_client_is_isolated_and_preserves_pending_leases() {
+  BackpressureController controller(config(0.0, 8.0, 0.0, 1.0, 8U));
+  assert(controller.admit(std::string_view("7")) ==
+         AdmissionResult::accepted);
+  assert(controller.admit(std::uint64_t{7}) == AdmissionResult::accepted);
+  assert(controller.bucket_size() == 2U);
+  assert(controller.pending_size() == 2U);
+
+  assert(controller.forget_client(7U));
+  assert(!controller.forget_client(7U));
+  assert(controller.bucket_size() == 1U);
+  assert(controller.pending_size() == 2U);
+
+  // Forgetting a numeric client must not reset the distinct string-account
+  // bucket, while the same client ID starts with a fresh bucket.
+  assert(controller.admit(std::string_view("7")) ==
+         AdmissionResult::account_rate_limited);
+  assert(controller.admit(std::uint64_t{7}) == AdmissionResult::accepted);
+  assert(controller.admit(std::uint64_t{7}) ==
+         AdmissionResult::account_rate_limited);
+  assert(controller.pending_size() == 3U);
+  release_all(controller, 3U);
+}
+
+void test_engine_detach_bounds_distinct_client_buckets() {
+  auto controller = std::make_shared<BackpressureController>(
+      config(0.0, 1024.0, 0.0, 1.0, 1U));
+  central::EngineConfig engine_config;
+  engine_config.messages_per_second = 0.0;
+  engine_config.burst = 1.0;
+  engine_config.shared_token = "secret";
+  engine_config.backpressure = controller;
+  central::Engine<Sender> engine(std::move(engine_config));
+
+  for (ClientId id = 1U; id <= 512U; ++id) {
+    std::string response;
+    engine.attach(id, Sender{[&response](ClientId, std::string_view value) {
+                    response.assign(value);
+                  }});
+    engine.receive(id, R"({"op":"auth","token":"secret"})");
+    assert(response == R"({"ok":true,"event":"authenticated"})");
+    engine.detach(id);
+    assert(controller->bucket_size() == 0U);
+    assert(controller->pending_size() == 0U);
+  }
+}
+
+void test_reentrant_detach_preserves_one_shot_release_and_fresh_reattach() {
+  auto controller = std::make_shared<BackpressureController>(
+      config(0.0, 4.0, 0.0, 1.0, 1U));
+  central::EngineConfig engine_config;
+  engine_config.messages_per_second = 0.0;
+  engine_config.burst = 2.0;
+  engine_config.shared_token = "secret";
+  engine_config.backpressure = controller;
+  central::Engine<Sender> engine(std::move(engine_config));
+
+  std::size_t calls = 0U;
+  engine.attach(42U, Sender{[&](ClientId id, std::string_view response) {
+                  ++calls;
+                  assert(response == R"({"ok":true,"event":"authenticated"})");
+                  assert(controller->pending_size() == 1U);
+                  engine.detach(id);
+                  assert(controller->pending_size() == 1U);
+                  assert(controller->bucket_size() == 0U);
+                }});
+  engine.receive(42U, R"({"op":"auth","token":"secret"})");
+  assert(calls == 1U);
+  assert(controller->pending_size() == 0U);
+  assert(!controller->release());
+
+  std::string response;
+  engine.attach(42U, Sender{[&response](ClientId, std::string_view value) {
+                  response.assign(value);
+                }});
+  engine.receive(42U, R"({"op":"auth","token":"secret"})");
+  assert(response == R"({"ok":true,"event":"authenticated"})");
+  engine.detach(42U);
+  assert(controller->bucket_size() == 0U);
+  assert(controller->pending_size() == 0U);
+}
+
+void test_detach_destroys_user_sender_outside_engine_mutex() {
+  auto controller = std::make_shared<BackpressureController>(
+      config(0.0, 1.0, 0.0, 1.0, 1U));
+  central::EngineConfig engine_config;
+  engine_config.backpressure = controller;
+  central::Engine<ReentrantDestructionSender> engine(std::move(engine_config));
+
+  std::size_t destructor_calls = 0U;
+  engine.attach(
+      99U, ReentrantDestructionSender([&] {
+        ++destructor_calls;
+        engine.detach(99U);
+      }));
+  engine.detach(99U);
+  assert(destructor_calls == 1U);
+  assert(controller->bucket_size() == 0U);
 }
 
 void test_queue_full_does_not_consume_admission_and_release_reopens_it() {
@@ -208,6 +336,10 @@ void test_metrics_expose_backpressure_outcomes() {
 int main() {
   test_global_and_account_admission_are_distinct();
   test_per_key_limits_isolate_string_and_client_keys();
+  test_forget_client_is_isolated_and_preserves_pending_leases();
+  test_engine_detach_bounds_distinct_client_buckets();
+  test_reentrant_detach_preserves_one_shot_release_and_fresh_reattach();
+  test_detach_destroys_user_sender_outside_engine_mutex();
   test_queue_full_does_not_consume_admission_and_release_reopens_it();
   test_invalid_configuration_fails_closed();
   test_concurrent_admission_is_bounded();

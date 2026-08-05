@@ -44,12 +44,17 @@ class BackpressureController final {
   // every accepted admission when the work leaves the pending queue.
   [[nodiscard]] AdmissionResult admit(std::string_view account);
   [[nodiscard]] AdmissionResult admit(std::uint64_t client_id);
+  // Removes only the rate-limit bucket associated with this client. Any
+  // accepted admission remains pending until its owner releases it.
+  bool forget_client(std::uint64_t client_id) noexcept;
 
   // Releases one pending slot. Releasing when empty is a harmless no-op and
   // returns false.
   bool release() noexcept;
 
   [[nodiscard]] std::size_t pending_size() const noexcept;
+  // Counts both string-account and numeric-client buckets.
+  [[nodiscard]] std::size_t bucket_size() const noexcept;
   [[nodiscard]] const Config& config() const noexcept { return config_; }
 
  private:

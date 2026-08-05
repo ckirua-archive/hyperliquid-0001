@@ -460,7 +460,8 @@ Result parse_document(std::string_view command) {
   const bool batch_place = is_batch_place(operation);
   const bool batch_cancel = is_batch_cancel(operation);
   const bool is_read_only = operation == "balances" || operation == "positions" ||
-                            operation == "open_orders";
+                            operation == "open_orders" ||
+                            operation == "runtime_info";
   if (!is_order && !is_cancel && !amend && !batch_place && !batch_cancel &&
       !is_read_only)
     return std::unexpected(error(CommandErrorCode::unsupported_command,

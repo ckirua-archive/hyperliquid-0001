@@ -5,6 +5,7 @@ from decimal import Decimal, InvalidOperation
 import json
 import secrets
 from typing import Any, Callable, Mapping, Protocol
+from urllib.parse import urlsplit
 
 
 class _Socket(Protocol):
@@ -81,8 +82,23 @@ class EngineClient:
         max_order_size: Decimal | str | int | float | None = None,
         max_order_notional: Decimal | str | int | float | None = None,
     ) -> None:
-        if not url.startswith(("ws://", "wss://")):
-            raise ValueError("url must use ws:// or wss://")
+        parsed_url = urlsplit(url)
+        if (
+            parsed_url.scheme not in {"ws", "wss"}
+            or not parsed_url.netloc
+            or parsed_url.hostname is None
+        ):
+            raise ValueError("url must be a valid ws:// or wss:// URL")
+        try:
+            parsed_url.port
+        except ValueError:
+            raise ValueError("url must include a valid port") from None
+        if parsed_url.scheme == "ws" and parsed_url.hostname not in {
+            "127.0.0.1",
+            "localhost",
+            "::1",
+        }:
+            raise ValueError("non-loopback engine URLs must use wss://")
         if not isinstance(token, str) or not token:
             raise ValueError("token must be a non-empty string")
         if timeout <= 0:
@@ -152,6 +168,11 @@ class EngineClient:
 
     def ping(self) -> EngineResponse:
         return self._request({"op": "ping"}).require_ok()
+    def runtime_info(self) -> EngineResponse:
+        return self._request(
+            {"op": "private", "command": {"op": "runtime_info"}}
+        ).require_ok()
+
 
     def place_order(
         self,

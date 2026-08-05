@@ -8,6 +8,7 @@
 #include "evm_signer.hpp"
 #include "signed_action.hpp"
 #include "runtime.hpp"
+#include "runtime_wiring.hpp"
 #include "request_deduplicator.hpp"
 #include "client_order_registry.hpp"
 #include <span>
@@ -185,7 +186,8 @@ void append_identity_fields(std::string& result, std::string_view request) {
 std::string action_response(bool ok, std::string_view error,
                             std::string_view request_id,
                             std::string_view client_order_id,
-                            std::string_view field = {}) {
+                            std::string_view field = {},
+                            std::string_view exchange_order_id = {}) {
   std::string response = "{\"ok\":";
   response += ok ? "true" : "false";
   if (!error.empty()) {
@@ -208,6 +210,11 @@ std::string action_response(bool ok, std::string_view error,
   if (!client_order_id.empty()) {
     response += ",\"client_order_id\":\"";
     response += hyperliquid::escape_json_string(client_order_id);
+    response += '"';
+  }
+  if (!exchange_order_id.empty()) {
+    response += ",\"exchange_order_id\":\"";
+    response += hyperliquid::escape_json_string(exchange_order_id);
     response += '"';
   }
   response += '}';
@@ -610,70 +617,63 @@ int main(int argc, char** argv) {
       client_token_env != nullptr ? client_token_env : std::string{};
 
   const auto runtime_config = hyperliquid::runtime::load_config();
-  const bool configured = runtime_config.has_value();
-  const std::string configured_user =
-      configured ? runtime_config->user : std::string{};
+  if (!runtime_config.has_value()) {
+    std::cerr << "runtime configuration unavailable\n";
+    return EXIT_FAILURE;
+  }
+  const std::string configured_user = runtime_config->user;
+  const auto configured_network = runtime_config->network;
 
-  std::shared_ptr<hyperliquid::HttpTransport> transport;
+  const auto http_config =
+      hyperliquid::runtime_wiring::make_http_config(*runtime_config);
+  auto transport =
+      std::make_shared<hyperliquid::HttpTransport>(http_config);
   std::shared_ptr<hyperliquid::HyperliquidWebSocketGateway>
       websocket_gateway;
   std::shared_ptr<hyperliquid::Secp256k1ActionSigner> signer;
   std::shared_ptr<hyperliquid::runtime::NonceAllocator> nonce_allocator;
-  hyperliquid::ClientQueryHandlers::InfoPost info_post;
   bool signer_available = false;
-  if (configured) {
-    hyperliquid::HttpConfig http_config;
-    http_config.network =
+  try {
+    const auto signer_network =
         runtime_config->network == hyperliquid::runtime::Network::mainnet
-            ? hyperliquid::Network::mainnet
-            : hyperliquid::Network::testnet;
-    transport = std::make_shared<hyperliquid::HttpTransport>(http_config);
-
-
-    try {
-      const auto signer_network =
-          runtime_config->network == hyperliquid::runtime::Network::mainnet
-              ? hyperliquid::Secp256k1Network::mainnet
-              : hyperliquid::Secp256k1Network::testnet;
-      signer = std::make_shared<hyperliquid::Secp256k1ActionSigner>(
-          runtime_config->agent_key, signer_network);
-      if (!equal_hex_case_insensitive(runtime_config->agent_address,
-                                       signer->address())) {
-        signer.reset();
-      } else {
-        nonce_allocator =
-            std::make_shared<hyperliquid::runtime::NonceAllocator>();
-        signer_available = true;
-      }
-    } catch (...) {
+            ? hyperliquid::Secp256k1Network::mainnet
+            : hyperliquid::Secp256k1Network::testnet;
+    signer = std::make_shared<hyperliquid::Secp256k1ActionSigner>(
+        runtime_config->agent_key, signer_network);
+    if (!equal_hex_case_insensitive(runtime_config->agent_address,
+                                    signer->address())) {
       signer.reset();
-      nonce_allocator.reset();
+    } else {
+      nonce_allocator =
+          std::make_shared<hyperliquid::runtime::NonceAllocator>();
+      signer_available = true;
     }
-    info_post = [transport](std::string request) {
-      const hyperliquid::HttpResult result = transport->info(request);
-      if (!result.ok())
-        return std::string{R"({"status":"err","error":"upstream_error"})"};
-      return result.body;
-    };
-  } else {
-    info_post = [](std::string) {
-      return std::string{
-          R"({"status":"err","error":"configuration_unavailable"})"};
-    };
+  } catch (...) {
+    signer.reset();
+    nonce_allocator.reset();
   }
-  const bool live_orders_enabled =
-      configured && runtime_config->live_orders_enabled;
+  hyperliquid::ClientQueryHandlers::InfoPost info_post =
+      [transport](std::string request) {
+        const hyperliquid::HttpResult result = transport->info(request);
+        if (!result.ok())
+          return std::string{R"({"status":"err","error":"upstream_error"})"};
+        return result.body;
+      };
+  const bool live_orders_enabled = runtime_config->live_orders_enabled;
 
   auto reconciliation_info_post = info_post;
   auto queries = std::make_shared<hyperliquid::ClientQueryHandlers>(
       std::move(info_post));
   auto router = std::make_shared<hyperliquid::CommandRouter>(
       hyperliquid::ReadOnlyHandler{
-          [queries, configured, configured_user](
+          [queries, configured_user, configured_network](
               std::string_view operation, std::string_view) {
-            if (!configured)
-              return std::string{
-                  R"({"ok":false,"error":"configuration_unavailable"})"};
+            if (operation == "runtime_info") {
+              return configured_network ==
+                             hyperliquid::runtime::Network::mainnet
+                         ? std::string{R"({"ok":true,"network":"mainnet"})"}
+                         : std::string{R"({"ok":true,"network":"testnet"})"};
+            }
             if (operation == "balances")
               return queries->balances(configured_user);
             if (operation == "positions")
@@ -695,51 +695,42 @@ int main(int argc, char** argv) {
   auto reconciliation_coordinator =
       std::make_shared<hyperliquid::ReconciliationCoordinator>(
           reconciliation_info_post, *order_state);
-  if (configured) {
-    hyperliquid::WebSocketConfig websocket_config;
-    websocket_config.endpoint = hyperliquid::websocket_endpoint(
-        runtime_config->network == hyperliquid::runtime::Network::mainnet
-            ? hyperliquid::HyperliquidNetwork::mainnet
-            : hyperliquid::HyperliquidNetwork::testnet);
-    websocket_config.automatic_reconnect = true;
-    websocket_config.max_reconnect_attempts = 5;
-    websocket_config.reconnect_initial_backoff = std::chrono::milliseconds{100};
-    websocket_config.reconnect_max_backoff = std::chrono::seconds{5};
-    websocket_config.reconnect_reconciler =
-        [reconciliation_coordinator, order_state, configured_user](
-            std::span<const hyperliquid::ReconnectPendingRequest> pending) {
-          std::vector<std::uint64_t> dropped;
-          try {
-            if (!reconciliation_coordinator->reconcile(configured_user).has_value())
-              return dropped;
-            const auto snapshot = order_state->snapshot(configured_user);
-            for (const auto& request : pending) {
-              if (request.client_order_id.empty() &&
-                  request.exchange_order_id.empty())
-                continue;
-              const auto found = std::any_of(
-                  snapshot.begin(), snapshot.end(),
-                  [&request](const hyperliquid::OrderRecord& record) {
-                    return (!request.client_order_id.empty() &&
-                            record.client_order_id == request.client_order_id) ||
-                           (!request.exchange_order_id.empty() &&
-                            record.exchange_order_id ==
-                                request.exchange_order_id);
-                  });
-              if (found) dropped.push_back(request.id);
-            }
-          } catch (...) {
-            dropped.clear();
+  auto websocket_config =
+      hyperliquid::runtime_wiring::make_websocket_config(*runtime_config);
+  websocket_config.reconnect_reconciler =
+      [reconciliation_coordinator, order_state, configured_user](
+          std::span<const hyperliquid::ReconnectPendingRequest> pending) {
+        std::vector<std::uint64_t> dropped;
+        try {
+          if (!reconciliation_coordinator->reconcile(configured_user).has_value())
+            return dropped;
+          const auto snapshot = order_state->snapshot(configured_user);
+          for (const auto& request : pending) {
+            if (request.client_order_id.empty() &&
+                request.exchange_order_id.empty())
+              continue;
+            const auto found = std::any_of(
+                snapshot.begin(), snapshot.end(),
+                [&request](const hyperliquid::OrderRecord& record) {
+                  return (!request.client_order_id.empty() &&
+                          record.client_order_id == request.client_order_id) ||
+                         (!request.exchange_order_id.empty() &&
+                          record.exchange_order_id ==
+                              request.exchange_order_id);
+                });
+            if (found) dropped.push_back(request.id);
           }
-          return dropped;
-        };
-    websocket_gateway = std::make_shared<
-        hyperliquid::HyperliquidWebSocketGateway>(io, websocket_config);
-    websocket_gateway->connect();
-  }
+        } catch (...) {
+          dropped.clear();
+        }
+        return dropped;
+      };
+  websocket_gateway = std::make_shared<
+      hyperliquid::HyperliquidWebSocketGateway>(io, websocket_config);
+  websocket_gateway->connect();
   auto private_async_handler =
       [router, websocket_gateway, signer, nonce_allocator, order_state,
-       request_deduplicator, client_order_registry, configured, configured_user,
+       request_deduplicator, client_order_registry, configured_user,
        signer_available, live_orders_enabled](
           central::ClientId client_id, std::string_view request,
           central::EngineConfig::PrivateCompletion completion) {
@@ -778,11 +769,6 @@ int main(int argc, char** argv) {
         if (client_order_id.empty()) {
           respond(action_response(false, "missing_field", request_id,
                                   client_order_id, "client_order_id"));
-          return;
-        }
-        if (!configured) {
-          respond(action_response(false, "configuration_unavailable",
-                                  request_id, client_order_id));
           return;
         }
         if (!signer_available || !signer || !nonce_allocator) {
@@ -935,8 +921,11 @@ int main(int argc, char** argv) {
                       result.ok() || !result.status.empty();
                   std::string response;
                   if (result.ok()) {
-                    response = action_response(true, {}, request_id,
-                                               client_order_id);
+                    response = action_response(
+                        true, {}, request_id, client_order_id, {},
+                        is_cancel
+                            ? std::string_view{}
+                            : std::string_view{result.exchange_order_id});
                     hyperliquid::OrderEvent event{
                         configured_user, client_order_id,
                         is_cancel ? hyperliquid::OrderStatus::canceled
@@ -973,13 +962,15 @@ int main(int argc, char** argv) {
         }
       };
   central::Metrics metrics;
-  central::EngineConfig engine_config;
-  engine_config.messages_per_second = 1000.0;
-  engine_config.burst = 100.0;
+  auto backpressure = std::make_shared<central::BackpressureController>(
+      hyperliquid::runtime_wiring::make_backpressure_config(*runtime_config));
+  auto engine_config =
+      hyperliquid::runtime_wiring::make_engine_admission_config(*runtime_config);
   engine_config.shared_token = client_token;
+  engine_config.backpressure = std::move(backpressure);
   engine_config.metrics = &metrics;
   engine_config.private_async_handler = private_async_handler;
-  Engine engine(engine_config);
+  Engine engine(std::move(engine_config));
   auto health = std::make_shared<central::HealthState>();
   auto listener = std::make_shared<Listener>(
       io, tcp::endpoint(tcp::v4(), port), engine, health, &metrics);

@@ -1,0 +1,47 @@
+# syntax=docker/dockerfile:1
+# GCC and every Debian package index are fixed to release/snapshot versions so
+# release gates do not silently pick up a different compiler or dependency set.
+FROM gcc:16.1.0-trixie@sha256:cde79a7114216f9a1a66509932adabdd1e8620d8c8d11be19a34ee4b22d66c91
+
+ARG DEBIAN_SNAPSHOT=20260801T000000Z
+ARG CMAKE_VERSION=3.31.8
+
+RUN rm -f /etc/apt/sources.list.d/debian.sources \
+    && printf '%s\n' \
+      "deb [check-valid-until=no] https://snapshot.debian.org/archive/debian/${DEBIAN_SNAPSHOT}/ trixie main" \
+      "deb [check-valid-until=no] https://snapshot.debian.org/archive/debian/${DEBIAN_SNAPSHOT}/ trixie-updates main" \
+      "deb [check-valid-until=no] https://snapshot.debian.org/archive/debian-security/${DEBIAN_SNAPSHOT}/ trixie-security main" \
+      > /etc/apt/sources.list \
+    && apt-get -o Acquire::Check-Valid-Until=false update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      ca-certificates \
+      libboost-system-dev \
+      libmsgpack-cxx-dev \
+      libsecp256k1-dev \
+      libssl-dev \
+      ninja-build \
+      nlohmann-json3-dev \
+      pkg-config \
+      python3 \
+      python3-pip \
+    && python3 -m pip install --break-system-packages --no-cache-dir \
+      "cmake==${CMAKE_VERSION}" \
+    && rm -rf /var/lib/apt/lists/*
+
+# Fail while constructing the gate image, before any project compilation, when
+# the selected GCC does not provide the reflection implementation we require.
+RUN printf '%s\n' \
+      '#ifndef __cpp_impl_reflection' \
+      '#error "GCC 16 C++26 reflection support is absent"' \
+      '#endif' \
+      'constexpr auto reflected_int = ^^int;' \
+      'static_assert(__cpp_impl_reflection >= 202506L);' \
+      'int main() {}' \
+      > /tmp/reflection-probe.cpp \
+    && g++ -std=c++26 -freflection -c /tmp/reflection-probe.cpp \
+      -o /tmp/reflection-probe.o \
+    && rm -f /tmp/reflection-probe.cpp /tmp/reflection-probe.o
+
+ENV CC=gcc \
+    CXX=g++
+WORKDIR /src

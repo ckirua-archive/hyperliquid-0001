@@ -1,0 +1,133 @@
+name: Release gates
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  SOURCE_DATE_EPOCH: "1767225600"
+  RELEASE_IMAGE: central-engine-release-toolchain:gcc-16.1.0
+
+jobs:
+  release:
+    name: GCC 16 C++26 Release
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build pinned GCC 16 toolchain image
+        run: docker build --pull --tag "$RELEASE_IMAGE" - < Dockerfile.release
+      - name: Build and test Release
+        run: |
+          mkdir -p "$RUNNER_TEMP/release-artifacts"
+          docker run --rm \
+            --user "$(id -u):$(id -g)" \
+            --env HOME=/tmp \
+            --env SOURCE_DATE_EPOCH \
+            --volume "$GITHUB_WORKSPACE:/src:ro" \
+            --volume "$RUNNER_TEMP/release-artifacts:/out" \
+            "$RELEASE_IMAGE" \
+            bash -euc '
+              cmake -S /src -B /tmp/release-build -G Ninja \
+                -DCMAKE_BUILD_TYPE=Release \
+                -DENABLE_REPRODUCIBLE_BUILD=ON
+              cmake --build /tmp/release-build --parallel
+              ctest --test-dir /tmp/release-build --output-on-failure
+              install -m 0755 /tmp/release-build/central-engine /out/central-engine
+              cd /out
+              sha256sum central-engine > central-engine.sha256
+            '
+      - name: Upload Release binary and checksum
+        uses: actions/upload-artifact@v4
+        with:
+          name: central-engine-gcc16-release
+          path: |
+            ${{ runner.temp }}/release-artifacts/central-engine
+            ${{ runner.temp }}/release-artifacts/central-engine.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+  asan-ubsan:
+    name: GCC 16 ASan and UBSan
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build pinned GCC 16 toolchain image
+        run: docker build --pull --tag "$RELEASE_IMAGE" - < Dockerfile.release
+      - name: Build and test with ASan and UBSan
+        run: |
+          docker run --rm \
+            --user "$(id -u):$(id -g)" \
+            --env HOME=/tmp \
+            --env ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 \
+            --env UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+            --volume "$GITHUB_WORKSPACE:/src:ro" \
+            "$RELEASE_IMAGE" \
+            bash -euc '
+              cmake -S /src -B /tmp/asan-ubsan-build -G Ninja \
+                -DCMAKE_BUILD_TYPE=Debug \
+                -DENABLE_SANITIZERS=ON
+              cmake --build /tmp/asan-ubsan-build --parallel
+              ctest --test-dir /tmp/asan-ubsan-build --output-on-failure
+            '
+
+  tsan:
+    name: GCC 16 TSan
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build pinned GCC 16 toolchain image
+        run: docker build --pull --tag "$RELEASE_IMAGE" - < Dockerfile.release
+      - name: Build and test with TSan
+        run: |
+          docker run --rm \
+            --user "$(id -u):$(id -g)" \
+            --env HOME=/tmp \
+            --env TSAN_OPTIONS=halt_on_error=1 \
+            --volume "$GITHUB_WORKSPACE:/src:ro" \
+            "$RELEASE_IMAGE" \
+            bash -euc '
+              cmake -S /src -B /tmp/tsan-build -G Ninja \
+                -DCMAKE_BUILD_TYPE=Debug \
+                -DENABLE_THREAD_SANITIZER=ON
+              cmake --build /tmp/tsan-build --parallel
+              ctest --test-dir /tmp/tsan-build --output-on-failure
+            '
+
+  reproducibility:
+    name: Byte-for-byte reproducibility
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build pinned GCC 16 toolchain image
+        run: docker build --pull --tag "$RELEASE_IMAGE" - < Dockerfile.release
+      - name: Build twice and compare SHA-256
+        run: |
+          mkdir -p "$RUNNER_TEMP/reproducible-artifacts"
+          docker run --rm \
+            --user "$(id -u):$(id -g)" \
+            --env HOME=/tmp \
+            --env SOURCE_DATE_EPOCH \
+            --volume "$GITHUB_WORKSPACE:/src:ro" \
+            --volume "$RUNNER_TEMP/reproducible-artifacts:/out" \
+            "$RELEASE_IMAGE" \
+            python3 /src/scripts/verify_reproducible_build.py \
+              --source /src \
+              --artifact-dir /out
+      - name: Upload verified binary and checksum
+        uses: actions/upload-artifact@v4
+        with:
+          name: central-engine-reproducible
+          path: |
+            ${{ runner.temp }}/reproducible-artifacts/central-engine
+            ${{ runner.temp }}/reproducible-artifacts/central-engine.sha256
+          if-no-files-found: error
+          retention-days: 14

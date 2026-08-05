@@ -40,6 +40,9 @@ using ReconnectReconciler =
     std::function<std::vector<std::uint64_t>(
         std::span<const ReconnectPendingRequest>)>;
 
+using WebSocketWriteObserver =
+    std::function<void(std::uint64_t, std::string_view)>;
+
 struct WebSocketConfig {
   WebSocketEndpoint endpoint{};
   // A zero value is normalized to one by the gateway.  This keeps the bound
@@ -54,6 +57,10 @@ struct WebSocketConfig {
   ReconnectReconciler reconnect_reconciler{};
   // Each accepted request receives an independent deadline.
   std::chrono::milliseconds request_timeout{std::chrono::seconds{30}};
+  // Optional deterministic transport seam. When present, connection setup
+  // bypasses DNS/TCP/TLS and each production-built envelope is posted to the
+  // io_context before this observer is invoked. The view is callback-scoped.
+  WebSocketWriteObserver write_observer{};
 };
 
 // Builds the documented Hyperliquid post envelope.  payload is injected raw
@@ -129,6 +136,8 @@ class HyperliquidWebSocketGateway final : public ExchangeGateway {
 
   [[nodiscard]] WebSocketResponseHandling handle_response(std::string_view text);
   [[nodiscard]] std::size_t pending_size() const noexcept;
+  // Includes an in-flight write as well as envelopes waiting to be dispatched.
+  [[nodiscard]] std::size_t pending_write_size() const noexcept;
   [[nodiscard]] const WebSocketConfig& config() const noexcept;
 
  private:
