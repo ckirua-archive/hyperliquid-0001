@@ -11,12 +11,12 @@
 namespace {
 
 using hyperliquid::RequestDeduplicator;
-using hyperliquid::RequestKey;
+using hyperliquid::LegacyRequestKey;
 using hyperliquid::Reservation;
 
 void test_reserve_lifecycle_and_release() {
   RequestDeduplicator deduplicator(2, std::chrono::seconds(1));
-  const RequestKey key{17, "client-request-1"};
+  const LegacyRequestKey key{17, "client-request-1"};
 
   assert(deduplicator.max_entries() == 2U);
   assert(deduplicator.size() == 0U);
@@ -40,8 +40,8 @@ void test_reserve_lifecycle_and_release() {
 
 void test_capacity_exhaustion_is_bounded_and_release_reopens_capacity() {
   RequestDeduplicator deduplicator(1, std::chrono::seconds(1));
-  const RequestKey first{1, "first"};
-  const RequestKey second{2, "second"};
+  const LegacyRequestKey first{1, "first"};
+  const LegacyRequestKey second{2, "second"};
 
   assert(deduplicator.reserve(first) == Reservation::reserved);
   assert(deduplicator.reserve(second) == Reservation::capacity_exhausted);
@@ -57,7 +57,7 @@ void test_capacity_exhaustion_is_bounded_and_release_reopens_capacity() {
 void test_completed_entries_expire_after_short_ttl() {
   constexpr auto ttl = std::chrono::milliseconds(5);
   RequestDeduplicator deduplicator(1, ttl);
-  const RequestKey key{42, "expires"};
+  const LegacyRequestKey key{42, "expires"};
 
   assert(deduplicator.reserve(key) == Reservation::reserved);
   deduplicator.complete(key);
@@ -80,7 +80,7 @@ void test_completed_entries_expire_after_short_ttl() {
 void test_in_flight_entries_do_not_expire() {
   constexpr auto ttl = std::chrono::milliseconds(5);
   RequestDeduplicator deduplicator(1, ttl);
-  const RequestKey key{43, "still-in-flight"};
+  const LegacyRequestKey key{43, "still-in-flight"};
 
   assert(deduplicator.reserve(key) == Reservation::reserved);
   std::this_thread::sleep_for(ttl * 4);
@@ -93,7 +93,7 @@ void test_in_flight_entries_do_not_expire() {
 void test_same_key_reservation_is_atomic_under_concurrency() {
   constexpr std::size_t worker_count = 16U;
   RequestDeduplicator deduplicator(worker_count, std::chrono::seconds(1));
-  const RequestKey key{7, "concurrent-request"};
+  const LegacyRequestKey key{7, "concurrent-request"};
   std::array<Reservation, worker_count> results{};
   std::vector<std::thread> workers;
   workers.reserve(worker_count);

@@ -6,8 +6,8 @@
 
 namespace hyperliquid {
 
-std::size_t ClientOrderKeyHash::operator()(
-    const ClientOrderKey& key) const noexcept {
+std::size_t LegacyClientOrderKeyHash::operator()(
+    const LegacyClientOrderKey& key) const noexcept {
   const std::size_t client_hash = std::hash<std::uint64_t>{}(key.client_id);
   const std::size_t order_hash = std::hash<std::string>{}(key.client_order_id);
   constexpr std::size_t mixing_constant =
@@ -88,7 +88,7 @@ ClientOrderRegistry::Reservation ClientOrderRegistry::reserve(
   }
 
   std::string order_id(client_order_id);
-  ClientOrderKey key{client_id, order_id};
+  LegacyClientOrderKey key{client_id, order_id};
   const Clock::time_point now = Clock::now();
   std::lock_guard lock(mutex_);
   purge_expired_unlocked(now);
@@ -119,7 +119,7 @@ ClientOrderRegistry::Reservation ClientOrderRegistry::reserve(
 }
 
 ClientOrderRegistry::Reservation ClientOrderRegistry::reserve(
-    const ClientOrderKey& key) {
+    const LegacyClientOrderKey& key) {
   return reserve(key.client_id, key.client_order_id);
 }
 
@@ -128,7 +128,7 @@ void ClientOrderRegistry::complete(std::uint64_t client_id,
                                    std::string_view response) {
   if (!valid_identifier(client_order_id)) return;
 
-  ClientOrderKey key{client_id, std::string(client_order_id)};
+  LegacyClientOrderKey key{client_id, std::string(client_order_id)};
   const Clock::time_point now = Clock::now();
   std::lock_guard lock(mutex_);
   purge_expired_unlocked(now);
@@ -144,7 +144,7 @@ void ClientOrderRegistry::complete(std::uint64_t client_id,
   }
 }
 
-void ClientOrderRegistry::complete(const ClientOrderKey& key,
+void ClientOrderRegistry::complete(const LegacyClientOrderKey& key,
                                    std::string_view response) {
   complete(key.client_id, key.client_order_id, response);
 }
@@ -153,7 +153,7 @@ std::optional<std::string> ClientOrderRegistry::cached_response(
     std::uint64_t client_id, std::string_view client_order_id) const {
   if (!valid_identifier(client_order_id)) return std::nullopt;
 
-  const ClientOrderKey key{client_id, std::string(client_order_id)};
+  const LegacyClientOrderKey key{client_id, std::string(client_order_id)};
   const Clock::time_point now = Clock::now();
   std::lock_guard lock(mutex_);
   const auto iterator = entries_.find(key);
@@ -165,7 +165,7 @@ std::optional<std::string> ClientOrderRegistry::cached_response(
 }
 
 std::optional<std::string> ClientOrderRegistry::cached_response(
-    const ClientOrderKey& key) const {
+    const LegacyClientOrderKey& key) const {
   return cached_response(key.client_id, key.client_order_id);
 }
 
@@ -173,7 +173,7 @@ void ClientOrderRegistry::release(std::uint64_t client_id,
                                   std::string_view client_order_id) {
   if (!valid_identifier(client_order_id)) return;
 
-  const ClientOrderKey key{client_id, std::string(client_order_id)};
+  const LegacyClientOrderKey key{client_id, std::string(client_order_id)};
   std::lock_guard lock(mutex_);
   const auto iterator = entries_.find(key);
   if (iterator != entries_.end()) {
@@ -181,7 +181,7 @@ void ClientOrderRegistry::release(std::uint64_t client_id,
   }
 }
 
-void ClientOrderRegistry::release(const ClientOrderKey& key) {
+void ClientOrderRegistry::release(const LegacyClientOrderKey& key) {
   release(key.client_id, key.client_order_id);
 }
 

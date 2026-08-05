@@ -1,566 +1,617 @@
-#include "hyperliquid_ws.hpp"
-#include "order_state.hpp"
 #include "reconciliation.hpp"
 
-#include <boost/asio/io_context.hpp>
-#include <boost/asio/ip/tcp.hpp>
-#include <boost/asio/ssl.hpp>
-#include <boost/beast/core.hpp>
-#include <boost/beast/websocket.hpp>
-#include <boost/beast/websocket/ssl.hpp>
-
+#include <array>
 #include <cassert>
 #include <chrono>
-#include <condition_variable>
+#include <cstddef>
 #include <cstdint>
-#include <cstdlib>
-#include <mutex>
-#include <span>
+#include <optional>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <utility>
 #include <vector>
-#include <sys/socket.h>
-#include <sys/time.h>
 
 namespace {
 
-using hyperliquid::HyperliquidWebSocketGateway;
-using hyperliquid::OpenOrderRecord;
-using hyperliquid::OrderEvent;
-using hyperliquid::OrderStatus;
-using hyperliquid::OrderStateModel;
-using hyperliquid::ReconnectPendingRequest;
-using hyperliquid::ReconciliationCoordinator;
-using hyperliquid::SubmitResult;
-using hyperliquid::WebSocketConfig;
-using hyperliquid::WebSocketResponseStatus;
-using hyperliquid::parse_open_orders_snapshot;
+using namespace hyperliquid;
 
 constexpr std::string_view kAccount = "0xabc";
+constexpr std::uint64_t kTransportGeneration = 7U;
+constexpr std::uint64_t kSnapshotGeneration = 11U;
+constexpr std::uint64_t kWatermark = 50U;
+const auto kFetchedAt =
+    std::chrono::steady_clock::time_point{std::chrono::seconds{100}};
 
-std::string order_json(std::string_view client_id = "cloid-a",
-                       std::string_view exchange_id = "1001",
-                       std::string_view orig = "2.5",
-                       std::string_view remaining = "1.5",
-                       std::string_view filled = "1.0",
-                       std::string_view status = "open") {
-  return "[{\"coin\":\"BTC\",\"oid\":" + std::string(exchange_id) +
-         ",\"cloid\":\"" + std::string(client_id) + "\",\"origSz\":\"" +
-         std::string(orig) + "\",\"sz\":\"" + std::string(remaining) +
-         "\",\"filledSz\":\"" + std::string(filled) + "\",\"status\":\"" +
-         std::string(status) + "\"}]";
+central::PrincipalId principal(std::string_view value = "alice") {
+  auto parsed = central::PrincipalId::parse(value);
+  assert(parsed);
+  return *parsed;
 }
 
-void assert_parse_rejected(std::string_view body) {
-  const auto parsed = parse_open_orders_snapshot(body, kAccount);
-  assert(!parsed.has_value());
+RequestId request_id(std::string_view value) {
+  auto parsed = RequestId::parse(value);
+  assert(parsed);
+  return *parsed;
 }
 
-void test_parser_accepts_hyperliquid_aliases_and_wrapper() {
-  const auto parsed = parse_open_orders_snapshot(order_json(), kAccount);
-  assert(parsed.has_value());
-  assert(parsed->size() == 1U);
-  const auto& record = parsed->front();
-  assert(record.account == kAccount);
-  assert(record.client_order_id == "cloid-a");
-  assert(record.exchange_order_id == "1001");
-  assert(record.quantity == 2.5L);
-  assert(record.filled_quantity == 1.0L);
-  assert(record.remaining_quantity == 1.5L);
-  assert(record.status == OrderStatus::open);
-
-  const std::string wrapper =
-      "{\"ok\":true,\"open_orders\":" + order_json("wrapped", "1002") + "}";
-  const auto wrapped = parse_open_orders_snapshot(wrapper, kAccount);
-  assert(wrapped.has_value());
-  assert(wrapped->size() == 1U);
-  assert(wrapped->front().client_order_id == "wrapped");
-  assert(wrapped->front().exchange_order_id == "1002");
-  const std::string frontend_wrapper =
-      "{\"ok\":true,\"frontendOpenOrders\":" +
-      order_json("frontend", "1003") + "}";
-  const auto frontend = parse_open_orders_snapshot(frontend_wrapper, kAccount);
-  assert(frontend.has_value());
-  assert(frontend->size() == 1U);
-  assert(frontend->front().client_order_id == "frontend");
-  assert(frontend->front().exchange_order_id == "1003");
-
+ClientOrderId client_order_id(std::string_view value) {
+  auto parsed = ClientOrderId::parse(value);
+  assert(parsed);
+  return *parsed;
 }
 
-void test_parser_accepts_typed_snake_case_and_derives_filled() {
-  const auto parsed = parse_open_orders_snapshot(
-      R"([{"client_order_id":"snake","exchange_order_id":"42","quantity":8,"remaining_quantity":5,"status":"partially_filled"}])",
-      kAccount);
-  assert(parsed.has_value());
-  assert(parsed->size() == 1U);
-  const auto& record = parsed->front();
-  assert(record.client_order_id == "snake");
-  assert(record.exchange_order_id == "42");
-  assert(record.quantity == 8.0L);
-  assert(record.remaining_quantity == 5.0L);
-  assert(record.filled_quantity == 3.0L);
-  assert(record.status == OrderStatus::partially_filled);
+ExchangeOrderId exchange_order_id(std::string_view value) {
+  auto parsed = ExchangeOrderId::parse(value);
+  assert(parsed);
+  return *parsed;
 }
 
-void test_parser_rejects_malformed_and_missing_identity() {
-  assert_parse_rejected("not-json");
-  assert_parse_rejected("{}");
-  assert_parse_rejected("{\"ok\":false,\"open_orders\":[]}");
-  assert_parse_rejected("[{\"oid\":1,\"origSz\":\"1\",\"sz\":\"1\",\"status\":\"open\"}]");
-  assert_parse_rejected("[{\"cloid\":\"\",\"oid\":1,\"origSz\":\"1\",\"sz\":\"1\",\"status\":\"open\"}]");
-  assert_parse_rejected("[{\"cloid\":\"x\",\"oid\":1,\"origSz\":\"1\",\"sz\":\"1\",\"status\":\"open\"},{\"cloid\":\"x\",\"oid\":2,\"origSz\":\"2\",\"sz\":\"2\",\"status\":\"open\"}]");
-  assert_parse_rejected("[{\"cloid\":\"a\",\"oid\":7,\"origSz\":1,\"sz\":1,\"status\":\"open\"},{\"cloid\":\"b\",\"oid\":7,\"origSz\":1,\"sz\":1,\"status\":\"open\"}]");
+NetworkId network_id() {
+  auto parsed = NetworkId::parse("testnet");
+  assert(parsed);
+  return *parsed;
 }
 
-void test_parser_rejects_unknown_terminal_status_and_bad_quantities() {
-  assert_parse_rejected(order_json("unknown", "1", "1", "1", "0", "mystery"));
-  assert_parse_rejected(order_json("filled", "2", "1", "0", "1", "filled"));
-  assert_parse_rejected(order_json("cancelled", "3", "1", "1", "0", "canceled"));
-  assert_parse_rejected(order_json("negative", "4", "-1", "1", "0"));
-  assert_parse_rejected(order_json("negative-remaining", "5", "1", "-1", "0"));
-  assert_parse_rejected(order_json("nan", "6", "NaN", "1", "0"));
-  assert_parse_rejected(order_json("infinite", "7", "1", "inf", "0"));
-  assert_parse_rejected(order_json("overfilled", "8", "1", "1", "2"));
-  assert_parse_rejected(order_json("inconsistent", "9", "1", "0.5", "0.25"));
-  assert_parse_rejected("[{\"cloid\":\"bad-oid\",\"oid\":{},\"origSz\":1,\"sz\":1,\"status\":\"open\"}]");
+Sha256Digest digest(std::byte byte) {
+  Sha256Digest::Bytes bytes{};
+  bytes.fill(byte);
+  return Sha256Digest{bytes};
 }
 
-OrderEvent seed_event(std::string account, std::string client, OrderStatus status,
-                      std::string exchange_id, long double quantity,
-                      long double filled, long double remaining,
-                      std::string event_id) {
-  OrderEvent event{std::move(account), std::move(client), status,
-                   std::move(event_id)};
-  event.exchange_order_id = std::move(exchange_id);
-  event.quantity = quantity;
-  event.filled_quantity = filled;
-  event.remaining_quantity = remaining;
-  return event;
+AccountBinding account_binding() {
+  return AccountBinding{network_id(), digest(std::byte{0x2a})};
 }
 
-void test_coordinator_invalid_snapshot_is_atomic() {
-  OrderStateModel model;
-  assert(model.apply(seed_event(std::string(kAccount), "keep", OrderStatus::open,
-                                "10", 2.0L, 0.0L, 2.0L, "seed")) ==
-         hyperliquid::OrderEventResult::applied);
-  const auto before = model.snapshot();
-  ReconciliationCoordinator coordinator(
-      model, [](std::string) { return std::string("[{\"cloid\":\"broken\"}]"); });
-  const auto result = coordinator.reconcile_open_orders(std::string(kAccount));
-  assert(!result.has_value());
-  assert(model.snapshot() == before);
-}
-
-void test_coordinator_adds_updates_and_removes_valid_snapshot() {
-  OrderStateModel model;
-  assert(model.apply(seed_event(std::string(kAccount), "keep", OrderStatus::open,
-                                "10", 2.0L, 0.0L, 2.0L, "seed-keep")) ==
-         hyperliquid::OrderEventResult::applied);
-  assert(model.apply(seed_event(std::string(kAccount), "remove", OrderStatus::open,
-                                "11", 1.0L, 0.0L, 1.0L, "seed-remove")) ==
-         hyperliquid::OrderEventResult::applied);
-
-  const std::string body =
-      "[{\"cloid\":\"keep\",\"oid\":\"10\",\"origSz\":\"2\",\"sz\":\"1\",\"filledSz\":\"1\",\"status\":\"partially_filled\"},"
-      "{\"clientOrderId\":\"add\",\"oid\":12,\"origSz\":3,\"sz\":3,\"status\":\"open\"}]";
-  ReconciliationCoordinator coordinator(model, [body](std::string) { return body; });
-  const auto result = coordinator.reconcile(std::string(kAccount));
-  assert(result.has_value());
-  assert(result->added.size() == 1U);
-  assert(result->added.front().client_order_id == "add");
-  assert(result->updated.size() == 1U);
-  assert(result->updated.front().after.client_order_id == "keep");
-  assert(result->updated.front().after.filled_quantity == 1.0L);
-  assert(result->removed.size() == 1U);
-  assert(result->removed.front().client_order_id == "remove");
-  assert(model.size() == 2U);
-  assert(model.contains(kAccount, "keep"));
-  assert(model.contains(kAccount, "add"));
-  assert(!model.contains(kAccount, "remove"));
-}
-
-class LoopbackTlsWebSocketFixture {
-  using tcp = boost::asio::ip::tcp;
-  using websocket = boost::beast::websocket::stream<
-      boost::asio::ssl::stream<tcp::socket>>;
-  using error_code = boost::system::error_code;
-
-  static constexpr std::string_view kCertificate =
-      "-----BEGIN CERTIFICATE-----\n"
-      "MIIDlTCCAn2gAwIBAgIUOLxr3q7Wd/pto1+2MsW4fdRheCIwDQYJKoZIhvcNAQEL\n"
-      "BQAwWjELMAkGA1UEBhMCVVMxCzAJBgNVBAgMAkNBMRQwEgYDVQQHDAtMb3MgQW5n\n"
-      "ZWxlczEOMAwGA1UECgwFQmVhc3QxGDAWBgNVBAMMD3d3dy5leGFtcGxlLmNvbTAe\n"
-      "Fw0yMTA3MDYwMTQ5MjVaFw00ODExMjEwMTQ5MjVaMFoxCzAJBgNVBAYTAlVTMQsw\n"
-      "CQYDVQQIDAJDQTEUMBIGA1UEBwwLTG9zIEFuZ2VsZXMxDjAMBgNVBAoMBUJlYXN0\n"
-      "MRgwFgYDVQQDDA93d3cuZXhhbXBsZS5jb20wggEiMA0GCSqGSIb3DQEBAQUAA4IB\n"
-      "DwAwggEKAoIBAQCz0GwgnxSBhygxBdhTHGx5LDLIJSuIDJ6nMwZFvAjdhLnB/vOT\n"
-      "Lppr5MKxqQHEpYdyDYGD1noBoz4TiIRj5JapChMgx58NLq5QyXkHV/ONT7yi8x05\n"
-      "P41c2F9pBEnUwUxIUG1Cb6AN0cZWF/wSMOZ0w3DoBhnl1sdQfQiS25MTK6x4tATm\n"
-      "Wm9SJc2lsjWptbyIN6hFXLYPXTwnYzCLvv1EK6Ft7tMPc/FcJpd/wYHgl8shDmY7\n"
-      "rV+AiGTxUU35V0AzpJlmvct5aJV/5vSRRLwT9qLZSddE9zy/0rovC5GML6S7BUC4\n"
-      "lIzJ8yxzOzSStBPxvdrOobSSNlRZIlE7gnyNAgMBAAGjUzBRMB0GA1UdDgQWBBR+\n"
-      "dYtY9zmFSw9GYpEXC1iJKHC0/jAfBgNVHSMEGDAWgBR+dYtY9zmFSw9GYpEXC1iJ\n"
-      "KHC0/jAPBgNVHRMBAf8EBTADAQH/MA0GCSqGSIb3DQEBCwUAA4IBAQBzKrsiYywl\n"
-      "RKeB2LbddgSf7ahiQMXCZpAjZeJikIoEmx+AmjQk1bam+M7WfpRAMnCKooU+Utp5\n"
-      "TwtijjnJydkZHFR6UH6oCWm8RsUVxruao/B0UFRlD8q+ZxGd4fGTdLg/ztmA+9oC\n"
-      "EmrcQNdz/KIxJj/fRB3j9GM4lkdaIju47V998Z619E/6pt7GWcAySm1faPB0X4fL\n"
-      "FJ6iYR2r/kJLoppPqL0EE49uwyYQ1dKhXS2hk+IIfA9mBn8eAFb/0435A2fXutds\n"
-      "qhvwIOmAObCzcoKkz3sChbk4ToUTqbC0TmFAXI5Upz1wnADzjpbJrpegCA3pmvhT\n"
-      "7356drqnCGY9\n"
-      "-----END CERTIFICATE-----\n";
-
-  static constexpr std::string_view kPrivateKey =
-      "-----BEGIN PRIVATE KEY-----\n"
-      "MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQCz0GwgnxSBhygx\n"
-      "BdhTHGx5LDLIJSuIDJ6nMwZFvAjdhLnB/vOTLppr5MKxqQHEpYdyDYGD1noBoz4T\n"
-      "iIRj5JapChMgx58NLq5QyXkHV/ONT7yi8x05P41c2F9pBEnUwUxIUG1Cb6AN0cZW\n"
-      "F/wSMOZ0w3DoBhnl1sdQfQiS25MTK6x4tATmWm9SJc2lsjWptbyIN6hFXLYPXTwn\n"
-      "YzCLvv1EK6Ft7tMPc/FcJpd/wYHgl8shDmY7rV+AiGTxUU35V0AzpJlmvct5aJV/\n"
-      "5vSRRLwT9qLZSddE9zy/0rovC5GML6S7BUC4lIzJ8yxzOzSStBPxvdrOobSSNlRZ\n"
-      "IlE7gnyNAgMBAAECggEAY0RorQmldGx9D7M+XYOPjsWLs1px0cXFwGA20kCgVEp1\n"
-      "kleBeHt93JqJsTKwOzN2tswl9/ZrnIPWPUpcbBlB40ggjzQk5k4jBY50Nk2jsxuV\n"
-      "9A9qzrP7AoqhAYTQjZe42SMtbkPZhEeOyvCqxBAi6csLhcv4eB4+In0kQo7dfvLs\n"
-      "Xu/3WhSsuAWqdD9EGnhD3n+hVTtgiasRe9318/3R9DzP+IokoQGOtXm+1dsfP0mV\n"
-      "8XGzQHBpUtJNn0yi6SC4kGEQuKkX33zORlSnZgT5VBLofNgra0THd7x3atOx1lbr\n"
-      "V0QizvCdBa6j6FwhOQwW8UwgOCnUbWXl/Xn4OaofMQKBgQDdRXSMyys7qUMe4SYM\n"
-      "Mdawj+rjv0Hg98/xORuXKEISh2snJGKEwV7L0vCn468n+sM19z62Axz+lvOUH8Qr\n"
-      "hLkBNqJvtIP+b0ljRjem78K4a4qIqUlpejpRLw6a/+44L76pMJXrYg3zdBfwzfwu\n"
-      "b9NXdwHzWoNuj4v36teGP6xOUwKBgQDQCT52XX96NseNC6HeK5BgWYYjjxmhksHi\n"
-      "stjzPJKySWXZqJpHfXI8qpOd0Sd1FHB+q1s3hand9c+Rxs762OXlqA9Q4i+4qEYZ\n"
-      "qhyRkTsl+2BhgzxmoqGd5gsVT7KV8XqtuHWLmetNEi+7+mGSFf2iNFnonKlvT1JX\n"
-      "4OQZC7ntnwKBgH/ORFmmaFxXkfteFLnqd5UYK5ZMvGKTALrWP4d5q2BEc7HyJC2F\n"
-      "+5lDR9nRezRedS7QlppPBgpPanXeO1LfoHSA+CYJYEwwP3Vl83Mq/Y/EHgp9rXeN\n"
-      "L+4AfjEtLo2pljjnZVDGHETIg6OFdunjkXDtvmSvnUbZBwG11bMnSAEdAoGBAKFw\n"
-      "qwJb6FNFM3JnNoQctnuuvYPWxwM1yjRMqkOIHCczAlD4oFEeLoqZrNhpuP8Ij4wd\n"
-      "GjpqBbpzyVLNP043B6FC3C/edz4Lh+resjDczVPaUZ8aosLbLiREoxE0udfWf2dU\n"
-      "oBNnrMwwcs6jrRga7Kr1iVgUSwBQRAxiP2CYUv7tAoGBAKdPdekPNP/rCnHkKIkj\n"
-      "o13pr+LJ8t+15vVzZNHwPHUWiYXFhG8Ivx7rqLQSPGcuPhNss3bg1RJiZAUvF6fd\n"
-      "e6QS4EZM9dhhlO2FmPQCJMrRVDXaV+9TcJZXCbclQnzzBus9pwZZyw4Anxo0vmir\n"
-      "nOMOU6XI4lO9Xge/QDEN4Y2R\n"
-      "-----END PRIVATE KEY-----\n";
-
-  boost::asio::io_context server_io_;
-  boost::asio::ssl::context server_tls_{boost::asio::ssl::context::tls_server};
-  tcp::acceptor acceptor_{server_io_, tcp::endpoint(tcp::v4(), 0)};
-  std::thread thread_;
-  mutable std::mutex mutex_;
-  std::condition_variable condition_;
-  bool snapshot_sent_{false};
-  bool finished_{false};
-  bool failed_{false};
-  std::string snapshot_body_;
-  std::vector<std::string> envelopes_;
-
-  static std::uint64_t envelope_id(std::string_view envelope) {
-    const auto marker = envelope.find("\"id\":");
-    assert(marker != std::string_view::npos);
-    const auto first = marker + 5U;
-    const auto last = envelope.find_first_not_of("0123456789", first);
-    return std::strtoull(std::string(envelope.substr(first, last - first)).c_str(),
-                         nullptr, 10);
-  }
-
-  bool accept(tcp::socket& socket) {
-    error_code error;
-    acceptor_.non_blocking(true, error);
-    if (error) return false;
-    const auto deadline =
-        std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while (std::chrono::steady_clock::now() < deadline) {
-      acceptor_.accept(socket, error);
-      if (!error) {
-        timeval timeout{5, 0};
-        (void)::setsockopt(socket.native_handle(), SOL_SOCKET, SO_RCVTIMEO,
-                           &timeout, sizeof(timeout));
-        (void)::setsockopt(socket.native_handle(), SOL_SOCKET, SO_SNDTIMEO,
-                           &timeout, sizeof(timeout));
-        return true;
-      }
-      if (error != boost::asio::error::would_block &&
-          error != boost::asio::error::try_again) {
-        return false;
-      }
-      std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-    return false;
-  }
-
-  void mark_failed() {
-    std::lock_guard lock(mutex_);
-    failed_ = true;
-    condition_.notify_all();
-  }
-
-  void mark_finished() {
-    std::lock_guard lock(mutex_);
-    finished_ = true;
-    condition_.notify_all();
-  }
-
-  void serve() noexcept {
-    try {
-      for (std::size_t connection = 0; connection != 2U; ++connection) {
-        tcp::socket socket(server_io_);
-        if (!accept(socket)) {
-          mark_failed();
-          return;
-        }
-        websocket ws(server_io_, server_tls_);
-        ws.next_layer().next_layer() = std::move(socket);
-        error_code error;
-        ws.next_layer().handshake(boost::asio::ssl::stream_base::server, error);
-        if (error) {
-          mark_failed();
-          return;
-        }
-        ws.accept(error);
-        if (error) {
-          mark_failed();
-          return;
-        }
-        boost::beast::flat_buffer buffer;
-        if (connection == 1U) {
-          const std::string snapshot =
-              R"([{"cloid":"keep","oid":"7001","origSz":"1","sz":"1","status":"open"}])";
-          ws.write(boost::asio::buffer(snapshot), error);
-          if (error) {
-            mark_failed();
-            return;
-          }
-          {
-            std::lock_guard lock(mutex_);
-            snapshot_body_ = snapshot;
-            snapshot_sent_ = true;
-            condition_.notify_all();
-          }
-        }
-        ws.read(buffer, error);
-        if (error) {
-          mark_failed();
-          return;
-        }
-        const std::string envelope = boost::beast::buffers_to_string(buffer.data());
-        buffer.consume(buffer.size());
-        {
-          std::lock_guard lock(mutex_);
-          envelopes_.push_back(envelope);
-        }
-        const std::string response =
-            "{\"id\":" + std::to_string(envelope_id(envelope)) +
-            ",\"status\":\"ok\"}";
-        ws.write(boost::asio::buffer(response), error);
-        if (error) {
-          mark_failed();
-          return;
-        }
-        if (connection == 0U) {
-          ws.next_layer().next_layer().shutdown(tcp::socket::shutdown_both, error);
-          ws.next_layer().next_layer().close(error);
-        }
-      }
-      mark_finished();
-    } catch (...) {
-      mark_failed();
-    }
-  }
-
- public:
-  LoopbackTlsWebSocketFixture() {
-    server_tls_.set_options(boost::asio::ssl::context::default_workarounds |
-                            boost::asio::ssl::context::no_sslv2);
-    server_tls_.use_certificate_chain(
-        boost::asio::buffer(kCertificate.data(), kCertificate.size()));
-    server_tls_.use_private_key(
-        boost::asio::buffer(kPrivateKey.data(), kPrivateKey.size()),
-        boost::asio::ssl::context::file_format::pem);
-  }
-
-  void configure_client_tls(boost::asio::ssl::context& context) const {
-    context.add_certificate_authority(
-        boost::asio::buffer(kCertificate.data(), kCertificate.size()));
-    context.set_verify_mode(boost::asio::ssl::verify_peer);
-  }
-
-  ~LoopbackTlsWebSocketFixture() {
-    if (thread_.joinable()) thread_.join();
-  }
-
-  void start() { thread_ = std::thread([this] { serve(); }); }
-
-  std::string port() const {
-    return std::to_string(acceptor_.local_endpoint().port());
-  }
-
-  std::string snapshot_for_reconciliation() {
-    std::unique_lock lock(mutex_);
-    condition_.wait_for(lock, std::chrono::seconds(2),
-                        [this] { return snapshot_sent_ || failed_; });
-    return snapshot_body_;
-  }
-
-  bool wait_finished() {
-    std::unique_lock lock(mutex_);
-    return condition_.wait_for(lock, std::chrono::seconds(5),
-                               [this] { return finished_ || failed_; }) &&
-           finished_ && !failed_;
-  }
-
-  std::vector<std::string> envelopes() const {
-    std::lock_guard lock(mutex_);
-    return envelopes_;
-  }
-};
-
-WebSocketConfig malformed_retry_config() {
-  WebSocketConfig config;
-  config.endpoint.host = "[";
-  config.endpoint.port = "1";
-  config.endpoint.target = "/contract-test";
-  config.first_request_id = 41U;
-  config.max_pending_requests = 8U;
-  config.automatic_reconnect = true;
-  config.max_reconnect_attempts = 1U;
-  config.reconnect_initial_backoff = std::chrono::hours{1};
-  config.reconnect_max_backoff = std::chrono::hours{1};
-  return config;
-}
-
-void test_gateway_public_reconnect_descriptor_and_duplicate_seams() {
-  boost::asio::io_context io;
-  std::vector<ReconnectPendingRequest> observed;
-  WebSocketConfig config = malformed_retry_config();
-  config.reconnect_reconciler =
-      [&observed](std::span<const ReconnectPendingRequest> pending) {
-        observed.assign(pending.begin(), pending.end());
-        std::vector<std::uint64_t> dropped;
-        for (const auto& request : pending) {
-          if (request.client_order_id == "drop") dropped.push_back(request.id);
-        }
-        return dropped;
-      };
-  HyperliquidWebSocketGateway gateway(io, config);
-  std::vector<SubmitResult> results;
-  std::vector<ReconnectPendingRequest> metadata{
-      {0U, std::string(kAccount), "keep", "100"},
-      {0U, std::string(kAccount), "drop", "101"},
-      {0U, std::string(kAccount), "last", "102"},
+OutcomeQuantities quantities(std::optional<std::string_view> quantity,
+                             std::optional<std::string_view> filled,
+                             std::optional<std::string_view> remaining) {
+  const auto parse = [](std::optional<std::string_view> value)
+      -> std::optional<DecimalQuantity> {
+    if (!value) return std::nullopt;
+    auto parsed = parse_decimal_quantity(*value);
+    assert(parsed);
+    return *parsed;
   };
-  for (const auto& request : metadata) {
-    gateway.submit("{}", "signature", request,
-                   [&results](SubmitResult result) {
-                     results.push_back(std::move(result));
-                   });
-  }
-  assert(gateway.pending_size() == metadata.size());
-  assert(observed.empty());
-
-  const auto first = gateway.handle_response(R"({"id":41,"status":"ok"})");
-  assert(first.status == WebSocketResponseStatus::delivered);
-  assert(results.size() == 1U);
-  const auto duplicate = gateway.handle_response(R"({"id":41,"status":"ok"})");
-  assert(duplicate.status == WebSocketResponseStatus::duplicate_id);
-  assert(results.size() == 1U);
-
-  gateway.close();
-  assert(results.size() == metadata.size());
-  assert(gateway.pending_size() == 0U);
+  return OutcomeQuantities{parse(quantity), parse(filled), parse(remaining)};
 }
 
-void test_gateway_reconnects_over_loopback_tls_and_reconciles_pending() {
-  LoopbackTlsWebSocketFixture fixture;
-  fixture.start();
+ReconciliationEvidence durable_evidence(
+    EvidenceSource source = EvidenceSource::startup_order_history,
+    std::byte marker = std::byte{0x11}) {
+  return ReconciliationEvidence{source, 1000, digest(marker)};
+}
 
-  boost::asio::io_context io;
-  boost::asio::ssl::context client_tls(boost::asio::ssl::context::tls_client);
-  fixture.configure_client_tls(client_tls);
+PersistedOrderOutcome prior_indeterminate(std::string_view request,
+                                          std::string_view client,
+                                          std::string_view exchange,
+                                          std::uint64_t sequence) {
+  NormalizedOrderOutcome normalized{
+      CanonicalOrderOutcome::indeterminate,
+      OutcomeSource::reconciliation,
+      OutcomeFailureCategory::reconciliation,
+      OutcomeReason::reconciliation_unresolved,
+      OutcomeCorrelation{principal(), std::string{request}, std::string{client},
+                         std::string{exchange}, 91U},
+      {},
+      sequence,
+      SubmissionPhase::awaiting_reply,
+      false,
+      true,
+      false};
+  return PersistedOrderOutcome{std::move(normalized), 4U, "{}"};
+}
 
-  WebSocketConfig config;
-  config.endpoint.host = "127.0.0.1";
-  config.endpoint.port = fixture.port();
-  config.endpoint.target = "/contract-test";
-  config.first_request_id = 41U;
-  config.max_pending_requests = 8U;
-  config.automatic_reconnect = true;
-  config.max_reconnect_attempts = 1U;
-  config.reconnect_initial_backoff = std::chrono::milliseconds{1};
-  config.reconnect_max_backoff = std::chrono::milliseconds{1};
+RecoveryRecord recovery_record(
+    std::string_view request = "request-1",
+    std::string_view client = "client-1",
+    std::optional<PersistedOrderOutcome> prior = std::nullopt,
+    DurableRequestStatus status = DurableRequestStatus::uncertain) {
+  const auto owner = principal();
+  return RecoveryRecord{RequestKey{owner, request_id(request)},
+                        ClientOrderKey{owner, client_order_id(client)},
+                        status,
+                        Operation::place_order,
+                        digest(std::byte{0x01}),
+                        central::FenceToken{3U, 2U},
+                        digest(std::byte{0x02}),
+                        1U,
+                        900,
+                        std::nullopt,
+                        0U,
+                        std::move(prior)};
+}
 
-  OrderStateModel model;
-  std::vector<ReconnectPendingRequest> observed;
-  config.reconnect_reconciler =
-      [&fixture, &model, &observed](
-          std::span<const ReconnectPendingRequest> pending) {
-        observed.assign(pending.begin(), pending.end());
-        const std::string snapshot = fixture.snapshot_for_reconciliation();
-        ReconciliationCoordinator coordinator(
-            model, [snapshot](std::string) { return snapshot; });
-        const auto reconciliation = coordinator.reconcile(std::string(kAccount));
-        assert(reconciliation.has_value());
-        assert(model.contains(kAccount, "keep"));
-        std::vector<std::uint64_t> suppressed;
-        for (const auto& request : pending) {
-          if (model.contains(request.account, request.client_order_id)) {
-            suppressed.push_back(request.id);
-          }
-        }
-        return suppressed;
-      };
+OpenOrderRecord open_order(std::string_view client = "client-1",
+                           std::string_view exchange = "exchange-1",
+                           OrderStatus status = OrderStatus::open,
+                           std::uint64_t sequence = 40U) {
+  return OpenOrderRecord{std::string{kAccount}, std::string{client}, status,
+                         std::string{exchange}, 1.0L, 0.0L, 1.0L,
+                         sequence};
+}
 
-  HyperliquidWebSocketGateway gateway(io, client_tls, config);
-  std::vector<SubmitResult> results;
-  const auto callback = [&results](SubmitResult result) {
-    results.push_back(std::move(result));
-  };
+OrderEvidence order_evidence(
+    CanonicalOrderOutcome outcome,
+    std::string_view client = "client-1",
+    std::optional<std::string_view> exchange = "exchange-1",
+    std::uint64_t sequence = 40U,
+    OutcomeQuantities observed_quantities = {}, bool authoritative = true,
+    std::byte marker = std::byte{0x11}) {
+  std::optional<ExchangeOrderId> typed_exchange;
+  if (exchange) typed_exchange = exchange_order_id(*exchange);
+  return OrderEvidence{std::string{kAccount},
+                       client_order_id(client),
+                       std::move(typed_exchange),
+                       outcome,
+                       std::move(observed_quantities),
+                       sequence,
+                       authoritative,
+                       durable_evidence(EvidenceSource::startup_order_history,
+                                        marker)};
+}
 
-  gateway.submit("{}", "signature",
-                 ReconnectPendingRequest{0U, std::string(kAccount), "completed",
-                                         "9001"},
-                 callback);
-  io.run_for(std::chrono::seconds(1));
-  assert(results.size() == 1U);
-  assert(results.front().accepted);
-  io.restart();
+OpenOrderQuantityFact open_order_quantity_fact(
+    std::string_view client, std::string_view exchange,
+    OutcomeQuantities exact_quantities) {
+  return OpenOrderQuantityFact{client_order_id(client),
+                               exchange_order_id(exchange),
+                               std::move(exact_quantities)};
+}
 
-  gateway.submit("{}", "signature",
-                 ReconnectPendingRequest{0U, std::string(kAccount), "keep", "9002"},
-                 callback);
-  gateway.submit("{}", "signature",
-                 ReconnectPendingRequest{0U, std::string(kAccount), "replay", "9003"},
-                 callback);
-  io.run_for(std::chrono::seconds(5));
-  assert(fixture.wait_finished());
-  io.restart();
-  io.poll();
+AccountStateSnapshot account_state(
+    const std::vector<OpenOrderRecord>& open_orders,
+    std::uint64_t watermark = kWatermark) {
+  AccountStateSnapshot result;
+  result.account = kAccount;
+  result.snapshot_generation = kSnapshotGeneration;
+  result.exchange_watermark = watermark;
+  result.fetched_at = kFetchedAt;
+  result.coverage = AccountSnapshotCoverage{true, true, true, true, true, true};
+  for (const OpenOrderRecord& order : open_orders) {
+    result.open_orders.push_back(AccountOpenOrderState{
+        ClientOrderKey{principal(), client_order_id(order.client_order_id)},
+        exchange_order_id(order.exchange_order_id), 1});
+  }
+  return result;
+}
 
-  const auto envelopes = fixture.envelopes();
-  assert(envelopes.size() == 2U);
-  assert(envelopes[0].find("\"id\":41") != std::string::npos);
-  assert(envelopes[1].find("\"id\":43") != std::string::npos);
-  assert(envelopes[1].find("\"id\":42") == std::string::npos);
-  assert(observed.size() == 2U);
-  assert(observed[0].client_order_id == "keep");
-  assert(observed[1].client_order_id == "replay");
-  assert(results.size() == 2U);
-  assert(results[0].accepted);
-  assert(results[1].accepted);
-  assert(gateway.pending_size() == 1U);
+IndeterminateSubmissionReservation unknown_reservation(
+    std::string_view reservation, std::string_view client,
+    risk::NotionalUnits notional,
+    std::string_view owner = "alice") {
+  auto parsed_reservation = RiskReservationId::parse(reservation);
+  assert(parsed_reservation);
+  const auto maximum = risk::SignedDecimal18::from_sign_and_magnitude(
+      risk::DecimalSign::positive, risk::Decimal18{1U});
+  assert(maximum);
+  return IndeterminateSubmissionReservation{
+      *parsed_reservation,
+      ClientOrderKey{principal(owner), client_order_id(client)},
+      1,
+      *maximum,
+      std::move(notional),
+      false};
+}
 
-  gateway.close();
-  assert(results.size() == 3U);
-  assert(gateway.pending_size() == 0U);
+void add_unknown_reservations(
+    AccountStateSnapshot& state,
+    std::vector<IndeterminateSubmissionReservation> reservations) {
+  risk::NotionalUnits total{};
+  for (const auto& reservation : reservations) {
+    total += reservation.reserved_reference_notional;
+  }
+  state.exposure = {AccountAssetExposure{1, 0U, 0U, total, total}};
+  state.margin.total_reference_exposure = total;
+  state.indeterminate_submissions = std::move(reservations);
+}
+
+SnapshotBundle bundle(
+    std::vector<OpenOrderRecord> open_orders,
+    std::vector<OrderEvidence> evidence,
+    SnapshotQueryCoverage open_coverage = {32U, 1U, true},
+    SnapshotQueryCoverage evidence_coverage = {32U, 1U, true},
+    std::uint64_t transport_generation = kTransportGeneration,
+    std::optional<std::uint64_t> watermark = kWatermark) {
+  AccountStateSnapshot state = account_state(open_orders, watermark.value_or(0U));
+  return SnapshotBundle{std::string{kAccount},
+                        account_binding(),
+                        transport_generation,
+                        watermark,
+                        kFetchedAt,
+                        std::move(open_orders),
+                        std::move(evidence),
+                        std::move(state),
+                        open_coverage,
+                        evidence_coverage,
+                        durable_evidence(EvidenceSource::startup_open_orders,
+                                         std::byte{0x22})};
+}
+
+ReconciliationBinding binding(
+    std::uint64_t transport_generation = kTransportGeneration) {
+  return ReconciliationBinding{std::string{kAccount}, account_binding(),
+                               transport_generation, kSnapshotGeneration};
+}
+
+void test_startup_resolves_complete_exact_open_evidence() {
+  auto snapshot = bundle({open_order()},
+                         {order_evidence(CanonicalOrderOutcome::open)});
+  const std::array recovery{recovery_record()};
+
+  const auto prepared =
+      prepare_initial_reconciliation(snapshot, recovery, binding());
+  assert(prepared);
+  assert(prepared->snapshot_generation == kSnapshotGeneration);
+  assert(prepared->reconciliation_complete);
+  assert(prepared->recovered_requests.size() == 1U);
+  const auto& result = prepared->recovered_requests.front();
+  assert(result.definitive);
+  assert(result.outcome.outcome == CanonicalOrderOutcome::open);
+  assert(result.outcome.source == OutcomeSource::reconciliation);
+  assert(result.outcome.failure_category == OutcomeFailureCategory::none);
+  assert(result.outcome.reason == OutcomeReason::resting);
+  assert(result.outcome.correlation.client_order_id == "client-1");
+  assert(result.outcome.correlation.exchange_order_id == "exchange-1");
+  assert(result.outcome.exchange_sequence == 40U);
+  assert(result.durable_evidence.has_value());
+}
+
+void test_unknown_reservation_blocks_empty_startup_recovery() {
+  auto snapshot = bundle({}, {});
+  add_unknown_reservations(
+      snapshot.account_state,
+      {unknown_reservation("reservation-1", "client-unknown", 6U)});
+  const auto original_state = snapshot.account_state;
+  const std::array<RecoveryRecord, 0U> recovery{};
+
+  const auto prepared =
+      prepare_initial_reconciliation(snapshot, recovery, binding());
+  assert(prepared);
+  assert(!prepared->reconciliation_complete);
+  assert(prepared->recovered_requests.empty());
+  assert(prepared->account_state.indeterminate_submissions ==
+         original_state.indeterminate_submissions);
+  assert(prepared->account_state.exposure.front()
+             .unknown_submission_reference_notional == 6U);
+  assert(snapshot.account_state == original_state);
+}
+
+void test_only_exact_definitive_reservations_are_resolved() {
+  auto snapshot = bundle(
+      {}, {order_evidence(CanonicalOrderOutcome::filled, "client-1",
+                          "exchange-1", 45U,
+                          quantities("1", "1", "0"))});
+  add_unknown_reservations(
+      snapshot.account_state,
+      {unknown_reservation("reservation-1", "client-1", 6U),
+       unknown_reservation("reservation-2", "client-2", 4U),
+       unknown_reservation("reservation-3", "client-1", 2U, "bob")});
+  const auto original_state = snapshot.account_state;
+  const std::array recovery{recovery_record("request-1", "client-1"),
+                            recovery_record("request-2", "client-2")};
+
+  const auto prepared =
+      prepare_initial_reconciliation(snapshot, recovery, binding());
+  assert(prepared);
+  assert(!prepared->reconciliation_complete);
+  assert(prepared->recovered_requests.size() == 2U);
+  assert(prepared->recovered_requests[0].definitive);
+  assert(!prepared->recovered_requests[1].definitive);
+  assert(prepared->account_state.indeterminate_submissions.size() == 2U);
+  assert(prepared->account_state.indeterminate_submissions[0].reservation_id ==
+         original_state.indeterminate_submissions[1].reservation_id);
+  assert(prepared->account_state.indeterminate_submissions[1].reservation_id ==
+         original_state.indeterminate_submissions[2].reservation_id);
+  assert(prepared->account_state.exposure.front()
+             .unknown_submission_reference_notional == 6U);
+  assert(prepared->account_state.exposure.front().total_reference_notional ==
+         6U);
+  assert(prepared->account_state.margin.total_reference_exposure == 6U);
+  assert(snapshot.account_state == original_state);
+}
+
+void test_authoritative_partial_fill_carries_exact_snapshot_quantities() {
+  auto partial = open_order("client-1", "exchange-1",
+                            OrderStatus::partially_filled, 41U);
+  partial.quantity = 10.125L;
+  partial.filled_quantity = 3.5L;
+  partial.remaining_quantity = 6.625L;
+  auto snapshot = bundle({partial}, {});
+  snapshot.open_order_quantity_facts = {
+      open_order_quantity_fact("client-1", "exchange-1",
+                               quantities("10.125", "3.5", "6.625"))};
+  const std::array recovery{recovery_record()};
+
+  const auto prepared =
+      prepare_initial_reconciliation(snapshot, recovery, binding());
+  assert(prepared);
+  assert(prepared->reconciliation_complete);
+  const auto& result = prepared->recovered_requests.front();
+  const auto exact = quantities("10.125", "3.5", "6.625");
+  assert(result.definitive);
+  assert(result.observation.authoritative);
+  assert(result.observation.outcome ==
+         CanonicalOrderOutcome::partially_filled);
+  assert(result.observation.quantities == exact);
+  assert(result.outcome.outcome ==
+         CanonicalOrderOutcome::partially_filled);
+  assert(result.outcome.quantities == exact);
+  assert(result.outcome.reason == OutcomeReason::partial_fill);
+
+  snapshot.open_orders_coverage.complete = false;
+  const auto guarded =
+      prepare_initial_reconciliation(snapshot, recovery, binding());
+  assert(guarded);
+  assert(!guarded->reconciliation_complete);
+  assert(!guarded->recovered_requests.front().definitive);
+  assert(guarded->recovered_requests.front().outcome.outcome ==
+         CanonicalOrderOutcome::indeterminate);
+
+  snapshot.open_orders_coverage.complete = true;
+  snapshot.open_order_quantity_facts.clear();
+  const auto no_exact_evidence =
+      prepare_initial_reconciliation(snapshot, recovery, binding());
+  assert(no_exact_evidence);
+  assert(!no_exact_evidence->reconciliation_complete);
+  assert(!no_exact_evidence->recovered_requests.front().definitive);
+  assert(no_exact_evidence->recovered_requests.front().outcome.outcome ==
+         CanonicalOrderOutcome::indeterminate);
+}
+
+void test_complete_terminal_and_rejection_evidence_resolve() {
+  auto filled_snapshot = bundle(
+      {}, {order_evidence(CanonicalOrderOutcome::filled, "client-1",
+                          "exchange-1", 45U,
+                          quantities("1", "1", "0"))});
+  const std::array recovery{recovery_record()};
+  const auto filled =
+      prepare_initial_reconciliation(filled_snapshot, recovery, binding());
+  assert(filled);
+  assert(filled->reconciliation_complete);
+  assert(filled->recovered_requests.front().outcome.outcome ==
+         CanonicalOrderOutcome::filled);
+
+  auto rejected_snapshot = bundle(
+      {}, {order_evidence(CanonicalOrderOutcome::rejected, "client-1",
+                          std::nullopt, 46U)});
+  const auto rejected =
+      prepare_initial_reconciliation(rejected_snapshot, recovery, binding());
+  assert(rejected);
+  assert(rejected->reconciliation_complete);
+  assert(rejected->recovered_requests.front().outcome.outcome ==
+         CanonicalOrderOutcome::rejected);
+  assert(rejected->recovered_requests.front().outcome.failure_category ==
+         OutcomeFailureCategory::exchange_rejection);
+}
+
+void test_missing_or_incomplete_evidence_stays_indeterminate() {
+  const std::array recovery{recovery_record()};
+  auto missing = bundle({}, {});
+  const auto missing_result =
+      prepare_initial_reconciliation(missing, recovery, binding());
+  assert(missing_result);
+  assert(!missing_result->reconciliation_complete);
+  assert(!missing_result->recovered_requests.front().definitive);
+  assert(missing_result->recovered_requests.front().outcome.outcome ==
+         CanonicalOrderOutcome::indeterminate);
+  assert(missing_result->recovered_requests.front()
+             .outcome.reconciliation_required);
+
+  auto incomplete = bundle(
+      {open_order()}, {order_evidence(CanonicalOrderOutcome::open)},
+      SnapshotQueryCoverage{32U, 1U, false},
+      SnapshotQueryCoverage{32U, 1U, true});
+  const auto incomplete_result =
+      prepare_initial_reconciliation(incomplete, recovery, binding());
+  assert(incomplete_result);
+  assert(!incomplete_result->reconciliation_complete);
+  assert(incomplete_result->recovered_requests.front().outcome.outcome ==
+         CanonicalOrderOutcome::indeterminate);
+}
+
+void test_exact_client_and_exchange_identifiers_are_required() {
+  const std::array recovery{recovery_record()};
+  auto unrelated = bundle(
+      {}, {order_evidence(CanonicalOrderOutcome::filled, "client-other",
+                          "exchange-other", 45U,
+                          quantities("1", "1", "0"))});
+  const auto unrelated_result =
+      prepare_initial_reconciliation(unrelated, recovery, binding());
+  assert(unrelated_result);
+  assert(unrelated_result->recovered_requests.front().outcome.outcome ==
+         CanonicalOrderOutcome::indeterminate);
+
+  auto prior = prior_indeterminate("request-1", "client-1", "exchange-1", 30U);
+  const std::array exchange_bound{
+      recovery_record("request-1", "client-1", std::move(prior))};
+  auto wrong_exchange = bundle(
+      {}, {order_evidence(CanonicalOrderOutcome::filled, "client-1",
+                          "exchange-2", 45U,
+                          quantities("1", "1", "0"))});
+  const auto conflict = prepare_initial_reconciliation(
+      wrong_exchange, exchange_bound, binding());
+  assert(!conflict);
+  assert(conflict.error().code ==
+         ReconciliationErrorCode::contradictory_evidence);
+}
+
+void test_contradictory_open_and_terminal_evidence_is_fatal() {
+  auto snapshot = bundle(
+      {open_order()},
+      {order_evidence(CanonicalOrderOutcome::filled, "client-1",
+                      "exchange-1", 45U, quantities("1", "1", "0"))});
+  const std::array recovery{recovery_record()};
+  const auto result =
+      prepare_initial_reconciliation(snapshot, recovery, binding());
+  assert(!result);
+  assert(result.error().code ==
+         ReconciliationErrorCode::contradictory_evidence);
+}
+
+void test_sequence_and_watermark_are_monotonic() {
+  auto prior = prior_indeterminate("request-1", "client-1", "exchange-1", 51U);
+  const std::array recovery{
+      recovery_record("request-1", "client-1", std::move(prior))};
+  auto stale = bundle({}, {});
+  const auto stale_result =
+      prepare_initial_reconciliation(stale, recovery, binding());
+  assert(!stale_result);
+  assert(stale_result.error().code == ReconciliationErrorCode::invalid_sequence);
+
+  auto recent =
+      prior_indeterminate("request-2", "client-2", "exchange-2", 40U);
+  const std::array lower_sequence_recovery{
+      recovery_record("request-2", "client-2", std::move(recent))};
+  auto lower_sequence = bundle(
+      {}, {order_evidence(CanonicalOrderOutcome::filled, "client-2",
+                          "exchange-2", 39U,
+                          quantities("1", "1", "0"))});
+  const auto lower_sequence_result = prepare_initial_reconciliation(
+      lower_sequence, lower_sequence_recovery, binding());
+  assert(lower_sequence_result);
+  assert(!lower_sequence_result->reconciliation_complete);
+  assert(lower_sequence_result->recovered_requests.front().outcome.outcome ==
+         CanonicalOrderOutcome::indeterminate);
+  assert(lower_sequence_result->recovered_requests.front().outcome.reason ==
+         OutcomeReason::stale_sequence);
+
+  auto future = bundle(
+      {}, {order_evidence(CanonicalOrderOutcome::filled, "client-1",
+                          "exchange-1", 51U,
+                          quantities("1", "1", "0"))});
+  const std::array no_prior{recovery_record()};
+  const auto future_result =
+      prepare_initial_reconciliation(future, no_prior, binding());
+  assert(!future_result);
+  assert(future_result.error().code ==
+         ReconciliationErrorCode::invalid_sequence);
+}
+
+void test_pagination_is_bounded_and_never_implies_absence() {
+  const std::array recovery{recovery_record()};
+  auto excessive = bundle(
+      {}, {},
+      SnapshotQueryCoverage{reconciliation_max_page_limit + 1U, 1U, true},
+      SnapshotQueryCoverage{32U, 1U, true});
+  const auto excessive_result =
+      prepare_initial_reconciliation(excessive, recovery, binding());
+  assert(!excessive_result);
+  assert(excessive_result.error().code ==
+         ReconciliationErrorCode::pagination_limit_exceeded);
+
+  auto incomplete = bundle({}, {}, SnapshotQueryCoverage{1U, 1U, false},
+                           SnapshotQueryCoverage{1U, 1U, false});
+  const auto incomplete_result =
+      prepare_initial_reconciliation(incomplete, recovery, binding());
+  assert(incomplete_result);
+  assert(incomplete_result->recovered_requests.front().outcome.outcome ==
+         CanonicalOrderOutcome::indeterminate);
+}
+
+void test_stale_generations_are_rejected_for_startup_and_reconnect() {
+  auto snapshot = bundle({}, {}, {32U, 1U, true}, {32U, 1U, true}, 6U);
+  const std::array recovery{recovery_record()};
+  const auto startup =
+      prepare_initial_reconciliation(snapshot, recovery, binding(7U));
+  assert(!startup);
+  assert(startup.error().code ==
+         ReconciliationErrorCode::stale_transport_generation);
+
+  auto stale_snapshot = bundle({}, {});
+  stale_snapshot.account_state.snapshot_generation =
+      kSnapshotGeneration - 1U;
+  const auto stale_snapshot_result = prepare_initial_reconciliation(
+      stale_snapshot, recovery, binding());
+  assert(!stale_snapshot_result);
+  assert(stale_snapshot_result.error().code ==
+         ReconciliationErrorCode::invalid_snapshot_generation);
+
+  auto wrong_account = bundle({}, {});
+  wrong_account.account = "0xdef";
+  const auto account_result = prepare_initial_reconciliation(
+      wrong_account, recovery, binding());
+  assert(!account_result);
+  assert(account_result.error().code ==
+         ReconciliationErrorCode::account_mismatch);
+
+  const std::array reconnect{
+      ReconnectUncertainRequest{99U, recovery_record()}};
+  const auto decisions =
+      prepare_reconnect_reconciliation(snapshot, reconnect, binding(7U));
+  assert(!decisions);
+  assert(decisions.error().code ==
+         ReconciliationErrorCode::stale_transport_generation);
+}
+
+void test_reconnect_records_complete_outcome_and_holds_incomplete_no_replay() {
+  const std::array reconnect{
+      ReconnectUncertainRequest{99U, recovery_record()}};
+  auto complete = bundle(
+      {}, {order_evidence(CanonicalOrderOutcome::canceled, "client-1",
+                          "exchange-1", 48U)});
+  const auto complete_result =
+      prepare_reconnect_reconciliation(complete, reconnect, binding());
+  assert(complete_result);
+  assert(complete_result->size() == 1U);
+  assert(complete_result->front().transport_request_id == 99U);
+  assert(complete_result->front().disposition ==
+         ReconnectDisposition::record_definitive_outcome);
+  assert(complete_result->front().outcome.outcome ==
+         CanonicalOrderOutcome::canceled);
+  assert(complete_result->front().outcome.correlation.transport_id == 99U);
+
+  auto incomplete = bundle({}, {});
+  const auto held =
+      prepare_reconnect_reconciliation(incomplete, reconnect, binding());
+  assert(held);
+  assert(held->front().disposition ==
+         ReconnectDisposition::hold_uncertain_no_replay);
+  assert(held->front().outcome.outcome ==
+         CanonicalOrderOutcome::indeterminate);
+  assert(held->front().outcome.reconciliation_required);
+}
+
+void test_reconnect_partial_fill_converges_with_exact_quantities() {
+  auto partial = open_order("client-1", "exchange-1",
+                            OrderStatus::partially_filled, 42U);
+  partial.quantity = 12.75L;
+  partial.filled_quantity = 2.25L;
+  partial.remaining_quantity = 10.5L;
+  auto snapshot = bundle({partial}, {});
+  snapshot.open_order_quantity_facts = {
+      open_order_quantity_fact("client-1", "exchange-1",
+                               quantities("12.75", "2.25", "10.5"))};
+  const std::array reconnect{
+      ReconnectUncertainRequest{99U, recovery_record()}};
+
+  const auto decisions =
+      prepare_reconnect_reconciliation(snapshot, reconnect, binding());
+  assert(decisions);
+  assert(decisions->front().disposition ==
+         ReconnectDisposition::record_definitive_outcome);
+  assert(decisions->front().outcome.outcome ==
+         CanonicalOrderOutcome::partially_filled);
+  assert(decisions->front().outcome.quantities ==
+         quantities("12.75", "2.25", "10.5"));
+  assert(decisions->front().observation.quantities ==
+         quantities("12.75", "2.25", "10.5"));
 }
 
 }  // namespace
 
 int main() {
-  test_parser_accepts_hyperliquid_aliases_and_wrapper();
-  test_parser_accepts_typed_snake_case_and_derives_filled();
-  test_parser_rejects_malformed_and_missing_identity();
-  test_parser_rejects_unknown_terminal_status_and_bad_quantities();
-  test_coordinator_invalid_snapshot_is_atomic();
-  test_coordinator_adds_updates_and_removes_valid_snapshot();
-  test_gateway_public_reconnect_descriptor_and_duplicate_seams();
-  test_gateway_reconnects_over_loopback_tls_and_reconciles_pending();
+  test_startup_resolves_complete_exact_open_evidence();
+  test_unknown_reservation_blocks_empty_startup_recovery();
+  test_only_exact_definitive_reservations_are_resolved();
+  test_authoritative_partial_fill_carries_exact_snapshot_quantities();
+  test_complete_terminal_and_rejection_evidence_resolve();
+  test_missing_or_incomplete_evidence_stays_indeterminate();
+  test_exact_client_and_exchange_identifiers_are_required();
+  test_contradictory_open_and_terminal_evidence_is_fatal();
+  test_sequence_and_watermark_are_monotonic();
+  test_pagination_is_bounded_and_never_implies_absence();
+  test_stale_generations_are_rejected_for_startup_and_reconnect();
+  test_reconnect_records_complete_outcome_and_holds_incomplete_no_replay();
+  test_reconnect_partial_fill_converges_with_exact_quantities();
+  return 0;
 }

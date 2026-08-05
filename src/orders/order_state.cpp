@@ -38,6 +38,86 @@ void append_event_field(std::ostringstream& output, std::string_view value) {
   output << value.size() << ':' << value;
 }
 
+[[nodiscard]] bool canonical_decimal(
+    const DecimalQuantity& quantity) noexcept {
+  const std::string_view value = quantity.value;
+  if (value.empty() || value.size() > DecimalQuantity::max_size) return false;
+  if (value.size() > 1U && value.front() == '0' && value[1] != '.')
+    return false;
+  if (value.back() == '.' ||
+      (value.back() == '0' && value.contains('.')))
+    return false;
+
+  bool saw_point = false;
+  for (const char character : value) {
+    if (character == '.') {
+      if (saw_point || character == value.front()) return false;
+      saw_point = true;
+    } else if (character < '0' || character > '9') {
+      return false;
+    }
+  }
+  return true;
+}
+
+[[nodiscard]] int compare_decimal(const DecimalQuantity& left,
+                                  const DecimalQuantity& right) noexcept {
+  const std::string_view lhs = left.value;
+  const std::string_view rhs = right.value;
+  const std::size_t lhs_point = lhs.find('.');
+  const std::size_t rhs_point = rhs.find('.');
+  const std::size_t lhs_integer =
+      lhs_point == std::string_view::npos ? lhs.size() : lhs_point;
+  const std::size_t rhs_integer =
+      rhs_point == std::string_view::npos ? rhs.size() : rhs_point;
+  if (lhs_integer != rhs_integer) return lhs_integer < rhs_integer ? -1 : 1;
+
+  const int integer_comparison =
+      lhs.substr(0U, lhs_integer).compare(rhs.substr(0U, rhs_integer));
+  if (integer_comparison != 0) return integer_comparison < 0 ? -1 : 1;
+
+  const std::string_view lhs_fraction =
+      lhs_point == std::string_view::npos ? std::string_view{}
+                                          : lhs.substr(lhs_point + 1U);
+  const std::string_view rhs_fraction =
+      rhs_point == std::string_view::npos ? std::string_view{}
+                                          : rhs.substr(rhs_point + 1U);
+  const std::size_t common =
+      std::min(lhs_fraction.size(), rhs_fraction.size());
+  const int fraction_comparison =
+      lhs_fraction.substr(0U, common).compare(rhs_fraction.substr(0U, common));
+  if (fraction_comparison != 0) return fraction_comparison < 0 ? -1 : 1;
+  if (lhs_fraction.size() == rhs_fraction.size()) return 0;
+  return lhs_fraction.size() < rhs_fraction.size() ? -1 : 1;
+}
+
+[[nodiscard]] bool valid_identifier(std::string_view value) noexcept {
+  return !value.empty() && value.size() <= 128U;
+}
+
+[[nodiscard]] bool successful(CanonicalOrderOutcome outcome) noexcept {
+  return outcome == CanonicalOrderOutcome::accepted ||
+         outcome == CanonicalOrderOutcome::open ||
+         outcome == CanonicalOrderOutcome::partially_filled ||
+         outcome == CanonicalOrderOutcome::filled ||
+         outcome == CanonicalOrderOutcome::canceled;
+}
+
+[[nodiscard]] bool recognized(CanonicalOrderOutcome outcome) noexcept {
+  using Outcome = CanonicalOrderOutcome;
+  switch (outcome) {
+    case Outcome::accepted:
+    case Outcome::open:
+    case Outcome::partially_filled:
+    case Outcome::filled:
+    case Outcome::canceled:
+    case Outcome::rejected:
+    case Outcome::indeterminate:
+      return true;
+  }
+  return false;
+}
+
 }  // namespace
 
 std::string_view to_string(OrderStatus status) noexcept {
@@ -57,6 +137,218 @@ std::size_t OrderKeyHash::operator()(const OrderKey& key) const noexcept {
   std::size_t hash = fnv_append(0U, key.account);
   hash = fnv_append(hash, "\x1f");
   return fnv_append(hash, key.client_order_id);
+}
+
+bool CommittedOrderProjection::valid(
+    const PersistedOrderOutcome& committed) noexcept {
+  const NormalizedOrderOutcome& outcome = committed.normalized;
+  if (!recognized(outcome.outcome) || committed.durable_sequence == 0U ||
+      committed.response_json.empty() ||
+      !valid_identifier(outcome.correlation.request_id) ||
+      !valid_identifier(outcome.correlation.client_order_id) ||
+      (outcome.correlation.exchange_order_id.has_value() &&
+       !valid_identifier(*outcome.correlation.exchange_order_id))) {
+    return false;
+  }
+  const auto valid_quantity = [](const std::optional<DecimalQuantity>& value) {
+    return !value.has_value() || canonical_decimal(*value);
+  };
+  if (!valid_quantity(outcome.quantities.quantity) ||
+      !valid_quantity(outcome.quantities.filled) ||
+      !valid_quantity(outcome.quantities.remaining)) {
+    return false;
+  }
+  if (successful(outcome.outcome)) {
+    return outcome.failure_category == OutcomeFailureCategory::none;
+  }
+  if (outcome.failure_category == OutcomeFailureCategory::none ||
+      outcome.reason == OutcomeReason::none) {
+    return false;
+  }
+  return outcome.outcome != CanonicalOrderOutcome::indeterminate ||
+         (outcome.reconciliation_required && !outcome.retryable);
+}
+
+bool CommittedOrderProjection::transition_allowed(
+    const NormalizedOrderOutcome& from,
+    const NormalizedOrderOutcome& to) noexcept {
+  using Outcome = CanonicalOrderOutcome;
+  switch (from.outcome) {
+    case Outcome::accepted:
+      return to.outcome == Outcome::open ||
+             to.outcome == Outcome::partially_filled ||
+             to.outcome == Outcome::filled ||
+             to.outcome == Outcome::canceled ||
+             to.outcome == Outcome::rejected;
+    case Outcome::indeterminate:
+      return to.outcome == Outcome::accepted ||
+             to.outcome == Outcome::open ||
+             to.outcome == Outcome::partially_filled ||
+             to.outcome == Outcome::filled ||
+             to.outcome == Outcome::canceled ||
+             to.outcome == Outcome::rejected;
+    case Outcome::open:
+      return to.outcome == Outcome::partially_filled ||
+             to.outcome == Outcome::filled ||
+             to.outcome == Outcome::canceled;
+    case Outcome::partially_filled:
+      return to.outcome == Outcome::partially_filled ||
+             to.outcome == Outcome::filled ||
+             to.outcome == Outcome::canceled;
+    case Outcome::filled:
+    case Outcome::canceled:
+    case Outcome::rejected:
+      return from == to;
+  }
+  return false;
+}
+
+std::optional<ProjectionConflictKind>
+CommittedOrderProjection::state_conflict(
+    const NormalizedOrderOutcome& from,
+    const NormalizedOrderOutcome& to) noexcept {
+  const auto& prior_exchange = from.correlation.exchange_order_id;
+  const auto& next_exchange = to.correlation.exchange_order_id;
+  if (prior_exchange.has_value() && next_exchange.has_value() &&
+      prior_exchange != next_exchange) {
+    return ProjectionConflictKind::identifier_conflict;
+  }
+
+  const auto& prior_quantity = from.quantities.quantity;
+  const auto& next_quantity = to.quantities.quantity;
+  if (prior_quantity.has_value() && next_quantity.has_value() &&
+      prior_quantity != next_quantity) {
+    return ProjectionConflictKind::quantity_regression;
+  }
+
+  const auto& prior_filled = from.quantities.filled;
+  const auto& next_filled = to.quantities.filled;
+  if (prior_filled.has_value() &&
+      (!next_filled.has_value() ||
+       compare_decimal(*next_filled, *prior_filled) < 0)) {
+    return ProjectionConflictKind::quantity_regression;
+  }
+
+  const auto& prior_remaining = from.quantities.remaining;
+  const auto& next_remaining = to.quantities.remaining;
+  if (prior_remaining.has_value() && next_remaining.has_value() &&
+      compare_decimal(*next_remaining, *prior_remaining) > 0) {
+    return ProjectionConflictKind::quantity_regression;
+  }
+  return std::nullopt;
+}
+
+ProjectionApplyResult CommittedOrderProjection::quarantine(
+    ProjectionConflictKind kind, std::uint64_t durable_sequence,
+    const NormalizedOrderOutcome& incoming,
+    std::optional<NormalizedOrderOutcome> existing) {
+  if (!conflict_.has_value()) {
+    conflict_.emplace(ProjectionConflict{
+        kind, durable_sequence, std::move(existing), incoming});
+  }
+  return ProjectionApplyResult::quarantined;
+}
+
+ProjectionApplyResult CommittedOrderProjection::apply(
+    const PersistedOrderOutcome& committed) {
+  std::scoped_lock lock(mutex_);
+  if (conflict_.has_value()) return ProjectionApplyResult::quarantined;
+  if (!valid(committed)) {
+    const auto ignored = quarantine(
+        ProjectionConflictKind::invalid_persisted_outcome,
+        committed.durable_sequence, committed.normalized, std::nullopt);
+    (void)ignored;
+    return ProjectionApplyResult::invalid;
+  }
+  if (committed.durable_sequence < last_durable_sequence_)
+    return ProjectionApplyResult::stale;
+
+  const ProjectedOrderKey key{
+      committed.normalized.correlation.principal_id,
+      committed.normalized.correlation.client_order_id};
+  if (committed.durable_sequence == last_durable_sequence_) {
+    std::optional<NormalizedOrderOutcome> previous;
+    if (last_applied_key_.has_value()) {
+      const auto last = entries_.find(*last_applied_key_);
+      if (last != entries_.end()) {
+        if (*last_applied_key_ == key &&
+            last->second.normalized == committed.normalized) {
+          return ProjectionApplyResult::duplicate;
+        }
+        previous = last->second.normalized;
+      }
+    }
+    return quarantine(
+        ProjectionConflictKind::divergent_durable_sequence,
+        committed.durable_sequence, committed.normalized,
+        std::move(previous));
+  }
+
+  const auto current = entries_.find(key);
+  if (current != entries_.end()) {
+    const NormalizedOrderOutcome& prior = current->second.normalized;
+    if (!transition_allowed(prior, committed.normalized)) {
+      return quarantine(ProjectionConflictKind::illegal_transition,
+                        committed.durable_sequence, committed.normalized,
+                        prior);
+    }
+    if (const auto conflict = state_conflict(prior, committed.normalized);
+        conflict.has_value()) {
+      return quarantine(*conflict, committed.durable_sequence,
+                        committed.normalized, prior);
+    }
+    current->second =
+        ProjectedOrderRecord{committed.normalized,
+                             committed.durable_sequence,
+                             current->second.revision + 1U};
+  } else {
+    entries_.emplace(
+        key, ProjectedOrderRecord{committed.normalized,
+                                  committed.durable_sequence, 1U});
+  }
+  last_applied_key_ = key;
+  last_durable_sequence_ = committed.durable_sequence;
+  return ProjectionApplyResult::applied;
+}
+
+std::optional<ProjectedOrderRecord> CommittedOrderProjection::get(
+    const central::PrincipalId& principal_id,
+    std::string_view client_order_id) const {
+  std::scoped_lock lock(mutex_);
+  const auto found =
+      entries_.find(ProjectedOrderKey{principal_id,
+                                      std::string{client_order_id}});
+  if (found == entries_.end()) return std::nullopt;
+  return found->second;
+}
+
+std::vector<ProjectedOrderRecord>
+CommittedOrderProjection::snapshot() const {
+  std::scoped_lock lock(mutex_);
+  std::vector<ProjectedOrderRecord> result;
+  result.reserve(entries_.size());
+  for (const auto& [key, record] : entries_) result.push_back(record);
+  return result;
+}
+
+std::size_t CommittedOrderProjection::size() const {
+  std::scoped_lock lock(mutex_);
+  return entries_.size();
+}
+
+std::uint64_t CommittedOrderProjection::last_durable_sequence() const {
+  std::scoped_lock lock(mutex_);
+  return last_durable_sequence_;
+}
+
+bool CommittedOrderProjection::quarantined() const {
+  std::scoped_lock lock(mutex_);
+  return conflict_.has_value();
+}
+
+std::optional<ProjectionConflict> CommittedOrderProjection::conflict() const {
+  std::scoped_lock lock(mutex_);
+  return conflict_;
 }
 
 bool OrderStateModel::valid_key(const OrderKey& key) noexcept {

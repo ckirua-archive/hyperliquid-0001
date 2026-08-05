@@ -131,10 +131,16 @@ add_library(hyperliquid STATIC
   src/exchange/signed_action.cpp
 
   # Client protocol and request identity.
+  src/app/client_auth.cpp
   src/protocol/client_queries.cpp
   src/protocol/client_outcome_serializer.cpp
   src/protocol/command_router.cpp
   src/protocol/request_deduplicator.cpp
+
+  # Risk policy and evaluation.
+  src/risk/risk.cpp
+  src/risk/risk_config.cpp
+  src/risk/risk_decimal.cpp
 
   # Account and order lifecycle.
   src/orders/account_state.cpp
@@ -145,11 +151,14 @@ add_library(hyperliquid STATIC
   src/orders/subscription_registry.cpp
 
   # Runtime configuration and operations.
+  src/runtime/account_lease.cpp
   src/runtime/health.cpp
   src/runtime/health_http.cpp
   src/runtime/observability.cpp
   src/runtime/runtime.cpp
   src/runtime/runtime_wiring.cpp
+  src/runtime/secret_provider.cpp
+  src/runtime/startup_lifecycle.cpp
 )
 target_include_directories(hyperliquid PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_compile_options(hyperliquid PRIVATE -Wall -Wextra -Wpedantic -Wconversion)
@@ -277,5 +286,27 @@ if(BUILD_TESTING)
   add_executable(runtime-wiring-contracts tests/runtime_wiring_contracts.cpp)
   target_link_libraries(runtime-wiring-contracts PRIVATE engine hyperliquid)
   add_test(NAME runtime-wiring-contracts COMMAND runtime-wiring-contracts)
+  add_executable(client-auth-contracts tests/client_auth_contracts.cpp)
+  target_link_libraries(client-auth-contracts PRIVATE engine hyperliquid)
+  add_test(NAME client-auth-contracts COMMAND client-auth-contracts)
+  add_executable(risk-decimal-contracts tests/risk_decimal_contracts.cpp)
+  target_link_libraries(risk-decimal-contracts PRIVATE engine hyperliquid)
+  add_test(NAME risk-decimal-contracts COMMAND risk-decimal-contracts)
+  add_executable(risk-config-contracts tests/risk_config_contracts.cpp)
+  target_link_libraries(risk-config-contracts PRIVATE engine hyperliquid)
+  add_test(NAME risk-config-contracts COMMAND risk-config-contracts)
+  add_executable(startup-lifecycle-contracts
+    tests/startup_lifecycle_contracts.cpp)
+  target_link_libraries(startup-lifecycle-contracts PRIVATE engine hyperliquid)
+  add_test(NAME startup-lifecycle-contracts COMMAND startup-lifecycle-contracts)
+  add_executable(secret-provider-contracts tests/secret_provider_contracts.cpp)
+  target_link_libraries(secret-provider-contracts PRIVATE engine hyperliquid)
+  add_test(NAME secret-provider-contracts COMMAND secret-provider-contracts)
+  add_executable(risk-contracts tests/risk_contracts.cpp)
+  target_link_libraries(risk-contracts PRIVATE engine hyperliquid)
+  add_test(NAME risk-contracts COMMAND risk-contracts)
+  add_executable(account-lease-contracts tests/account_lease_contracts.cpp)
+  target_link_libraries(account-lease-contracts PRIVATE engine hyperliquid)
+  add_test(NAME account-lease-contracts COMMAND account-lease-contracts)
   add_test(NAME guarded-signer-contracts COMMAND guarded-signer-contracts)
 endif()

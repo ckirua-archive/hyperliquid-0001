@@ -5,7 +5,7 @@
 
 namespace hyperliquid {
 
-std::size_t RequestKeyHash::operator()(const RequestKey& key) const noexcept {
+std::size_t LegacyRequestKeyHash::operator()(const LegacyRequestKey& key) const noexcept {
   const std::size_t client_hash = std::hash<std::uint64_t>{}(key.client_id);
   const std::size_t request_hash = std::hash<std::string>{}(key.request_id);
   constexpr std::size_t mixing_constant =
@@ -51,7 +51,7 @@ std::size_t RequestDeduplicator::purge_expired_unlocked(
   return removed;
 }
 
-Reservation RequestDeduplicator::reserve(const RequestKey& key) {
+Reservation RequestDeduplicator::reserve(const LegacyRequestKey& key) {
   const Clock::time_point now = Clock::now();
   std::lock_guard lock(mutex_);
   purge_expired_unlocked(now);
@@ -71,11 +71,11 @@ Reservation RequestDeduplicator::reserve(const RequestKey& key) {
 
 Reservation RequestDeduplicator::reserve(std::uint64_t client_id,
                                           std::string_view request_id) {
-  return reserve(RequestKey{client_id, std::string(request_id)});
+  return reserve(LegacyRequestKey{client_id, std::string(request_id)});
 }
 
 void RequestDeduplicator::complete_impl(
-    const RequestKey& key, std::optional<std::string> response) {
+    const LegacyRequestKey& key, std::optional<std::string> response) {
   const Clock::time_point now = Clock::now();
   std::lock_guard lock(mutex_);
   purge_expired_unlocked(now);
@@ -90,28 +90,28 @@ void RequestDeduplicator::complete_impl(
   }
 }
 
-void RequestDeduplicator::complete(const RequestKey& key) {
+void RequestDeduplicator::complete(const LegacyRequestKey& key) {
   complete_impl(key, std::nullopt);
 }
 
-void RequestDeduplicator::complete(const RequestKey& key,
+void RequestDeduplicator::complete(const LegacyRequestKey& key,
                                    std::string response) {
   complete_impl(key, std::move(response));
 }
 
 void RequestDeduplicator::complete(std::uint64_t client_id,
                                    std::string_view request_id) {
-  complete(RequestKey{client_id, std::string(request_id)});
+  complete(LegacyRequestKey{client_id, std::string(request_id)});
 }
 
 void RequestDeduplicator::complete(std::uint64_t client_id,
                                    std::string_view request_id,
                                    std::string response) {
-  complete(RequestKey{client_id, std::string(request_id)}, std::move(response));
+  complete(LegacyRequestKey{client_id, std::string(request_id)}, std::move(response));
 }
 
 std::optional<std::string> RequestDeduplicator::cached_response(
-    const RequestKey& key) const {
+    const LegacyRequestKey& key) const {
   const Clock::time_point now = Clock::now();
   std::lock_guard lock(mutex_);
   const auto iterator = entries_.find(key);
@@ -124,17 +124,17 @@ std::optional<std::string> RequestDeduplicator::cached_response(
 
 std::optional<std::string> RequestDeduplicator::cached_response(
     std::uint64_t client_id, std::string_view request_id) const {
-  return cached_response(RequestKey{client_id, std::string(request_id)});
+  return cached_response(LegacyRequestKey{client_id, std::string(request_id)});
 }
 
-void RequestDeduplicator::release(const RequestKey& key) {
+void RequestDeduplicator::release(const LegacyRequestKey& key) {
   std::lock_guard lock(mutex_);
   entries_.erase(key);
 }
 
 void RequestDeduplicator::release(std::uint64_t client_id,
                                   std::string_view request_id) {
-  release(RequestKey{client_id, std::string(request_id)});
+  release(LegacyRequestKey{client_id, std::string(request_id)});
 }
 
 std::size_t RequestDeduplicator::purge_expired() {

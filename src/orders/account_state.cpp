@@ -1,5 +1,6 @@
 #include "account_state.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <cmath>
 #include <cstdlib>
@@ -381,7 +382,276 @@ std::string request_body(std::string_view type, std::string_view user) {
   return body;
 }
 
+template <typename Unsigned>
+bool add_exact(Unsigned& total, const Unsigned& value) {
+  const Unsigned maximum = (std::numeric_limits<Unsigned>::max)();
+  if (value > maximum - total) return false;
+  total += value;
+  return true;
+}
+
+const AccountAssetExposure* exposure_for(
+    const AccountStateSnapshot& snapshot, std::int64_t asset) {
+  const auto found = std::lower_bound(
+      snapshot.exposure.begin(), snapshot.exposure.end(), asset,
+      [](const AccountAssetExposure& entry, std::int64_t wanted) {
+        return entry.asset < wanted;
+      });
+  return found != snapshot.exposure.end() && found->asset == asset
+             ? &*found
+             : nullptr;
+}
+
+AccountAssetExposure* exposure_for(AccountStateSnapshot& snapshot,
+                                   std::int64_t asset) {
+  const auto found = std::lower_bound(
+      snapshot.exposure.begin(), snapshot.exposure.end(), asset,
+      [](const AccountAssetExposure& entry, std::int64_t wanted) {
+        return entry.asset < wanted;
+      });
+  return found != snapshot.exposure.end() && found->asset == asset
+             ? &*found
+             : nullptr;
+}
+
+bool sorted_positions(const AccountStateSnapshot& snapshot) {
+  for (std::size_t index = 1; index < snapshot.positions.size(); ++index) {
+    if (snapshot.positions[index - 1].asset >= snapshot.positions[index].asset)
+      return false;
+  }
+  return true;
+}
+
+bool sorted_balances(const AccountStateSnapshot& snapshot) {
+  for (const auto& balance : snapshot.balances) {
+    if (balance.asset.empty()) return false;
+  }
+  for (std::size_t index = 1; index < snapshot.balances.size(); ++index) {
+    if (snapshot.balances[index - 1].asset >=
+        snapshot.balances[index].asset)
+      return false;
+  }
+  return true;
+}
+
+bool sorted_exposure(const AccountStateSnapshot& snapshot) {
+  for (std::size_t index = 1; index < snapshot.exposure.size(); ++index) {
+    if (snapshot.exposure[index - 1].asset >= snapshot.exposure[index].asset)
+      return false;
+  }
+  return true;
+}
+
+bool sorted_open_orders(const AccountStateSnapshot& snapshot) {
+  for (std::size_t index = 1; index < snapshot.open_orders.size(); ++index) {
+    if (snapshot.open_orders[index - 1].client_order >=
+        snapshot.open_orders[index].client_order)
+      return false;
+  }
+  for (std::size_t left = 0; left < snapshot.open_orders.size(); ++left) {
+    for (std::size_t right = left + 1; right < snapshot.open_orders.size();
+         ++right) {
+      if (snapshot.open_orders[left].exchange_order_id ==
+          snapshot.open_orders[right].exchange_order_id)
+        return false;
+    }
+  }
+  return true;
+}
+
+bool sorted_reservations(const AccountStateSnapshot& snapshot) {
+  for (std::size_t index = 1;
+       index < snapshot.indeterminate_submissions.size(); ++index) {
+    if (snapshot.indeterminate_submissions[index - 1].reservation_id >=
+        snapshot.indeterminate_submissions[index].reservation_id)
+      return false;
+  }
+  return true;
+}
+
+bool validate_snapshot_data(const AccountStateSnapshot& snapshot) {
+  if (!sorted_positions(snapshot) || !sorted_balances(snapshot) ||
+      !sorted_exposure(snapshot) || !sorted_open_orders(snapshot) ||
+      !sorted_reservations(snapshot))
+    return false;
+
+  for (const auto& balance : snapshot.balances) {
+    risk::DecimalUnits accounted = balance.hold.units;
+    if (!add_exact(accounted, balance.available.units) ||
+        accounted != balance.total.units)
+      return false;
+  }
+
+  if ((snapshot.margin.account_value.sign() == risk::DecimalSign::negative &&
+       snapshot.margin.withdrawable.units != 0) ||
+      (snapshot.margin.account_value.sign() != risk::DecimalSign::negative &&
+       snapshot.margin.withdrawable >
+           snapshot.margin.account_value.magnitude()))
+    return false;
+
+  risk::NotionalUnits account_exposure{};
+  for (const auto& exposure : snapshot.exposure) {
+    risk::NotionalUnits components = exposure.position_reference_notional;
+    if (!add_exact(components, exposure.open_order_reference_notional) ||
+        !add_exact(components,
+                   exposure.unknown_submission_reference_notional) ||
+        components != exposure.total_reference_notional ||
+        !add_exact(account_exposure, exposure.total_reference_notional))
+      return false;
+
+    risk::NotionalUnits open_orders{};
+    for (const auto& order : snapshot.open_orders) {
+      if (order.asset == exposure.asset &&
+          !add_exact(open_orders, order.reserved_reference_notional))
+        return false;
+    }
+    if (open_orders != exposure.open_order_reference_notional) return false;
+
+    risk::NotionalUnits unknown_submissions{};
+    for (const auto& reservation : snapshot.indeterminate_submissions) {
+      if (reservation.asset == exposure.asset &&
+          !add_exact(unknown_submissions,
+                     reservation.reserved_reference_notional))
+        return false;
+    }
+    if (unknown_submissions !=
+        exposure.unknown_submission_reference_notional)
+      return false;
+  }
+  if (account_exposure != snapshot.margin.total_reference_exposure)
+    return false;
+
+  for (const auto& position : snapshot.positions) {
+    if (exposure_for(snapshot, position.asset) == nullptr) return false;
+  }
+  for (const auto& order : snapshot.open_orders) {
+    if (order.remaining_quantity.is_zero() ||
+        order.reserved_reference_notional == 0 ||
+        exposure_for(snapshot, order.asset) == nullptr)
+      return false;
+  }
+  for (const auto& reservation : snapshot.indeterminate_submissions) {
+    if (reservation.maximum_quantity.is_zero() ||
+        reservation.reserved_reference_notional == 0 ||
+        exposure_for(snapshot, reservation.asset) == nullptr)
+      return false;
+    for (const auto& order : snapshot.open_orders) {
+      if (order.client_order == reservation.client_order) return false;
+    }
+  }
+  return true;
+}
+
+bool retain_indeterminate(
+    const AccountStateSnapshot& prior, AccountStateSnapshot& incoming) {
+  for (const auto& retained : prior.indeterminate_submissions) {
+    const auto found = std::find_if(
+        incoming.indeterminate_submissions.begin(),
+        incoming.indeterminate_submissions.end(),
+        [&retained](const IndeterminateSubmissionReservation& candidate) {
+          return candidate.reservation_id == retained.reservation_id;
+        });
+    if (found != incoming.indeterminate_submissions.end()) {
+      if (*found != retained) return false;
+      continue;
+    }
+
+    incoming.indeterminate_submissions.push_back(retained);
+    AccountAssetExposure* exposure = exposure_for(incoming, retained.asset);
+    if (exposure == nullptr) {
+      incoming.exposure.push_back(AccountAssetExposure{
+          retained.asset, {}, {}, retained.reserved_reference_notional,
+          retained.reserved_reference_notional});
+    } else {
+      if (!add_exact(exposure->unknown_submission_reference_notional,
+                     retained.reserved_reference_notional) ||
+          !add_exact(exposure->total_reference_notional,
+                     retained.reserved_reference_notional))
+        return false;
+    }
+    if (!add_exact(incoming.margin.total_reference_exposure,
+                   retained.reserved_reference_notional))
+      return false;
+  }
+  std::sort(incoming.indeterminate_submissions.begin(),
+            incoming.indeterminate_submissions.end(),
+            [](const IndeterminateSubmissionReservation& left,
+               const IndeterminateSubmissionReservation& right) {
+              return left.reservation_id < right.reservation_id;
+            });
+  std::sort(incoming.exposure.begin(), incoming.exposure.end(),
+            [](const AccountAssetExposure& left,
+               const AccountAssetExposure& right) {
+              return left.asset < right.asset;
+            });
+  return true;
+}
+
 }  // namespace
+AccountStateProjection::AccountStateProjection(
+    std::string expected_account,
+    std::chrono::steady_clock::duration maximum_age)
+    : expected_account_(std::move(expected_account)),
+      maximum_age_(maximum_age) {}
+
+std::expected<AccountStateApplyDisposition, AccountStateProjectionError>
+AccountStateProjection::apply(AccountStateSnapshot snapshot,
+                              std::chrono::steady_clock::time_point now) {
+  if (snapshot.account != expected_account_ || expected_account_.empty())
+    return std::unexpected(AccountStateProjectionError::account_mismatch);
+  if (snapshot.fetched_at > now)
+    return std::unexpected(AccountStateProjectionError::future_snapshot);
+  if (maximum_age_ <= std::chrono::steady_clock::duration::zero() ||
+      now - snapshot.fetched_at > maximum_age_)
+    return std::unexpected(AccountStateProjectionError::stale_snapshot);
+  if (!snapshot.coverage.complete())
+    return std::unexpected(AccountStateProjectionError::incomplete_snapshot);
+  if (snapshot.snapshot_generation == 0 || snapshot.exchange_watermark == 0)
+    return std::unexpected(AccountStateProjectionError::contradictory_data);
+
+  if (current_) {
+    if (snapshot.snapshot_generation < current_->snapshot_generation ||
+        snapshot.exchange_watermark < current_->exchange_watermark)
+      return std::unexpected(AccountStateProjectionError::out_of_order);
+    if (!validate_snapshot_data(snapshot))
+      return std::unexpected(AccountStateProjectionError::contradictory_data);
+    if (!retain_indeterminate(*current_, snapshot) ||
+        !validate_snapshot_data(snapshot))
+      return std::unexpected(AccountStateProjectionError::contradictory_data);
+
+    if (snapshot.snapshot_generation == current_->snapshot_generation) {
+      if (snapshot == *current_)
+        return AccountStateApplyDisposition::idempotent;
+      return std::unexpected(AccountStateProjectionError::contradictory_data);
+    }
+    if (snapshot.fetched_at <= current_->fetched_at)
+      return std::unexpected(AccountStateProjectionError::out_of_order);
+  } else if (!validate_snapshot_data(snapshot)) {
+    return std::unexpected(AccountStateProjectionError::contradictory_data);
+  }
+
+  current_ = std::move(snapshot);
+  return AccountStateApplyDisposition::applied;
+}
+
+std::expected<std::reference_wrapper<const AccountStateSnapshot>,
+              AccountStateProjectionError>
+AccountStateProjection::current(
+    std::chrono::steady_clock::time_point now) const noexcept {
+  if (!current_)
+    return std::unexpected(AccountStateProjectionError::unavailable);
+  if (now < current_->fetched_at)
+    return std::unexpected(AccountStateProjectionError::future_snapshot);
+  if (maximum_age_ <= std::chrono::steady_clock::duration::zero() ||
+      now - current_->fetched_at > maximum_age_)
+    return std::unexpected(AccountStateProjectionError::stale_snapshot);
+  return std::cref(*current_);
+}
+
+bool AccountStateProjection::ready(
+    std::chrono::steady_clock::time_point now) const noexcept {
+  return current(now).has_value();
+}
 
 AccountStateService::AccountStateService(InfoPost info_post)
     : info_post_(std::move(info_post)) {}

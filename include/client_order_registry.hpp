@@ -13,18 +13,20 @@ namespace hyperliquid {
 
 // Only the client identity is retained. Signed payloads, signatures, and
 // private credentials are deliberately absent from this type and the registry.
-struct ClientOrderKey {
+struct LegacyClientOrderKey {
   std::uint64_t client_id{0};
   std::string client_order_id;
 
-  friend bool operator==(const ClientOrderKey&, const ClientOrderKey&) = default;
+  friend bool operator==(const LegacyClientOrderKey&,
+                         const LegacyClientOrderKey&) = default;
 };
 
-struct ClientOrderKeyHash {
-  [[nodiscard]] std::size_t operator()(const ClientOrderKey& key) const noexcept;
+struct LegacyClientOrderKeyHash {
+  [[nodiscard]] std::size_t operator()(
+      const LegacyClientOrderKey& key) const noexcept;
 };
-using ClientOrderIdentity = ClientOrderKey;
-using ClientOrderIdentityHash = ClientOrderKeyHash;
+using LegacyClientOrderIdentity = LegacyClientOrderKey;
+using LegacyClientOrderIdentityHash = LegacyClientOrderKeyHash;
 
 enum class ClientOrderReservation {
   reserved,
@@ -75,26 +77,27 @@ class ClientOrderRegistry final {
   // have succeeded.
   [[nodiscard]] Reservation reserve(std::uint64_t client_id,
                                     std::string_view client_order_id);
-  [[nodiscard]] Reservation reserve(const ClientOrderKey& key);
+  [[nodiscard]] Reservation reserve(const LegacyClientOrderKey& key);
 
   // Marks an in-flight identity completed and optionally retains a bounded,
   // redacted response. Unknown identities and repeated completion are no-ops.
   void complete(std::uint64_t client_id, std::string_view client_order_id,
                 std::string_view response = {});
-  void complete(const ClientOrderKey& key, std::string_view response = {});
+  void complete(const LegacyClientOrderKey& key,
+                std::string_view response = {});
 
   // Returns a copy of the bounded cached response, if one was retained for a
   // completed identity. In-flight and unknown identities return nullopt.
   [[nodiscard]] std::optional<std::string> cached_response(
       std::uint64_t client_id, std::string_view client_order_id) const;
   [[nodiscard]] std::optional<std::string> cached_response(
-      const ClientOrderKey& key) const;
+      const LegacyClientOrderKey& key) const;
 
   // Releases an identity so it can be retried. This intentionally removes a
   // completed marker as well as an in-flight marker; callers use complete()
   // for definitive responses and release() only for retryable failures.
   void release(std::uint64_t client_id, std::string_view client_order_id);
-  void release(const ClientOrderKey& key);
+  void release(const LegacyClientOrderKey& key);
 
   // Removes completed identities whose TTL has elapsed. In-flight entries are
   // never implicitly expired.
@@ -119,7 +122,9 @@ class ClientOrderRegistry final {
     std::optional<std::string> response;
   };
 
-  using Entries = std::unordered_map<ClientOrderKey, Entry, ClientOrderKeyHash>;
+  using Entries =
+      std::unordered_map<LegacyClientOrderKey, Entry,
+                         LegacyClientOrderKeyHash>;
   using Owners = std::unordered_map<std::string, std::uint64_t>;
 
   [[nodiscard]] bool expired(const Entry& entry,

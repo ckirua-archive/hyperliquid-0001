@@ -1,6 +1,10 @@
 #pragma once
 
+#include "startup_lifecycle.hpp"
+
 #include <atomic>
+#include <cstddef>
+#include <memory>
 #include <string>
 #include <string_view>
 
@@ -40,6 +44,12 @@ class HealthState final {
   using Lifecycle = HealthLifecycle;
   using State = HealthLifecycle;
   using Snapshot = HealthSnapshot;
+  using ImmutableLifecycleSnapshot =
+      std::shared_ptr<const LifecycleSnapshot>;
+
+  static constexpr std::size_t max_json_size = 4096U;
+
+  explicit HealthState(ImmutableLifecycleSnapshot snapshot) noexcept;
 
   HealthState() noexcept = default;
   HealthState(const HealthState&) = delete;
@@ -97,13 +107,26 @@ class HealthState final {
   [[nodiscard]] Snapshot snapshot() const noexcept;
   [[nodiscard]] Snapshot take_snapshot() const noexcept { return snapshot(); }
 
+  // Atomically installs one immutable coordinator publication. Publications
+  // from an older lifecycle, transport, snapshot, fence, or publication
+  // sequence are rejected so health can never regress to stale dependency
+  // state. Once installed, readiness/liveness and JSON consume this snapshot;
+  // the legacy lifecycle API remains available for the loopback server until
+  // runtime wiring cuts over.
+  [[nodiscard]] bool publish_lifecycle_snapshot(
+      ImmutableLifecycleSnapshot snapshot) noexcept;
+  [[nodiscard]] ImmutableLifecycleSnapshot lifecycle_snapshot() const
+      noexcept;
+  [[nodiscard]] bool lifecycle_managed() const noexcept;
+
   // Resets lifecycle and counters to a fresh starting state. This is the only
   // operation that permits a backward lifecycle transition.
   void reset() noexcept;
 
-  // Responses are built from one snapshot and use a fixed key order. They
-  // contain lifecycle and aggregate counters only; no request or credential
-  // data is retained by HealthState.
+  // Responses are built from one captured snapshot and use a fixed key order.
+  // Lifecycle-managed responses contain only closed enum names, aggregate
+  // counts, generation, and derived dependency conditions; account and fence
+  // values, credentials, request identities, and raw failures are never kept.
   [[nodiscard]] std::string health_json() const;
   [[nodiscard]] std::string readiness_json() const;
   [[nodiscard]] std::string health_response() const { return health_json(); }
@@ -122,6 +145,7 @@ class HealthState final {
   std::atomic<Lifecycle> state_{Lifecycle::starting};
   std::atomic<std::uint64_t> active_clients_{0};
   std::atomic<std::uint64_t> pending_requests_{0};
+  std::atomic<std::shared_ptr<const LifecycleSnapshot>> lifecycle_snapshot_;
 };
 
 }  // namespace central

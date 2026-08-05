@@ -1,9 +1,13 @@
+#include "account_state.hpp"
 #include "order_gateway_adapter.hpp"
 
 #include <cassert>
 #include <cstdint>
+#include <chrono>
 #include <string>
 #include <vector>
+#include <type_traits>
+#include <utility>
 
 namespace {
 
@@ -11,6 +15,26 @@ using hyperliquid::OpenOrderRecord;
 using hyperliquid::OrderGatewayAdapter;
 using hyperliquid::OrderStateModel;
 using hyperliquid::OrderStatus;
+
+using hyperliquid::AccountAssetExposure;
+using hyperliquid::AccountBalanceState;
+using hyperliquid::AccountMarginState;
+using hyperliquid::AccountOpenOrderState;
+using hyperliquid::AccountPositionState;
+using hyperliquid::AccountSnapshotCoverage;
+using hyperliquid::AccountStateApplyDisposition;
+using hyperliquid::AccountStateProjection;
+using hyperliquid::AccountStateProjectionError;
+using hyperliquid::AccountStateSnapshot;
+using hyperliquid::ClientOrderId;
+using hyperliquid::ClientOrderKey;
+using hyperliquid::ExchangeOrderId;
+using hyperliquid::IndeterminateSubmissionReservation;
+using hyperliquid::RiskReservationId;
+using central::PrincipalId;
+using hyperliquid::risk::Decimal18;
+using hyperliquid::risk::DecimalSign;
+using hyperliquid::risk::SignedDecimal18;
 
 OpenOrderRecord order(const char* account, const char* client_id,
                       const char* exchange_id, OrderStatus status,
@@ -115,9 +139,165 @@ void test_reconciliation_input_preserves_typed_snapshot_fields() {
   assert(records.front().sequence == 8U);
 }
 
+template <typename Identifier>
+Identifier identifier(const char* value) {
+  const auto parsed = Identifier::parse(value);
+  assert(parsed.has_value());
+  return *parsed;
+}
+
+PrincipalId principal(const char* value) {
+  const auto parsed = PrincipalId::parse(value);
+  assert(parsed.has_value());
+  return *parsed;
+}
+
+SignedDecimal18 signed_units(DecimalSign sign, std::uint64_t units) {
+  const auto parsed =
+      SignedDecimal18::from_sign_and_magnitude(sign, Decimal18{units});
+  assert(parsed.has_value());
+  return *parsed;
+}
+
+AccountStateSnapshot complete_account_snapshot(
+    std::chrono::steady_clock::time_point fetched_at,
+    std::uint64_t generation = 1U, std::uint64_t watermark = 100U) {
+  const ClientOrderKey open_key{
+      principal("principal-open"), identifier<ClientOrderId>("client-open")};
+  const ClientOrderKey unknown_key{
+      principal("principal-unknown"),
+      identifier<ClientOrderId>("client-unknown")};
+  return AccountStateSnapshot{
+      "acct",
+      generation,
+      watermark,
+      fetched_at,
+      AccountSnapshotCoverage{true, true, true, true, true, true},
+      std::vector<AccountPositionState>{
+          AccountPositionState{
+              1, signed_units(DecimalSign::negative, 10U)}},
+      std::vector<AccountBalanceState>{
+          AccountBalanceState{"USDC", Decimal18{10U}, Decimal18{3U},
+                              Decimal18{7U}}},
+      AccountMarginState{signed_units(DecimalSign::positive, 100U),
+                         Decimal18{50U}, Decimal18{20U}, 15U},
+      std::vector<AccountAssetExposure>{AccountAssetExposure{
+          1, 4U, 5U, 6U, 15U}},
+      std::vector<AccountOpenOrderState>{AccountOpenOrderState{
+          open_key, identifier<ExchangeOrderId>("exchange-open"), 1,
+          signed_units(DecimalSign::positive, 2U), 5U, false}},
+      std::vector<IndeterminateSubmissionReservation>{
+          IndeterminateSubmissionReservation{
+              identifier<RiskReservationId>("reservation-unknown"),
+              unknown_key, 1,
+              signed_units(DecimalSign::negative, 3U), 6U, false}}};
+}
+
+void test_account_state_requires_one_complete_exact_fresh_snapshot() {
+  static_assert(std::is_same_v<
+                decltype(AccountPositionState::settled_quantity),
+                SignedDecimal18>);
+  static_assert(std::is_same_v<
+                decltype(AccountOpenOrderState::remaining_quantity),
+                SignedDecimal18>);
+  static_assert(std::is_same_v<
+                decltype(AccountBalanceState::available), Decimal18>);
+
+  using namespace std::chrono_literals;
+  const auto now = std::chrono::steady_clock::time_point{10s};
+  AccountStateProjection projection{"acct", 10s};
+
+  AccountStateSnapshot partial = complete_account_snapshot(now);
+  partial.coverage.open_orders = false;
+  const auto partial_result = projection.apply(std::move(partial), now);
+  assert(!partial_result.has_value());
+  assert(partial_result.error() ==
+         AccountStateProjectionError::incomplete_snapshot);
+  assert(projection.current(now).error() ==
+         AccountStateProjectionError::unavailable);
+
+  AccountStateSnapshot mismatched = complete_account_snapshot(now);
+  mismatched.account = "other-account";
+  const auto mismatched_result = projection.apply(std::move(mismatched), now);
+  assert(!mismatched_result.has_value());
+  assert(mismatched_result.error() ==
+         AccountStateProjectionError::account_mismatch);
+
+  AccountStateSnapshot future = complete_account_snapshot(now + 1ns);
+  const auto future_result = projection.apply(std::move(future), now);
+  assert(!future_result.has_value());
+  assert(future_result.error() ==
+         AccountStateProjectionError::future_snapshot);
+
+  const auto applied = projection.apply(complete_account_snapshot(now), now);
+  assert(applied == AccountStateApplyDisposition::applied);
+  assert(projection.ready(now + 10s));
+  assert(!projection.ready(now + 10s + 1ns));
+  assert(projection.current(now + 10s + 1ns).error() ==
+         AccountStateProjectionError::stale_snapshot);
+}
+
+void test_account_state_is_monotonic_contradiction_safe_and_retains_unknown() {
+  using namespace std::chrono_literals;
+  const auto start = std::chrono::steady_clock::time_point{20s};
+  AccountStateProjection projection{"acct", 30s};
+  assert(projection.apply(complete_account_snapshot(start), start) ==
+         AccountStateApplyDisposition::applied);
+
+  AccountStateSnapshot next =
+      complete_account_snapshot(start + 1s, 2U, 101U);
+  next.indeterminate_submissions.clear();
+  next.exposure.front().unknown_submission_reference_notional = 0U;
+  next.exposure.front().total_reference_notional = 9U;
+  next.margin.total_reference_exposure = 9U;
+  const auto advanced = projection.apply(std::move(next), start + 1s);
+  assert(advanced == AccountStateApplyDisposition::applied);
+  const auto current = projection.current(start + 1s);
+  assert(current.has_value());
+  assert(current->get().snapshot_generation == 2U);
+  assert(current->get().indeterminate_submissions.size() == 1U);
+  assert(current->get().exposure.front()
+             .unknown_submission_reference_notional == 6U);
+  assert(current->get().margin.total_reference_exposure == 15U);
+
+  AccountStateSnapshot stale_generation =
+      complete_account_snapshot(start + 2s, 1U, 101U);
+  const auto stale_generation_result =
+      projection.apply(std::move(stale_generation), start + 2s);
+  assert(!stale_generation_result.has_value());
+  assert(stale_generation_result.error() ==
+         AccountStateProjectionError::out_of_order);
+
+  AccountStateSnapshot stale_watermark =
+      complete_account_snapshot(start + 2s, 3U, 100U);
+  const auto stale_watermark_result =
+      projection.apply(std::move(stale_watermark), start + 2s);
+  assert(!stale_watermark_result.has_value());
+  assert(stale_watermark_result.error() ==
+         AccountStateProjectionError::out_of_order);
+
+  AccountStateSnapshot contradictory =
+      complete_account_snapshot(start + 2s, 3U, 102U);
+  contradictory.balances.front().available.units += 1U;
+  const auto contradictory_result =
+      projection.apply(std::move(contradictory), start + 2s);
+  assert(!contradictory_result.has_value());
+  assert(contradictory_result.error() ==
+         AccountStateProjectionError::contradictory_data);
+  assert(projection.current(start + 2s)->get().snapshot_generation == 2U);
+
+  AccountStateSnapshot stale =
+      complete_account_snapshot(start, 3U, 102U);
+  const auto stale_result = projection.apply(std::move(stale), start + 30s + 1ns);
+  assert(!stale_result.has_value());
+  assert(stale_result.error() == AccountStateProjectionError::stale_snapshot);
+}
+
 }  // namespace
 
 int main() {
   test_adapter_reconciles_add_update_remove_and_rejects_bad_keys();
   test_reconciliation_input_preserves_typed_snapshot_fields();
+  test_account_state_requires_one_complete_exact_fresh_snapshot();
+  test_account_state_is_monotonic_contradiction_safe_and_retains_unknown();
 }

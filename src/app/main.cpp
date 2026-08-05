@@ -777,7 +777,7 @@ int main(int argc, char** argv) {
           return;
         }
 
-        const hyperliquid::RequestKey request_key{client_id, request_id};
+        const hyperliquid::LegacyRequestKey request_key{client_id, request_id};
         const auto request_reservation =
             request_deduplicator->reserve(request_key);
         if (request_reservation == hyperliquid::Reservation::in_flight) {
