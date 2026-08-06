@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -80,10 +81,114 @@ void test_pending_response_correlation_survives_retry_and_suppresses_duplicate()
   assert(results.size() == 1U);
 }
 
+void test_only_proven_prewrite_work_replays_after_generation_change() {
+  boost::asio::io_context io;
+  std::vector<std::uint64_t> writes;
+  std::vector<std::pair<std::string, SubmitResult>> results;
+  HyperliquidWebSocketGateway* active_gateway = nullptr;
+  auto config = retry_config();
+  config.first_request_id = 51U;
+  config.write_observer =
+      [&writes, &results, &active_gateway](std::uint64_t id,
+                                           std::string_view) {
+        writes.push_back(id);
+        if (id != 51U) return;
+        active_gateway->submit("{}", "queued", [&results](SubmitResult result) {
+          results.emplace_back("queued", std::move(result));
+        });
+        active_gateway->simulate_transport_failure(
+            hyperliquid::FailureCategory::websocket);
+      };
+  HyperliquidWebSocketGateway gateway(io, std::move(config));
+  active_gateway = &gateway;
+
+  gateway.submit("{}", "started", [&results](SubmitResult result) {
+    results.emplace_back("started", std::move(result));
+  });
+  io.poll();
+  io.restart();
+
+  // Failure occurs reentrantly while id 51 is write_started and id 52 is
+  // queued. Only the request proven not written survives for replay.
+  assert(results.size() == 1U);
+  assert(results.front().first == "started");
+  assert(!results.front().second.ok());
+  assert(gateway.pending_size() == 1U);
+  assert(gateway.lifecycle_snapshot().retry_scheduled);
+
+  assert(gateway.process_scheduled_retry());
+  io.poll();
+  assert(writes == (std::vector<std::uint64_t>{51U, 52U}));
+  assert(gateway.submission_phase(52U) ==
+         hyperliquid::SubmissionPhase::awaiting_reply);
+
+  const auto old_generation_response =
+      gateway.handle_response(R"({"id":51,"status":"ok"})");
+  assert(old_generation_response.status !=
+         WebSocketResponseStatus::delivered);
+  assert(gateway.pending_size() == 1U);
+  assert(results.size() == 1U);
+
+  const auto current =
+      gateway.handle_response(R"({"id":52,"status":"ok"})");
+  assert(current.status == WebSocketResponseStatus::delivered);
+  assert(gateway.pending_size() == 0U);
+  assert(results.size() == 2U);
+  assert(results.back().first == "queued");
+  assert(results.back().second.ok());
+
+  gateway.simulate_transport_failure(
+      hyperliquid::FailureCategory::websocket);
+  io.restart();
+  io.poll();
+  assert(writes == (std::vector<std::uint64_t>{51U, 52U}));
+  assert(results.size() == 2U);
+}
+
+void test_close_cancels_retry_and_drains_pending_once() {
+  boost::asio::io_context io;
+  std::vector<SubmitResult> results;
+  HyperliquidWebSocketGateway* active_gateway = nullptr;
+  auto config = retry_config();
+  config.write_observer =
+      [&results, &active_gateway](std::uint64_t id, std::string_view) {
+        if (id != 41U) return;
+        active_gateway->submit("{}", "queued", [&results](SubmitResult result) {
+          results.push_back(std::move(result));
+        });
+        active_gateway->simulate_transport_failure(
+            hyperliquid::FailureCategory::websocket);
+      };
+  HyperliquidWebSocketGateway gateway(io, std::move(config));
+  active_gateway = &gateway;
+
+  gateway.submit("{}", "started", [&results](SubmitResult result) {
+    results.push_back(std::move(result));
+  });
+  io.poll();
+  io.restart();
+  assert(gateway.lifecycle_snapshot().retry_scheduled);
+  assert(gateway.pending_size() == 1U);
+  gateway.close();
+  gateway.close();
+  io.poll();
+
+  assert(gateway.lifecycle_snapshot().status ==
+         WebSocketLifecycle::closing);
+  assert(!gateway.lifecycle_snapshot().retry_scheduled);
+  assert(gateway.pending_size() == 0U);
+  assert(gateway.pending_write_size() == 0U);
+  assert(results.size() == 2U);
+  assert(!results.front().ok());
+  assert(!results.back().ok());
+}
+
 
 }  // namespace
 
 int main() {
   test_snapshot_retry_seam_retains_pending_requests();
   test_pending_response_correlation_survives_retry_and_suppresses_duplicate();
+  test_only_proven_prewrite_work_replays_after_generation_change();
+  test_close_cancels_retry_and_drains_pending_once();
 }

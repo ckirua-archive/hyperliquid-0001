@@ -141,6 +141,7 @@ add_library(hyperliquid STATIC
   src/risk/risk.cpp
   src/risk/risk_config.cpp
   src/risk/risk_decimal.cpp
+  src/risk/risk_state.cpp
 
   # Account and order lifecycle.
   src/orders/account_state.cpp
@@ -152,6 +153,7 @@ add_library(hyperliquid STATIC
 
   # Runtime configuration and operations.
   src/runtime/account_lease.cpp
+  src/runtime/audit.cpp
   src/runtime/health.cpp
   src/runtime/health_http.cpp
   src/runtime/observability.cpp
@@ -308,5 +310,22 @@ if(BUILD_TESTING)
   add_executable(account-lease-contracts tests/account_lease_contracts.cpp)
   target_link_libraries(account-lease-contracts PRIVATE engine hyperliquid)
   add_test(NAME account-lease-contracts COMMAND account-lease-contracts)
+  add_executable(risk-state-contracts tests/risk_state_contracts.cpp)
+  target_link_libraries(risk-state-contracts PRIVATE hyperliquid)
+  add_test(NAME risk-state-contracts COMMAND risk-state-contracts)
+  add_executable(risk-concurrency-contracts
+    tests/risk_concurrency_contracts.cpp)
+  target_link_libraries(risk-concurrency-contracts PRIVATE
+    hyperliquid Threads::Threads)
+  add_test(NAME risk-concurrency-contracts COMMAND risk-concurrency-contracts)
+  add_executable(audit-contracts tests/audit_contracts.cpp)
+  target_link_libraries(audit-contracts PRIVATE hyperliquid)
+  add_test(NAME audit-contracts COMMAND audit-contracts)
+  add_executable(hyperliquid-http-tls-contracts
+    tests/hyperliquid_http_tls_contracts.cpp)
+  target_link_libraries(hyperliquid-http-tls-contracts PRIVATE
+    hyperliquid Boost::system Threads::Threads OpenSSL::SSL OpenSSL::Crypto)
+  add_test(NAME hyperliquid-http-tls-contracts
+           COMMAND hyperliquid-http-tls-contracts)
   add_test(NAME guarded-signer-contracts COMMAND guarded-signer-contracts)
 endif()

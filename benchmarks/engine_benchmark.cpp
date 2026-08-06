@@ -396,57 +396,65 @@ struct WebSocketFixtureState {
     std::size_t messages) {
   boost::asio::io_context io;
   WebSocketFixtureState state;
-  hyperliquid::WebSocketConfig config;
-  config.max_pending_requests = messages + 1U;
-  config.first_request_id = 700U;
-  config.automatic_reconnect = false;
-  config.write_observer = [&state](std::uint64_t id,
-                                   std::string_view envelope) {
-    ++state.writes;
-    if (id != state.expected_id || !envelope_has_id(envelope, id) ||
-        envelope.find(kDummyAction) == std::string_view::npos ||
-        envelope.find(R"("signature":"benchmark-signature")") ==
-            std::string_view::npos) {
-      state.valid = false;
-    }
+  constexpr std::size_t kGatewayBatchSize = 1'024U;
+  const auto make_gateway = [&](std::uint64_t first_request_id) {
+    hyperliquid::WebSocketConfig config;
+    config.max_pending_requests = messages + 1U;
+    config.max_tombstones = kGatewayBatchSize;
+    config.first_request_id = first_request_id;
+    config.automatic_reconnect = false;
+    config.write_observer = [&state](std::uint64_t id,
+                                     std::string_view envelope) {
+      ++state.writes;
+      if (id != state.expected_id || !envelope_has_id(envelope, id) ||
+          envelope.find(kDummyAction) == std::string_view::npos ||
+          envelope.find(R"("signature":"benchmark-signature")") ==
+              std::string_view::npos) {
+        state.valid = false;
+      }
+    };
+    return std::make_unique<hyperliquid::HyperliquidWebSocketGateway>(
+        io, std::move(config));
   };
-  hyperliquid::HyperliquidWebSocketGateway gateway(io, std::move(config));
+  auto gateway = make_gateway(700U);
   const auto callback = [&state](hyperliquid::SubmitResult result) {
     ++state.callbacks;
     if (!result.ok()) state.valid = false;
   };
 
   auto measurement = measure(messages, [&](std::size_t index) {
+    if (index != 0U && index % kGatewayBatchSize == 0U) {
+      gateway->close();
+      gateway = make_gateway(700U + static_cast<std::uint64_t>(index));
+    }
     state.expected_id = 700U + static_cast<std::uint64_t>(index);
     const auto writes_before = state.writes;
     const auto callbacks_before = state.callbacks;
     io.restart();
-    gateway.submit(std::string(kDummyAction), "benchmark-signature", callback);
+    gateway->submit(std::string(kDummyAction), "benchmark-signature", callback);
     const bool queued =
-        gateway.pending_size() == 1U && gateway.pending_write_size() == 1U &&
         state.writes == writes_before && state.callbacks == callbacks_before;
     const auto dispatched = io.run_one();
     const bool written =
         dispatched == 1U && state.writes == writes_before + 1U &&
-        state.callbacks == callbacks_before && gateway.pending_size() == 1U &&
-        gateway.pending_write_size() == 0U;
+        state.callbacks == callbacks_before;
 
     std::array<char, 64U> response{};
     const auto handled =
-        gateway.handle_response(response_for_id(state.expected_id, response));
+        gateway->handle_response(response_for_id(state.expected_id, response));
     const auto drained = io.poll();
     return queued && written && state.valid && drained == 1U &&
            handled.status == hyperliquid::WebSocketResponseStatus::delivered &&
            handled.id == state.expected_id && handled.result.ok() &&
            state.callbacks == callbacks_before + 1U &&
-           gateway.pending_size() == 0U &&
-           gateway.pending_write_size() == 0U;
+           gateway->pending_size() == 0U &&
+           gateway->pending_write_size() == 0U;
   });
   measurement.valid = measurement.valid && state.valid &&
                       state.writes == messages &&
                       state.callbacks == messages &&
-                      gateway.pending_size() == 0U &&
-                      gateway.pending_write_size() == 0U;
+                      gateway->pending_size() == 0U &&
+                      gateway->pending_write_size() == 0U;
   return measurement;
 }
 

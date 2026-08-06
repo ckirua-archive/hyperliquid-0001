@@ -1,6 +1,10 @@
 #pragma once
 
+#include "account_lease.hpp"
+#include "durable_order_store.hpp"
 #include "hyperliquid.hpp"
+#include "order_gateway_adapter.hpp"
+#include "startup_lifecycle.hpp"
 
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/ssl/context.hpp>
@@ -10,6 +14,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -42,6 +47,8 @@ using ReconnectReconciler =
 
 using WebSocketWriteObserver =
     std::function<void(std::uint64_t, std::string_view)>;
+using ReconciliationOutcomeObserver =
+    std::function<void(NormalizedOrderOutcome)>;
 
 struct WebSocketConfig {
   WebSocketEndpoint endpoint{};
@@ -57,6 +64,15 @@ struct WebSocketConfig {
   ReconnectReconciler reconnect_reconciler{};
   // Each accepted request receives an independent deadline.
   std::chrono::milliseconds request_timeout{std::chrono::seconds{30}};
+  // DNS, TCP, TLS, and WebSocket upgrade phases are bounded independently.
+  std::chrono::milliseconds connection_phase_timeout{std::chrono::seconds{5}};
+  std::size_t max_response_bytes{64U * 1024U};
+  // Normalized to [1, 65,536] so retained correlation state is always bounded.
+  std::size_t max_tombstones{65'536U};
+  std::chrono::milliseconds tombstone_retention{std::chrono::minutes{15}};
+  // Late matched responses are reconciliation evidence, not a second request
+  // completion. The observer is invoked only after canonical normalization.
+  ReconciliationOutcomeObserver reconciliation_observer{};
   // Optional deterministic transport seam. When present, connection setup
   // bypasses DNS/TCP/TLS and each production-built envelope is posted to the
   // io_context before this observer is invoked. The view is callback-scoped.
@@ -72,6 +88,7 @@ struct WebSocketConfig {
 
 enum class WebSocketResponseStatus {
   delivered,
+  late_reconciliation,
   unknown_id,
   duplicate_id,
   malformed,
@@ -81,6 +98,14 @@ struct WebSocketResponseHandling {
   WebSocketResponseStatus status{WebSocketResponseStatus::malformed};
   std::uint64_t id{0};
   SubmitResult result{};
+  std::optional<NormalizedOrderOutcome> normalized;
+};
+
+struct WebSocketTlsPolicySnapshot {
+  bool verify_peer{true};
+  bool sni{true};
+  bool hostname_verification{true};
+  std::string hostname;
 };
 
 enum class WebSocketLifecycle {
@@ -108,6 +133,15 @@ class HyperliquidWebSocketGateway final : public ExchangeGateway {
   HyperliquidWebSocketGateway(boost::asio::io_context& io,
                               boost::asio::ssl::context& tls_context,
                               WebSocketConfig config = {});
+  HyperliquidWebSocketGateway(boost::asio::io_context& io,
+                              central::LifecycleWriteGate& lifecycle_gate,
+                              runtime::SubmissionFence& submission_fence,
+                              WebSocketConfig config = {});
+  HyperliquidWebSocketGateway(boost::asio::io_context& io,
+                              boost::asio::ssl::context& tls_context,
+                              central::LifecycleWriteGate& lifecycle_gate,
+                              runtime::SubmissionFence& submission_fence,
+                              WebSocketConfig config = {});
   ~HyperliquidWebSocketGateway() override;
 
   HyperliquidWebSocketGateway(const HyperliquidWebSocketGateway&) = delete;
@@ -117,6 +151,16 @@ class HyperliquidWebSocketGateway final : public ExchangeGateway {
               SubmitCallback callback) override;
   void submit(std::string payload, std::string signature,
               ReconnectPendingRequest metadata, SubmitCallback callback);
+  // Consolidated production entry point. Proofs are bound and validated before
+  // transport-id allocation or payload queueing. Capacity rejection leaves all
+  // proofs unconsumed; any attempted proof validation consumes the one-use
+  // fenced permit and submission token only after all static bindings pass.
+  void submit(std::string payload, std::string signature,
+              SubmissionContext context,
+              central::LifecycleWritePermit lifecycle_permit,
+              runtime::FencedSubmissionPermit fenced_permit,
+              SubmissionToken submission_token,
+              NormalizedOutcomeCallback callback);
 
   // Starts connection establishment if it is not already open or in flight.
   void connect();
@@ -139,6 +183,13 @@ class HyperliquidWebSocketGateway final : public ExchangeGateway {
   // Includes an in-flight write as well as envelopes waiting to be dispatched.
   [[nodiscard]] std::size_t pending_write_size() const noexcept;
   [[nodiscard]] const WebSocketConfig& config() const noexcept;
+  [[nodiscard]] std::optional<SubmissionPhase> submission_phase(
+      std::uint64_t transport_id) const noexcept;
+  [[nodiscard]] std::size_t tombstone_size() const noexcept;
+  [[nodiscard]] WebSocketTlsPolicySnapshot tls_policy_snapshot() const;
+  // Deterministic failure seam. It executes the same phase-sensitive path used
+  // by asynchronous transport failures and never disables TLS verification.
+  void simulate_transport_failure(FailureCategory category);
 
  private:
   struct Impl;

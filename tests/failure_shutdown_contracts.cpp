@@ -33,8 +33,8 @@ void assert_failure(const SubmitResult& result, FailureCategory category,
 
 WebSocketConfig no_network_config() {
   WebSocketConfig config;
-  config.endpoint.host = "[";
-  config.endpoint.port = "1";
+  config.endpoint.host = "localhost";
+  config.endpoint.port = "wave5-resolver-failure";
   config.endpoint.target = "/failure-contract";
   config.request_timeout = std::chrono::seconds{1};
   return config;
