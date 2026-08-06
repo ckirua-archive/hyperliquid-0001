@@ -1,10 +1,15 @@
 #include "observability.hpp"
+#include "metrics.hpp"
 
 #include <array>
+#include <atomic>
+#include <barrier>
 #include <cassert>
 #include <cstddef>
 #include <string>
 #include <string_view>
+#include <thread>
+#include <vector>
 
 namespace {
 
@@ -123,6 +128,138 @@ void test_custom_sink_is_invoked_with_safe_json() {
   assert_absent(sink.latest, token);
 }
 
+void test_raw_payload_and_embedded_secret_markers_are_redacted() {
+  constexpr std::string_view bearer = "Bearer top-secret-credential";
+  constexpr std::string_view signed_action = R"({"signature":"deadbeef"})";
+  const std::string output = central::serialize_event(
+      Severity::Error, "gateway-diagnostic",
+      {{"message", bearer},
+       {"raw_response", "upstream-body-sentinel"},
+       {"detail", signed_action},
+       {"code", "persistence_unavailable"}});
+
+  assert(count_occurrences(output, "[REDACTED]") == 3U);
+  assert_absent(output, bearer);
+  assert_absent(output, "upstream-body-sentinel");
+  assert_absent(output, signed_action);
+  assert(output.find("\"code\":\"persistence_unavailable\"") !=
+         std::string::npos);
+}
+
+void test_event_detail_count_and_size_are_hard_bounded() {
+  std::string oversized(16'384U, 'x');
+  std::vector<EventField> fields;
+  fields.reserve(64U);
+  for (std::size_t index = 0; index < 64U; ++index) {
+    fields.push_back(EventField{"bounded", oversized});
+  }
+  const std::string output = central::serialize_event(
+      Severity::Warning, std::string(4'096U, 'e'),
+      std::span<const EventField>(fields));
+  assert(output.size() <= central::structured_event_max_json_bytes);
+  assert(output.find("\"details_truncated\":\"true\"") != std::string::npos);
+  assert(output.find(std::string(257U, 'x')) == std::string::npos);
+  central::Metrics metrics;
+  RecordingSink sink;
+  EventLogger logger(sink, metrics);
+  logger.log(Severity::Warning, "bounded-event",
+             std::span<const EventField>(fields));
+  const auto snapshot = metrics.snapshot();
+  assert(snapshot.operational.observability_drops[
+             static_cast<std::size_t>(
+                 central::ObservabilityDropReason::too_many_fields)] == 1U);
+  assert(logger.snapshot().bounded_drops == 1U);
+}
+
+class FailingSink final : public EventSink {
+ public:
+  bool try_write(std::string_view) noexcept override {
+    ++calls;
+    return false;
+  }
+  std::size_t calls{};
+};
+
+void test_rate_limits_and_sink_failures_are_counted() {
+  central::Metrics metrics;
+  RecordingSink recording;
+  EventLogger logger(recording, metrics);
+  constexpr auto start = EventLogger::Clock::time_point{};
+  for (std::uint64_t index = 0U;
+       index < EventLogger::repetitive_event_burst; ++index) {
+    assert(logger.log_rate_limited(
+        Severity::Warning, central::OperationalEvent::gateway,
+        {{central::OperationalDetailKey::code, "unknown_transport_id"}},
+        start));
+  }
+  assert(!logger.log_rate_limited(
+      Severity::Warning, central::OperationalEvent::gateway,
+      {{central::OperationalDetailKey::code, "unknown_transport_id"}}, start));
+  assert(logger.log_rate_limited(
+      Severity::Warning, central::OperationalEvent::gateway,
+      {{central::OperationalDetailKey::code, "unknown_transport_id"}},
+      start + EventLogger::repetitive_event_window));
+  const auto logger_snapshot = logger.snapshot();
+  assert(logger_snapshot.emitted == 5U);
+  assert(logger_snapshot.rate_limited == 1U);
+  const auto metrics_snapshot = metrics.snapshot();
+  assert(metrics_snapshot.operational.structured_events_emitted == 5U);
+  assert(metrics_snapshot.operational.observability_drops[
+             static_cast<std::size_t>(
+                 central::ObservabilityDropReason::rate_limited)] == 1U);
+
+  FailingSink failing;
+  EventLogger failed_logger(failing, metrics);
+  failed_logger.log(Severity::Error, central::OperationalEvent::audit,
+                    {{central::OperationalDetailKey::code,
+                      "sink_unavailable"}});
+  assert(failing.calls == 1U);
+  assert(failed_logger.snapshot().sink_failures == 1U);
+  assert(metrics.snapshot().operational.observability_drops[
+             static_cast<std::size_t>(
+                 central::ObservabilityDropReason::sink_failure)] == 1U);
+}
+
+class AtomicCountingSink final : public EventSink {
+ public:
+  bool try_write(std::string_view) noexcept override {
+    calls.fetch_add(1U, std::memory_order_relaxed);
+    return true;
+  }
+
+  std::atomic<std::uint64_t> calls{0U};
+};
+
+void test_rate_window_rollover_has_atomic_burst_ceiling() {
+  AtomicCountingSink sink;
+  EventLogger logger(sink);
+  constexpr auto start = EventLogger::Clock::time_point{};
+  assert(logger.log_rate_limited(Severity::Warning,
+                                 central::OperationalEvent::gateway, {},
+                                 start));
+
+  constexpr std::size_t participants = 32U;
+  std::barrier gate(static_cast<std::ptrdiff_t>(participants));
+  std::atomic<std::uint64_t> accepted{0U};
+  std::array<std::thread, participants> threads;
+  for (auto& thread : threads) {
+    thread = std::thread([&] {
+      gate.arrive_and_wait();
+      if (logger.log_rate_limited(
+              Severity::Warning, central::OperationalEvent::gateway, {},
+              start + EventLogger::repetitive_event_window)) {
+        accepted.fetch_add(1U, std::memory_order_relaxed);
+      }
+    });
+  }
+  for (auto& thread : threads) thread.join();
+
+  assert(accepted.load(std::memory_order_relaxed) ==
+         EventLogger::repetitive_event_burst);
+  assert(sink.calls.load(std::memory_order_relaxed) ==
+         EventLogger::repetitive_event_burst + 1U);
+}
+
 }  // namespace
 
 int main() {
@@ -130,4 +267,8 @@ int main() {
   test_json_strings_escape_quotes_slashes_and_controls();
   test_credential_fields_are_redacted_case_insensitively();
   test_custom_sink_is_invoked_with_safe_json();
+  test_raw_payload_and_embedded_secret_markers_are_redacted();
+  test_event_detail_count_and_size_are_hard_bounded();
+  test_rate_limits_and_sink_failures_are_counted();
+  test_rate_window_rollover_has_atomic_burst_ceiling();
 }

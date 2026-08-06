@@ -10,6 +10,7 @@
 #include <cassert>
 #include <chrono>
 #include <cstdint>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -191,10 +192,9 @@ void test_metrics_counters_json_and_redaction() {
 
   const std::string json = metrics.metrics_json();
   assert(json.find("\"pending_requests\":6") != std::string::npos);
-  const std::string expected =
-      R"({"active_clients":3,"pending_requests":6,"queue_depth":7,"reconnect_attempts":2,"upstream_latency":{"samples":2,"average_nanoseconds":8000000,"minimum_nanoseconds":4000000,"maximum_nanoseconds":12000000},"accepted_requests":11,"rejected_requests":4,"timeout_count":5,"reconciliation_age_seconds":19,"ingress_messages":0,"auth_failures":0,"rate_limits":0,"upstream_requests":0,"upstream_errors":0,"queue_overflows":0,"backpressure_rejections":0,"duplicate_requests":0,"malformed_requests":0})";
-  assert(json == expected);
   assert(json == metrics.metrics_json());
+  assert(json.find("\"operational\":{") != std::string::npos);
+  assert(json.find("\"risk_decisions\":[0,0]") != std::string::npos);
   assert(json.find("\"active_clients\":3") != std::string::npos);
   assert(json.find("\"queue_depth\":7") != std::string::npos);
   assert(json.find("\"reconnect_attempts\":2") != std::string::npos);
@@ -229,6 +229,376 @@ void test_metrics_counters_json_and_redaction() {
   assert(reset.rejected_requests == 0U);
   assert(reset.timeout_count == 0U);
   assert(reset.reconciliation_age_seconds == 0U);
+}
+
+central::LifecycleSnapshot serving_lifecycle_snapshot(
+    std::uint64_t publication_sequence) {
+  central::LifecycleSnapshot snapshot;
+  snapshot.state = central::LifecycleState::serving;
+  snapshot.ready = true;
+  snapshot.publication_sequence = publication_sequence;
+  snapshot.active_clients = 17U;
+  snapshot.pending_requests = 19U;
+  snapshot.guards = central::LifecycleGuards{
+      .configuration_valid = true,
+      .signer_valid = true,
+      .authentication_valid = true,
+      .secret_valid = true,
+      .store_healthy = true,
+      .audit_healthy = true,
+      .writer_lock_held = true,
+      .writer_lease_held = true,
+      .fence_current = true,
+      .private_egress_enabled = true,
+      .upstream_info_healthy = true,
+      .upstream_submission_healthy = true,
+      .recovery_scan_complete = true,
+      .recovery_work_owned = true,
+      .no_unresolved_accepted_or_indeterminate = true,
+      .initial_checkpoint_committed = true,
+      .reconciliation_fresh = true,
+      .projection_within_lag = true,
+      .risk_valid = true,
+      .kill_switch_disengaged = true,
+      .lifecycle_generation = 7U,
+      .fence_token = central::FenceToken{11U, 13U},
+      .transport_generation = 17U,
+      .snapshot_generation = 23U};
+  return snapshot;
+}
+
+void test_authoritative_lifecycle_publication_is_coherent_and_monotonic() {
+  central::Metrics metrics;
+  metrics.set_store_healthy(true);
+  metrics.set_audit_healthy(true);
+  metrics.set_lease_held(true);
+  metrics.set_lifecycle_state(central::LifecycleState::serving);
+  metrics.set_ready(true);
+  assert(metrics.snapshot().operational.ready == 0U);
+
+  const auto serving = serving_lifecycle_snapshot(1U);
+  metrics.set_lifecycle_snapshot(serving);
+  const auto coherent = metrics.snapshot();
+  assert(coherent.active_clients == serving.active_clients);
+  assert(coherent.pending_requests == serving.pending_requests);
+  assert(coherent.operational.lifecycle_state ==
+         static_cast<std::uint64_t>(central::LifecycleState::serving));
+  assert(coherent.operational.store_healthy == 1U);
+  assert(coherent.operational.audit_healthy == 1U);
+  assert(coherent.operational.lease_held == 1U);
+  assert(coherent.operational.fence_epoch ==
+         serving.guards.fence_token.fence_epoch);
+  assert(coherent.operational.fence_counter ==
+         serving.guards.fence_token.fence_counter);
+  assert(coherent.operational.ready == 1U);
+
+  auto degraded = serving_lifecycle_snapshot(2U);
+  degraded.state = central::LifecycleState::degraded;
+  degraded.ready = false;
+  degraded.guards.store_healthy = false;
+  degraded.guards.audit_healthy = false;
+  degraded.guards.writer_lease_held = false;
+  degraded.guards.fence_current = false;
+  degraded.guards.fence_token.fence_counter = 14U;
+  metrics.set_lifecycle_snapshot(degraded);
+
+  std::thread stale_promoter(
+      [&] { metrics.set_lifecycle_snapshot(serving); });
+  std::thread guard_loss([&] {
+    metrics.record_store_error(
+        hyperliquid::TransactionBoundary::terminal_commit,
+        hyperliquid::StoreErrorCode::io);
+  });
+  stale_promoter.join();
+  guard_loss.join();
+  const auto final = metrics.snapshot();
+  assert(final.operational.ready == 0U);
+  assert(final.operational.lifecycle_state ==
+         static_cast<std::uint64_t>(central::LifecycleState::degraded));
+  assert(final.operational.store_healthy == 0U);
+  assert(final.operational.audit_healthy == 0U);
+  assert(final.operational.lease_held == 0U);
+  assert(final.operational.fence_counter == 14U);
+}
+
+void test_bounded_operational_metrics_cover_canonical_states() {
+  central::Metrics metrics;
+  metrics.record_risk_decision(hyperliquid::risk::RiskDecision::rejected, 2U);
+  metrics.record_ingress_message(2U);
+  metrics.record_auth_failure(3U);
+  metrics.record_rate_limit(5U);
+  metrics.record_upstream_request();
+  metrics.record_upstream_error(7U);
+  metrics.client_connected(11U);
+  metrics.request_started(13U);
+  metrics.set_queue_depth(17U);
+  metrics.record_queue_overflow(19U);
+  metrics.record_backpressure_rejection(23U);
+  metrics.record_duplicate_request(29U);
+  metrics.record_malformed_request(31U);
+  metrics.record_reconnect_attempt(37U);
+  metrics.record_accepted_request(41U);
+  metrics.record_rejected_request(43U);
+  metrics.record_timeout(47U);
+  metrics.set_reconciliation_age_seconds(53U);
+  metrics.record_risk_rejection(
+      hyperliquid::risk::RiskCode::principal_exposure_limit);
+  metrics.set_risk_disposition(
+      hyperliquid::RiskDisposition::submission_unknown, 3U);
+  metrics.set_policy_epoch(17U);
+  metrics.set_kill_switch_engaged(true);
+  metrics.record_order_outcome(
+      hyperliquid::CanonicalOrderOutcome::indeterminate,
+      hyperliquid::OutcomeSource::reconciliation);
+  metrics.record_order_failure(
+      hyperliquid::OutcomeReason::reconciliation_unresolved);
+  metrics.record_gateway_signal(central::GatewaySignal::tombstone_hit, 4U);
+  metrics.record_gateway_signal(central::GatewaySignal::callback_dropped);
+  metrics.set_durable_request_state(
+      hyperliquid::DurableRequestStatus::uncertain, 5U);
+  metrics.set_durable_order_state(
+      hyperliquid::DurableClientOrderStatus::submit_armed, 6U);
+  metrics.record_store_error(
+      hyperliquid::TransactionBoundary::terminal_commit,
+      hyperliquid::StoreErrorCode::full);
+  metrics.set_durable_tombstones(19U);
+  metrics.set_unresolved_recovery_records(7U);
+  metrics.set_store_healthy(false);
+  metrics.record_lease_signal(central::LeaseSignal::renewed, 8U);
+  metrics.record_lease_error(
+      hyperliquid::runtime::LeaseError::stale_fence);
+  metrics.set_lease_held(false);
+  metrics.set_lease_seconds_remaining(2U);
+  metrics.set_fence(central::FenceToken{11U, 13U});
+  metrics.record_audit_event(
+      hyperliquid::runtime::AuditEventType::canonical_outcome_committed);
+  metrics.record_audit_failure(
+      hyperliquid::runtime::AuditFailureCode::sink_unavailable);
+  metrics.record_audit_signal(central::AuditSignal::failed);
+  metrics.set_audit_healthy(false);
+  metrics.record_lifecycle_transition(central::LifecycleState::degraded);
+  metrics.set_ready(false);
+  metrics.set_ready(true);
+  metrics.record_readiness_reason(
+      central::ReadinessReason::durable_store_unavailable);
+  metrics.record_recovery_signal(central::RecoverySignal::unresolved, 9U);
+  metrics.record_reconciliation_error(
+      hyperliquid::ReconciliationErrorCode::contradictory_evidence);
+  metrics.set_recovery_queue_depth(10U);
+  metrics.record_end_to_end_latency(std::chrono::milliseconds{750});
+  metrics.record_lease_renew_latency(std::chrono::milliseconds{5});
+  metrics.record_sqlite_transaction_latency(std::chrono::milliseconds{25});
+  metrics.record_upstream_latency(std::chrono::milliseconds{10});
+  metrics.record_observability_drop(
+      central::ObservabilityDropReason::oversized, 3U);
+  metrics.record_structured_event(5U);
+
+  for (std::size_t index = 0U;
+       index < central::Metrics::max_account_label_slots; ++index) {
+    assert(metrics.observe_account_label("account-" + std::to_string(index)));
+  }
+  constexpr std::string_view adversarial_account =
+      "authorization=Bearer-cardinality-secret";
+  assert(!metrics.observe_account_label(adversarial_account));
+  for (std::size_t index = 0U;
+       index < central::Metrics::max_principal_label_slots; ++index) {
+    assert(metrics.observe_principal_label("principal-" +
+                                           std::to_string(index)));
+  }
+  constexpr std::string_view adversarial_principal =
+      "principal-private-key-sentinel";
+  assert(!metrics.observe_principal_label(adversarial_principal));
+
+  const auto snapshot = metrics.snapshot();
+  const auto& op = snapshot.operational;
+  assert(op.risk_decisions[static_cast<std::size_t>(
+             hyperliquid::risk::RiskDecision::rejected)] == 2U);
+  assert(op.risk_dispositions[static_cast<std::size_t>(
+             hyperliquid::RiskDisposition::submission_unknown)] ==
+         3U);
+  assert(op.gateway_signals[static_cast<std::size_t>(
+             central::GatewaySignal::tombstone_hit)] == 4U);
+  assert(op.durable_tombstones == 19U);
+  assert(op.unresolved_recovery_records == 7U);
+  assert(op.store_healthy == 0U);
+  assert(op.audit_healthy == 0U);
+  assert(op.ready == 0U);
+  assert(op.recovery_queue_depth == 10U);
+  assert(op.account_label_slots_used ==
+         central::Metrics::max_account_label_slots);
+  assert(op.principal_label_slots_used ==
+         central::Metrics::max_principal_label_slots);
+  assert(op.account_label_overflow == 1U);
+  assert(op.principal_label_overflow == 1U);
+  assert(op.end_to_end_latency.quantile_upper_bound(95U) == 750'000'000U);
+  assert(op.lease_renew_latency.samples == 1U);
+  assert(op.sqlite_transaction_latency.samples == 1U);
+  central::Metrics readiness;
+  readiness.set_store_healthy(true);
+  readiness.set_audit_healthy(true);
+  readiness.set_lease_held(true);
+  readiness.set_lifecycle_state(central::LifecycleState::serving);
+  readiness.set_ready(true);
+  assert(readiness.snapshot().operational.ready == 0U);
+  readiness.record_store_error(
+      hyperliquid::TransactionBoundary::terminal_commit,
+      hyperliquid::StoreErrorCode::io);
+  assert(readiness.snapshot().operational.ready == 0U);
+
+  const std::string json = metrics.metrics_json();
+  assert(json == metrics.metrics_json());
+  assert(json.find("\"durable_tombstones\":19") != std::string::npos);
+  assert(json.find("\"unresolved_recovery_records\":7") !=
+         std::string::npos);
+  assert(json.find("\"account_label_overflow\":1") != std::string::npos);
+  assert_absent(json, adversarial_account);
+  assert_absent(json, adversarial_principal);
+  const std::string prometheus = metrics.prometheus_text();
+  assert(prometheus == metrics.prometheus_text());
+  assert(prometheus.find(
+             "central_risk_rejections_total{"
+             "code=\"risk_principal_exposure_limit\"} 1") !=
+         std::string::npos);
+  assert(prometheus.find("central_durable_tombstones 19") !=
+         std::string::npos);
+  assert(prometheus.find(
+             "central_gateway_signals_total{"
+             "signal=\"tombstone_hit\"} 4") != std::string::npos);
+  assert(prometheus.find(
+             "central_risk_decisions_total{result=\"rejected\"} 2") !=
+         std::string::npos);
+  assert(prometheus.find(
+             "central_risk_disposition{state=\"submission_unknown\"} 3") !=
+         std::string::npos);
+  assert(prometheus.find(
+             "central_order_outcomes_total{outcome=\"indeterminate\","
+             "source=\"reconciliation\"} 1") != std::string::npos);
+  assert(prometheus.find(
+             "central_order_failures_total{"
+             "reason=\"reconciliation_unresolved\"} 1") !=
+         std::string::npos);
+  assert(prometheus.find(
+             "central_durable_request_state{state=\"uncertain\"} 5") !=
+         std::string::npos);
+  assert(prometheus.find(
+             "central_durable_order_state{state=\"submit_armed\"} 6") !=
+         std::string::npos);
+  assert(prometheus.find(
+             "central_store_errors_total{boundary=\"terminal_commit\","
+             "code=\"full\"} 1") != std::string::npos);
+  assert(prometheus.find(
+             "central_lease_signals_total{signal=\"renewed\"} 8") !=
+         std::string::npos);
+  assert(prometheus.find(
+             "central_lease_errors_total{code=\"stale_fence\"} 1") !=
+         std::string::npos);
+  assert(prometheus.find(
+             "central_audit_events_total{"
+             "event=\"canonical_outcome_committed\"} 1") !=
+         std::string::npos);
+  assert(prometheus.find(
+             "central_audit_failures_total{code=\"sink_unavailable\"} 1") !=
+         std::string::npos);
+  assert(prometheus.find(
+             "central_audit_signals_total{signal=\"failed\"} 1") !=
+         std::string::npos);
+  assert(prometheus.find(
+             "central_lifecycle_transitions_total{state=\"degraded\"} 1") !=
+         std::string::npos);
+  assert(prometheus.find(
+             "central_readiness_reasons_total{"
+             "reason=\"durable_store_unavailable\"} 1") !=
+         std::string::npos);
+  assert(prometheus.find(
+             "central_recovery_signals_total{signal=\"unresolved\"} 9") !=
+         std::string::npos);
+  assert(prometheus.find(
+             "central_reconciliation_errors_total{"
+             "code=\"contradictory_evidence\"} 1") != std::string::npos);
+  assert(prometheus.find(
+             "central_observability_drops_total{reason=\"oversized\"} 3") !=
+         std::string::npos);
+  assert(prometheus.find("central_structured_events_emitted_total 5") !=
+         std::string::npos);
+  assert(prometheus.find("central_ingress_messages_total 2") !=
+         std::string::npos);
+  assert(prometheus.find("central_auth_failures_total 3") !=
+         std::string::npos);
+  assert(prometheus.find("central_rate_limits_total 5") != std::string::npos);
+  assert(prometheus.find("central_upstream_requests_total 1") !=
+         std::string::npos);
+  assert(prometheus.find("central_upstream_errors_total 7") !=
+         std::string::npos);
+  assert(prometheus.find("central_queue_overflows_total 19") !=
+         std::string::npos);
+  assert(prometheus.find("central_backpressure_rejections_total 23") !=
+         std::string::npos);
+  assert(prometheus.find("central_upstream_latency_samples 1") !=
+         std::string::npos);
+  assert(prometheus.find(
+             "central_upstream_latency_total_nanoseconds 10000000") !=
+         std::string::npos);
+  assert(prometheus.find(
+             "central_upstream_latency_average_nanoseconds 10000000") !=
+         std::string::npos);
+  assert(prometheus.find(
+             "central_upstream_latency_minimum_nanoseconds 10000000") !=
+         std::string::npos);
+  assert(prometheus.find(
+             "central_upstream_latency_maximum_nanoseconds 10000000") !=
+         std::string::npos);
+  assert(prometheus.find("central_duplicate_requests_total 29") !=
+         std::string::npos);
+  assert(prometheus.find("central_malformed_requests_total 31") !=
+         std::string::npos);
+  assert(prometheus.find("central_reconnect_attempts_total 37") !=
+         std::string::npos);
+  assert(prometheus.find("central_accepted_requests_total 41") !=
+         std::string::npos);
+  assert(prometheus.find("central_rejected_requests_total 43") !=
+         std::string::npos);
+  assert(prometheus.find("central_timeouts_total 47") != std::string::npos);
+  assert(prometheus.find("central_reconciliation_age_seconds 53") !=
+         std::string::npos);
+  assert(prometheus.find("central_end_to_end_latency_count 1") !=
+         std::string::npos);
+  assert(prometheus.find("central_upstream_latency_count 1") !=
+         std::string::npos);
+  assert(prometheus.find("central_lease_renew_latency_count 1") !=
+         std::string::npos);
+  assert(prometheus.find("central_sqlite_transaction_latency_count 1") !=
+         std::string::npos);
+  assert_absent(prometheus, adversarial_account);
+  assert_absent(prometheus, adversarial_principal);
+}
+
+void test_cumulative_metrics_saturate_at_uint64_max() {
+  constexpr auto maximum = (std::numeric_limits<std::uint64_t>::max)();
+  central::Metrics metrics;
+  metrics.record_ingress_message(maximum);
+  metrics.record_ingress_message();
+  metrics.record_observability_drop(
+      central::ObservabilityDropReason::oversized, maximum);
+  metrics.record_observability_drop(
+      central::ObservabilityDropReason::oversized);
+  const auto maximum_duration =
+      std::chrono::nanoseconds{(std::numeric_limits<std::int64_t>::max)()};
+  metrics.record_end_to_end_latency(maximum_duration);
+  metrics.record_end_to_end_latency(maximum_duration);
+  metrics.record_end_to_end_latency(maximum_duration);
+  const auto snapshot = metrics.snapshot();
+  assert(snapshot.ingress_messages == maximum);
+  assert(snapshot.operational.observability_drops[static_cast<std::size_t>(
+             central::ObservabilityDropReason::oversized)] == maximum);
+  assert(snapshot.operational.end_to_end_latency.samples == 3U);
+  assert(snapshot.operational.end_to_end_latency.total_nanoseconds == maximum);
+
+  central::FixedLatencySnapshot rank;
+  rank.samples = maximum;
+  rank.buckets[0] = maximum / 2U;
+  rank.buckets[1] = maximum / 2U + 1U;
+  assert(rank.quantile_upper_bound(95U) ==
+         central::operational_latency_bucket_nanoseconds[1]);
 }
 void test_event_logger_id_escaping_and_secret_redaction() {
   struct Sink {
@@ -315,6 +685,9 @@ int main() {
   test_health_http_lifecycle_and_statuses();
   test_health_http_deterministic_errors_and_stop();
   test_metrics_counters_json_and_redaction();
+  test_bounded_operational_metrics_cover_canonical_states();
+  test_authoritative_lifecycle_publication_is_coherent_and_monotonic();
+  test_cumulative_metrics_saturate_at_uint64_max();
   test_event_logger_id_escaping_and_secret_redaction();
   test_runtime_validation_codes_and_secret_redaction();
 }

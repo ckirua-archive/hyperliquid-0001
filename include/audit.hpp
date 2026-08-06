@@ -135,6 +135,17 @@ class AuditTransactionContext {
  public:
   virtual ~AuditTransactionContext() = default;
 
+  // State changes that must be paired with an audit record are performed only
+  // through these sink-owned interfaces. A context that does not back a
+  // durable state store returns nullptr and the mutation must fail closed.
+  [[nodiscard]] virtual DurableOrderStore* durable_order_store() noexcept {
+    return nullptr;
+  }
+  [[nodiscard]] virtual AccountLeaseDurability*
+  account_lease_durability() noexcept {
+    return nullptr;
+  }
+
  protected:
   AuditTransactionContext() = default;
 };

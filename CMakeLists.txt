@@ -87,6 +87,7 @@ endif()
 
 find_package(Boost 1.74 REQUIRED COMPONENTS system)
 find_package(OpenSSL REQUIRED)
+find_package(SQLite3 REQUIRED)
 find_package(Threads REQUIRED)
 find_package(nlohmann_json CONFIG REQUIRED)
 find_package(msgpack-cxx CONFIG REQUIRED)
@@ -151,6 +152,9 @@ add_library(hyperliquid STATIC
   src/orders/reconciliation.cpp
   src/orders/subscription_registry.cpp
 
+  # Durable persistence.
+  src/persistence/sqlite_order_store.cpp
+  src/persistence/sqlite_schema.cpp
   # Runtime configuration and operations.
   src/runtime/account_lease.cpp
   src/runtime/audit.cpp
@@ -165,7 +169,7 @@ add_library(hyperliquid STATIC
 target_include_directories(hyperliquid PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_compile_options(hyperliquid PRIVATE -Wall -Wextra -Wpedantic -Wconversion)
 target_link_libraries(hyperliquid PUBLIC
-  Boost::system Threads::Threads OpenSSL::SSL OpenSSL::Crypto
+  Boost::system Threads::Threads OpenSSL::SSL OpenSSL::Crypto SQLite::SQLite3
   nlohmann_json::nlohmann_json msgpack-cxx ${HYPERLIQUID_SECP256K1_TARGET})
 add_executable(central-engine src/app/main.cpp)
 target_link_libraries(central-engine PRIVATE engine hyperliquid)
@@ -242,6 +246,29 @@ if(BUILD_TESTING)
   target_link_libraries(order-gateway-adapter-contracts PRIVATE engine hyperliquid)
   add_test(NAME order-gateway-adapter-contracts
            COMMAND order-gateway-adapter-contracts)
+  add_executable(durable-order-store-contracts
+    tests/durable_order_store_contracts.cpp)
+  target_link_libraries(durable-order-store-contracts PRIVATE
+    hyperliquid SQLite::SQLite3 OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
+  add_test(NAME durable-order-store-contracts
+           COMMAND durable-order-store-contracts)
+  add_executable(sqlite-order-store-contracts
+    tests/sqlite_order_store_contracts.cpp)
+  target_link_libraries(sqlite-order-store-contracts PRIVATE
+    hyperliquid SQLite::SQLite3 OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
+  add_test(NAME sqlite-order-store-contracts COMMAND sqlite-order-store-contracts)
+  add_executable(durable-order-store-fault-contracts
+    tests/durable_order_store_fault_contracts.cpp)
+  target_link_libraries(durable-order-store-fault-contracts PRIVATE
+    hyperliquid SQLite::SQLite3 OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
+  add_test(NAME durable-order-store-fault-contracts
+           COMMAND durable-order-store-fault-contracts)
+  add_executable(durable-order-store-restart-contracts
+    tests/durable_order_store_restart_contracts.cpp)
+  target_link_libraries(durable-order-store-restart-contracts PRIVATE
+    hyperliquid SQLite::SQLite3 OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
+  add_test(NAME durable-order-store-restart-contracts
+           COMMAND durable-order-store-restart-contracts)
   add_executable(response-fidelity-contracts
     tests/response_fidelity_contracts.cpp)
   target_link_libraries(response-fidelity-contracts PRIVATE engine hyperliquid)
