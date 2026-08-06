@@ -771,23 +771,6 @@ std::int64_t lease_ticks(runtime::LeaseTime value) {
       value.time_since_epoch()).count();
 }
 
-class SqliteAuditContext final : public runtime::AuditTransactionContext {
- public:
-  SqliteAuditContext(DurableOrderStore& order_store,
-                     runtime::AccountLeaseDurability& lease_durability)
-      : order_store_(order_store), lease_durability_(lease_durability) {}
-
-  DurableOrderStore* durable_order_store() noexcept override {
-    return &order_store_;
-  }
-  runtime::AccountLeaseDurability* account_lease_durability() noexcept override {
-    return &lease_durability_;
-  }
-
- private:
-  DurableOrderStore& order_store_;
-  runtime::AccountLeaseDurability& lease_durability_;
-};
 
 class FenceRollbackGuard {
  public:
@@ -823,6 +806,171 @@ class SqliteOrderStore final : public DurableOrderStore,
       (void)::close(lock_descriptor_);
     }
   }
+  class AuditOrderStoreAdapter final : public DurableOrderStore {
+   public:
+    explicit AuditOrderStoreAdapter(SqliteOrderStore& store) noexcept
+        : store_(store) {}
+
+    const AccountBinding& account_binding() const noexcept override {
+      return store_.account_binding();
+    }
+
+    StoreResult<central::FenceToken> install_epoch(
+        const AccountBinding& account, std::uint64_t new_epoch) override {
+      return store_.install_epoch_locked(account, new_epoch);
+    }
+
+    StoreResult<ReserveResult> reserve(
+        const AccountBinding& account,
+        const ReserveCommand& command) override {
+      return store_.reserve_locked(account, command);
+    }
+
+    StoreResult<MutationResult> record_risk_decision(
+        const AccountBinding& account, const RequestKey& request,
+        const central::FenceToken& expected_fence,
+        const RiskDecisionRecord& decision) override {
+      return store_.record_risk_decision_locked(account, request,
+                                                expected_fence, decision);
+    }
+
+    StoreResult<MutationResult> record_pre_submit_failure(
+        const AccountBinding& account, const RequestKey& request,
+        const central::FenceToken& expected_fence,
+        const NormalizedOrderOutcome& rejection) override {
+      return store_.record_pre_submit_failure_locked(
+          account, request, expected_fence, rejection);
+    }
+
+    StoreResult<ArmResult> arm_submission(
+        const AccountBinding& account, const RequestKey& request,
+        const central::FenceToken& expected_fence, Sha256Digest action_hash,
+        std::uint64_t nonce) override {
+      return store_.arm_submission_locked(
+          account, request, expected_fence, std::move(action_hash), nonce);
+    }
+
+    StoreResult<LookupResult> lookup(
+        const AccountBinding& account, const RequestKey& request,
+        const Sha256Digest& request_fingerprint) const override {
+      return store_.lookup_locked(account, request, request_fingerprint);
+    }
+
+    StoreResult<RecoveryPage> list_recovery_work(
+        const AccountBinding& account, const RecoveryCursor& cursor,
+        std::size_t limit) const override {
+      return store_.list_recovery_work_locked(account, cursor, limit);
+    }
+
+    StoreResult<ClaimResult> claim_reconciliation(
+        const AccountBinding& account, const RequestKey& request,
+        const central::FenceToken& expected_fence, std::int64_t now_ms,
+        std::int64_t claim_until_ms) override {
+      return store_.claim_reconciliation_locked(
+          account, request, expected_fence, now_ms, claim_until_ms);
+    }
+
+    StoreResult<OutcomeCommitResult> record_reconciled_outcome(
+        const AccountBinding& account, const RequestKey& request,
+        const central::FenceToken& expected_fence,
+        const NormalizedOrderOutcome& outcome,
+        const ReconciliationEvidence& evidence) override {
+      return store_.commit_outcome_locked(
+          account, request, expected_fence, outcome, &evidence,
+          TransactionBoundary::recovery_commit,
+          SqliteStoreFailpoint::recovery_commit_before_commit);
+    }
+
+    void commit(const AccountBinding& account,
+                const central::FenceToken& fence,
+                NormalizedOrderOutcome outcome,
+                Completion completion) override {
+      auto request_id = RequestId::parse(outcome.correlation.request_id);
+      if (!request_id) {
+        completion(std::unexpected(store_error(
+            StoreErrorCode::invalid_record,
+            TransactionBoundary::terminal_commit)));
+        return;
+      }
+      completion(store_.commit_outcome_locked(
+          account,
+          RequestKey{outcome.correlation.principal_id, std::move(*request_id)},
+          fence, outcome, nullptr, TransactionBoundary::terminal_commit,
+          SqliteStoreFailpoint::outcome_before_commit));
+    }
+
+    StoreHealth health() const override { return store_.health_locked(); }
+
+   private:
+    SqliteOrderStore& store_;
+  };
+
+  class AuditLeaseDurabilityAdapter final
+      : public runtime::AccountLeaseDurability {
+   public:
+    explicit AuditLeaseDurabilityAdapter(SqliteOrderStore& store) noexcept
+        : store_(store) {}
+
+    const AccountBinding& account_binding() const noexcept override {
+      return store_.account_binding();
+    }
+
+    std::expected<central::FenceToken, runtime::LeaseError> install_epoch(
+        const AccountBinding& account, std::uint64_t epoch,
+        runtime::LeaseTime) override {
+      auto result = store_.install_epoch_locked(account, epoch);
+      if (!result)
+        return std::unexpected(map_lease_error(result.error().code));
+      return *result;
+    }
+
+    std::expected<runtime::LeaseGrant, runtime::LeaseError> acquire(
+        const AccountBinding& account, runtime::LeaseHolderId holder,
+        runtime::HostBootId host_boot, std::uint64_t installed_epoch,
+        runtime::LeaseTime now, std::chrono::milliseconds ttl,
+        std::chrono::milliseconds quarantine) override {
+      return store_.acquire_locked(account, holder, host_boot, installed_epoch,
+                                   now, ttl, quarantine);
+    }
+
+    std::expected<runtime::LeaseGrant, runtime::LeaseError> renew(
+        const runtime::LeaseGrant& expected, runtime::LeaseTime now,
+        std::chrono::milliseconds ttl) override {
+      return store_.renew_locked(expected, now, ttl);
+    }
+
+    std::expected<void, runtime::LeaseError> release(
+        const runtime::LeaseGrant& expected, runtime::LeaseTime now,
+        runtime::LeaseReleaseReason reason) override {
+      return store_.release_locked(expected, now, reason);
+    }
+
+    std::expected<runtime::LeaseStatus, runtime::LeaseError> inspect(
+        const AccountBinding& account) const override {
+      return store_.inspect_locked(account);
+    }
+
+   private:
+    SqliteOrderStore& store_;
+  };
+
+  class AuditContext final : public runtime::AuditTransactionContext {
+   public:
+    explicit AuditContext(SqliteOrderStore& store) noexcept
+        : order_store_(store), lease_durability_(store) {}
+
+    DurableOrderStore* durable_order_store() noexcept override {
+      return &order_store_;
+    }
+
+    runtime::AccountLeaseDurability* lease_durability() noexcept override {
+      return &lease_durability_;
+    }
+
+   private:
+    AuditOrderStoreAdapter order_store_;
+    AuditLeaseDurabilityAdapter lease_durability_;
+  };
 
   const AccountBinding& account_binding() const noexcept override { return config_.account; }
 
@@ -866,6 +1014,11 @@ class SqliteOrderStore final : public DurableOrderStore,
   StoreResult<ReserveResult> reserve(const AccountBinding& account,
                                      const ReserveCommand& command) override {
     std::lock_guard lock{mutex_};
+    return reserve_locked(account, command);
+  }
+
+  StoreResult<ReserveResult> reserve_locked(const AccountBinding& account,
+                                            const ReserveCommand& command) {
     constexpr auto boundary = TransactionBoundary::reserve;
     if (auto error = preflight(account, boundary)) return std::unexpected(*error);
     if (command.request.principal_id != command.client_order.principal_id ||
@@ -1011,6 +1164,14 @@ class SqliteOrderStore final : public DurableOrderStore,
       const central::FenceToken& expected_fence,
       const RiskDecisionRecord& decision) override {
     std::lock_guard lock{mutex_};
+    return record_risk_decision_locked(account, request, expected_fence,
+                                       decision);
+  }
+
+  StoreResult<MutationResult> record_risk_decision_locked(
+      const AccountBinding& account, const RequestKey& request,
+      const central::FenceToken& expected_fence,
+      const RiskDecisionRecord& decision) {
     constexpr auto boundary = TransactionBoundary::risk;
     if (auto error = preflight(account, boundary)) return std::unexpected(*error);
     const bool valid_approval = decision.decision == RiskDecision::approved && decision.reservation && !decision.rejection;
@@ -1155,6 +1316,14 @@ class SqliteOrderStore final : public DurableOrderStore,
       const central::FenceToken& expected_fence,
       const NormalizedOrderOutcome& rejection) override {
     std::lock_guard lock{mutex_};
+    return record_pre_submit_failure_locked(account, request, expected_fence,
+                                            rejection);
+  }
+
+  StoreResult<MutationResult> record_pre_submit_failure_locked(
+      const AccountBinding& account, const RequestKey& request,
+      const central::FenceToken& expected_fence,
+      const NormalizedOrderOutcome& rejection) {
     constexpr auto boundary = TransactionBoundary::risk;
     if (auto error = preflight(account, boundary)) return std::unexpected(*error);
     Transaction transaction{database_};
@@ -1275,6 +1444,14 @@ class SqliteOrderStore final : public DurableOrderStore,
       const central::FenceToken& expected_fence, Sha256Digest action_hash,
       std::uint64_t nonce) override {
     std::lock_guard lock{mutex_};
+    return arm_submission_locked(account, request, expected_fence,
+                                 std::move(action_hash), nonce);
+  }
+
+  StoreResult<ArmResult> arm_submission_locked(
+      const AccountBinding& account, const RequestKey& request,
+      const central::FenceToken& expected_fence, Sha256Digest action_hash,
+      std::uint64_t nonce) {
     constexpr auto boundary = TransactionBoundary::arm;
     if (auto error = preflight(account, boundary)) return std::unexpected(*error);
     Transaction transaction{database_};
@@ -1334,6 +1511,12 @@ class SqliteOrderStore final : public DurableOrderStore,
       const AccountBinding& account, const RequestKey& request,
       const Sha256Digest& request_fingerprint) const override {
     std::lock_guard lock{mutex_};
+    return lookup_locked(account, request, request_fingerprint);
+  }
+
+  StoreResult<LookupResult> lookup_locked(
+      const AccountBinding& account, const RequestKey& request,
+      const Sha256Digest& request_fingerprint) const {
     constexpr auto boundary = TransactionBoundary::reserve;
     if (auto error = preflight(account, boundary)) return std::unexpected(*error);
     int code{};
@@ -1353,6 +1536,12 @@ class SqliteOrderStore final : public DurableOrderStore,
       const AccountBinding& account, const RecoveryCursor& cursor,
       std::size_t limit) const override {
     std::lock_guard lock{mutex_};
+    return list_recovery_work_locked(account, cursor, limit);
+  }
+
+  StoreResult<RecoveryPage> list_recovery_work_locked(
+      const AccountBinding& account, const RecoveryCursor& cursor,
+      std::size_t limit) const {
     constexpr auto boundary = TransactionBoundary::recovery_claim;
     if (auto error = preflight(account, boundary)) return std::unexpected(*error);
     if (limit == 0 || limit > kRecoveryPageMaximum)
@@ -1379,7 +1568,7 @@ class SqliteOrderStore final : public DurableOrderStore,
       code = code == SQLITE_OK ? statement.bind_text(bind++, cursor.after->request.principal_id.value()) : code;
       code = code == SQLITE_OK ? statement.bind_text(bind++, cursor.after->request.request_id.value()) : code;
     }
-    code = code == SQLITE_OK ? statement.bind_u64(bind, limit) : code;
+    code = code == SQLITE_OK ? statement.bind_u64(bind, limit + 1U) : code;
     if (code != SQLITE_OK) return sql_failure(code, boundary);
     RecoveryPage page{};
     while ((code = statement.step()) == SQLITE_ROW) {
@@ -1398,9 +1587,11 @@ class SqliteOrderStore final : public DurableOrderStore,
         request->outcome});
     }
     if (code != SQLITE_DONE) return sql_failure(code, boundary);
-    if (page.records.size() == limit) {
+    if (page.records.size() > limit) {
+      page.records.pop_back();
       const auto& last = page.records.back();
-      page.next = RecoveryCursor{RecoveryPosition{last.status, last.next_reconcile_at_ms, last.request}};
+      page.next = RecoveryCursor{
+          RecoveryPosition{last.status, last.next_reconcile_at_ms, last.request}};
     }
     return page;
   }
@@ -1410,6 +1601,14 @@ class SqliteOrderStore final : public DurableOrderStore,
       const central::FenceToken& expected_fence, std::int64_t now_ms_value,
       std::int64_t claim_until_ms) override {
     std::lock_guard lock{mutex_};
+    return claim_reconciliation_locked(account, request, expected_fence,
+                                       now_ms_value, claim_until_ms);
+  }
+
+  StoreResult<ClaimResult> claim_reconciliation_locked(
+      const AccountBinding& account, const RequestKey& request,
+      const central::FenceToken& expected_fence, std::int64_t now_ms_value,
+      std::int64_t claim_until_ms) {
     constexpr auto boundary = TransactionBoundary::recovery_claim;
     if (auto error = preflight(account, boundary)) return std::unexpected(*error);
     if (claim_until_ms <= now_ms_value)
@@ -1434,27 +1633,27 @@ class SqliteOrderStore final : public DurableOrderStore,
       return ClaimResult{ClaimCode::not_due, recovery_from(*current, due.get()),};
     if (sqlite3_column_type(due.get(), 1) != SQLITE_NULL && sqlite3_column_int64(due.get(), 1) > now_ms_value)
       return ClaimResult{ClaimCode::already_claimed, recovery_from(*current, due.get()),};
-    auto fence = allocate_fence(boundary);
-    if (!fence) return std::unexpected(fence.error());
+    // Recovery ownership is a bounded claim under the request's existing
+    // fence. It must not advance the account-wide authoritative lease fence
+    // behind LifecycleCoordinator's back.
     Statement update{database_,
-      "UPDATE requests SET fence_epoch=?,fence_counter=?,reconcile_owner_fence_epoch=?,"
-      "reconcile_owner_fence_counter=?,reconcile_claim_until_ms=?,reconcile_attempts=reconcile_attempts+1,"
-      "updated_at_ms=? WHERE principal_id=? AND request_id=? AND fence_epoch=? AND fence_counter=? "
+      "UPDATE requests SET reconcile_owner_fence_epoch=?,"
+      "reconcile_owner_fence_counter=?,reconcile_claim_until_ms=?,"
+      "reconcile_attempts=reconcile_attempts+1,updated_at_ms=? "
+      "WHERE principal_id=? AND request_id=? AND fence_epoch=? AND fence_counter=? "
       "AND (reconcile_claim_until_ms IS NULL OR reconcile_claim_until_ms<=?) AND "
       "(SELECT fence_epoch FROM schema_meta WHERE singleton=1)=?;"};
     code = update.code();
-    if (code == SQLITE_OK) code = update.bind_u64(1, fence->fence_epoch);
-    if (code == SQLITE_OK) code = update.bind_u64(2, fence->fence_counter);
-    if (code == SQLITE_OK) code = update.bind_u64(3, fence->fence_epoch);
-    if (code == SQLITE_OK) code = update.bind_u64(4, fence->fence_counter);
-    if (code == SQLITE_OK) code = update.bind_i64(5, claim_until_ms);
-    if (code == SQLITE_OK) code = update.bind_i64(6, now_ms_value);
-    if (code == SQLITE_OK) code = update.bind_text(7, request.principal_id.value());
-    if (code == SQLITE_OK) code = update.bind_text(8, request.request_id.value());
-    if (code == SQLITE_OK) code = update.bind_u64(9, expected_fence.fence_epoch);
-    if (code == SQLITE_OK) code = update.bind_u64(10, expected_fence.fence_counter);
-    if (code == SQLITE_OK) code = update.bind_i64(11, now_ms_value);
-    if (code == SQLITE_OK) code = update.bind_u64(12, fence->fence_epoch);
+    if (code == SQLITE_OK) code = update.bind_u64(1, expected_fence.fence_epoch);
+    if (code == SQLITE_OK) code = update.bind_u64(2, expected_fence.fence_counter);
+    if (code == SQLITE_OK) code = update.bind_i64(3, claim_until_ms);
+    if (code == SQLITE_OK) code = update.bind_i64(4, now_ms_value);
+    if (code == SQLITE_OK) code = update.bind_text(5, request.principal_id.value());
+    if (code == SQLITE_OK) code = update.bind_text(6, request.request_id.value());
+    if (code == SQLITE_OK) code = update.bind_u64(7, expected_fence.fence_epoch);
+    if (code == SQLITE_OK) code = update.bind_u64(8, expected_fence.fence_counter);
+    if (code == SQLITE_OK) code = update.bind_i64(9, now_ms_value);
+    if (code == SQLITE_OK) code = update.bind_u64(10, expected_fence.fence_epoch);
     if (code != SQLITE_OK || update.step() != SQLITE_DONE || sqlite3_changes(database_) != 1)
       return std::unexpected(store_error(StoreErrorCode::stale_fence, boundary));
     if (auto fault = consume_failpoint(SqliteStoreFailpoint::recovery_claim_before_commit))
@@ -1497,6 +1696,10 @@ class SqliteOrderStore final : public DurableOrderStore,
 
   StoreHealth health() const override {
     std::lock_guard lock{mutex_};
+    return health_locked();
+  }
+
+  StoreHealth health_locked() const {
     std::size_t unresolved = 0;
     if (database_ != nullptr) {
       Statement count{database_, "SELECT count(*) FROM requests WHERE status IN ('submit_armed','uncertain') OR (status='accepted' AND outcome_kind='accepted');"};
@@ -1514,6 +1717,15 @@ class SqliteOrderStore final : public DurableOrderStore,
       runtime::LeaseTime now, std::chrono::milliseconds ttl,
       std::chrono::milliseconds quarantine) override {
     std::lock_guard lock{mutex_};
+    return acquire_locked(account, holder, host_boot, installed_epoch, now, ttl,
+                          quarantine);
+  }
+
+  std::expected<runtime::LeaseGrant, runtime::LeaseError> acquire_locked(
+      const AccountBinding& account, runtime::LeaseHolderId holder,
+      runtime::HostBootId host_boot, std::uint64_t installed_epoch,
+      runtime::LeaseTime now, std::chrono::milliseconds ttl,
+      std::chrono::milliseconds quarantine) {
     if (!same_account(account, config_.account)) return std::unexpected(runtime::LeaseError::account_mismatch);
     if (installed_epoch != installed_epoch_ || ttl <= std::chrono::milliseconds::zero() ||
         quarantine < std::chrono::milliseconds::zero()) return std::unexpected(runtime::LeaseError::invalid_timing);
@@ -1567,6 +1779,12 @@ class SqliteOrderStore final : public DurableOrderStore,
       const runtime::LeaseGrant& expected, runtime::LeaseTime now,
       std::chrono::milliseconds ttl) override {
     std::lock_guard lock{mutex_};
+    return renew_locked(expected, now, ttl);
+  }
+
+  std::expected<runtime::LeaseGrant, runtime::LeaseError> renew_locked(
+      const runtime::LeaseGrant& expected, runtime::LeaseTime now,
+      std::chrono::milliseconds ttl) {
     if (!same_account(expected.account, config_.account)) return std::unexpected(runtime::LeaseError::account_mismatch);
     if (ttl <= std::chrono::milliseconds::zero() || now >= expected.expires_at)
       return std::unexpected(runtime::LeaseError::expired);
@@ -1600,6 +1818,12 @@ class SqliteOrderStore final : public DurableOrderStore,
       const runtime::LeaseGrant& expected, runtime::LeaseTime now,
       runtime::LeaseReleaseReason reason) override {
     std::lock_guard lock{mutex_};
+    return release_locked(expected, now, reason);
+  }
+
+  std::expected<void, runtime::LeaseError> release_locked(
+      const runtime::LeaseGrant& expected, runtime::LeaseTime now,
+      runtime::LeaseReleaseReason reason) {
     if (!same_account(expected.account, config_.account)) return std::unexpected(runtime::LeaseError::account_mismatch);
     Statement update{database_,
       "UPDATE account_lease SET release_reason=?,renewed_at_ticks=? WHERE singleton=1 AND holder=? "
@@ -1623,6 +1847,11 @@ class SqliteOrderStore final : public DurableOrderStore,
   std::expected<runtime::LeaseStatus, runtime::LeaseError> inspect(
       const AccountBinding& account) const override {
     std::lock_guard lock{mutex_};
+    return inspect_locked(account);
+  }
+
+  std::expected<runtime::LeaseStatus, runtime::LeaseError> inspect_locked(
+      const AccountBinding& account) const {
     if (!same_account(account, config_.account)) return std::unexpected(runtime::LeaseError::account_mismatch);
     Statement row{database_,
       "SELECT holder,host_boot,fence_epoch,fence_counter,lease_generation,acquired_at_ticks,"
@@ -1669,7 +1898,7 @@ class SqliteOrderStore final : public DurableOrderStore,
     Transaction transaction{database_};
     if (transaction.code() != SQLITE_OK) return std::unexpected(runtime::AuditSinkError::unavailable);
     FenceRollbackGuard fence_rollback{current_fence_};
-    SqliteAuditContext context{*this, *this};
+    AuditContext context{*this};
     if (auto changed = mutation.apply(context); !changed) return std::unexpected(changed.error());
     Statement head{database_, "SELECT sequence,record_hash FROM audit_chain WHERE singleton=1;"};
     if (head.code() != SQLITE_OK || head.step() != SQLITE_ROW || sqlite3_column_bytes(head.get(), 1) != 32)
@@ -1702,6 +1931,318 @@ class SqliteOrderStore final : public DurableOrderStore,
     if (transaction.commit() != SQLITE_OK) return std::unexpected(runtime::AuditSinkError::unavailable);
     fence_rollback.commit();
     return runtime::AuditDurableReceipt{sequence, timestamp, previous, *hash};
+  }
+
+  std::expected<runtime::RecoveryBatchReceipt, runtime::AuditSinkError>
+  transact_recovery(
+      const runtime::RecoveryCheckpointWrite& recovery,
+      std::span<const runtime::AuditEvent> events) override {
+    std::lock_guard lock{mutex_};
+    if (!same_account(recovery.account, config_.account) || quarantined_ ||
+        !writable_ || recovery.full_fence != current_fence_ ||
+        events.size() !=
+            recovery.outcomes.size() + recovery.ambiguities.size()) {
+      return std::unexpected(runtime::AuditSinkError::rejected);
+    }
+    Transaction transaction{database_};
+    if (transaction.code() != SQLITE_OK)
+      return std::unexpected(runtime::AuditSinkError::unavailable);
+    FenceRollbackGuard fence_rollback{current_fence_};
+    int code = sqlite3_exec(database_, "DELETE FROM recovery_baseline;",
+                            nullptr, nullptr, nullptr);
+    if (code != SQLITE_OK)
+      return std::unexpected(runtime::AuditSinkError::unavailable);
+    for (const auto& record : recovery.baseline) {
+      Statement insert{
+          database_,
+          "INSERT INTO recovery_baseline(principal_id,request_id,fence_epoch,"
+          "fence_counter,snapshot_generation) VALUES(?,?,?,?,?);"};
+      code = insert.code();
+      if (code == SQLITE_OK)
+        code = insert.bind_text(1, record.request.principal_id.value());
+      if (code == SQLITE_OK)
+        code = insert.bind_text(2, record.request.request_id.value());
+      if (code == SQLITE_OK)
+        code = insert.bind_u64(3, record.fence.fence_epoch);
+      if (code == SQLITE_OK)
+        code = insert.bind_u64(4, record.fence.fence_counter);
+      if (code == SQLITE_OK)
+        code = insert.bind_u64(5, recovery.snapshot_generation);
+      if (code != SQLITE_OK || insert.step() != SQLITE_DONE)
+        return std::unexpected(runtime::AuditSinkError::unavailable);
+    }
+
+    runtime::RecoveryBatchReceipt result;
+    result.outcomes.reserve(recovery.outcomes.size());
+    for (const auto& item : recovery.outcomes) {
+      auto committed = commit_outcome_locked(
+          recovery.account, item.request, item.expected_fence, item.outcome,
+          &item.evidence, TransactionBoundary::recovery_commit,
+          SqliteStoreFailpoint::recovery_commit_before_commit);
+      if (!committed) {
+        return std::unexpected(
+            committed.error().code == StoreErrorCode::busy ||
+                    committed.error().code == StoreErrorCode::io ||
+                    committed.error().code == StoreErrorCode::unavailable
+                ? runtime::AuditSinkError::unavailable
+                : runtime::AuditSinkError::rejected);
+      }
+      Statement outbox{
+          database_,
+          "INSERT OR IGNORE INTO recovery_projection_outbox("
+          "durable_sequence,principal_id,request_id) VALUES(?,?,?);"};
+      code = outbox.code();
+      if (code == SQLITE_OK)
+        code = outbox.bind_u64(1, committed->outcome.durable_sequence);
+      if (code == SQLITE_OK)
+        code = outbox.bind_text(2, item.request.principal_id.value());
+      if (code == SQLITE_OK)
+        code = outbox.bind_text(3, item.request.request_id.value());
+      if (code != SQLITE_OK || outbox.step() != SQLITE_DONE)
+        return std::unexpected(runtime::AuditSinkError::unavailable);
+      result.outcomes.push_back(std::move(committed->outcome));
+    }
+
+    for (const auto& item : recovery.ambiguities) {
+      Statement update{
+          database_,
+          "UPDATE requests SET next_reconcile_at_ms=?,"
+          "reconcile_claim_until_ms=NULL,reconcile_owner_fence_epoch=NULL,"
+          "reconcile_owner_fence_counter=NULL,updated_at_ms=? "
+          "WHERE principal_id=? AND request_id=? AND fence_epoch=? AND "
+          "fence_counter=? AND status IN ('submit_armed','uncertain','accepted');"};
+      code = update.code();
+      if (code == SQLITE_OK)
+        code = update.bind_i64(1, item.next_reconcile_at_ms);
+      if (code == SQLITE_OK) code = update.bind_i64(2, now_ms());
+      if (code == SQLITE_OK)
+        code = update.bind_text(3, item.request.principal_id.value());
+      if (code == SQLITE_OK)
+        code = update.bind_text(4, item.request.request_id.value());
+      if (code == SQLITE_OK)
+        code = update.bind_u64(5, item.expected_fence.fence_epoch);
+      if (code == SQLITE_OK)
+        code = update.bind_u64(6, item.expected_fence.fence_counter);
+      if (code != SQLITE_OK || update.step() != SQLITE_DONE ||
+          sqlite3_changes(database_) != 1) {
+        return std::unexpected(runtime::AuditSinkError::rejected);
+      }
+      Statement ambiguity{
+          database_,
+          "INSERT INTO recovery_ambiguities("
+          "principal_id,request_id,owner_fence_epoch,owner_fence_counter,"
+          "next_reconcile_at_ms,evidence_source,evidence_observed_at_ms,"
+          "evidence_hash) VALUES(?,?,?,?,?,?,?,?) "
+          "ON CONFLICT(principal_id,request_id) DO UPDATE SET "
+          "owner_fence_epoch=excluded.owner_fence_epoch,"
+          "owner_fence_counter=excluded.owner_fence_counter,"
+          "next_reconcile_at_ms=excluded.next_reconcile_at_ms,"
+          "evidence_source=excluded.evidence_source,"
+          "evidence_observed_at_ms=excluded.evidence_observed_at_ms,"
+          "evidence_hash=excluded.evidence_hash;"};
+      code = ambiguity.code();
+      if (code == SQLITE_OK)
+        code = ambiguity.bind_text(1, item.request.principal_id.value());
+      if (code == SQLITE_OK)
+        code = ambiguity.bind_text(2, item.request.request_id.value());
+      if (code == SQLITE_OK)
+        code = ambiguity.bind_u64(3, item.expected_fence.fence_epoch);
+      if (code == SQLITE_OK)
+        code = ambiguity.bind_u64(4, item.expected_fence.fence_counter);
+      if (code == SQLITE_OK)
+        code = ambiguity.bind_i64(5, item.next_reconcile_at_ms);
+      if (code == SQLITE_OK)
+        code = item.evidence
+                   ? ambiguity.bind_int(
+                         6, static_cast<int>(item.evidence->source))
+                   : ambiguity.bind_null(6);
+      if (code == SQLITE_OK)
+        code = item.evidence
+                   ? ambiguity.bind_i64(7, item.evidence->observed_at_ms)
+                   : ambiguity.bind_null(7);
+      if (code == SQLITE_OK)
+        code = item.evidence
+                   ? ambiguity.bind_blob(8,
+                                         item.evidence->evidence_hash.bytes())
+                   : ambiguity.bind_null(8);
+      if (code != SQLITE_OK || ambiguity.step() != SQLITE_DONE)
+        return std::unexpected(runtime::AuditSinkError::unavailable);
+    }
+
+    Statement checkpoint{
+        database_,
+        "INSERT INTO recovery_checkpoint("
+        "singleton,fence_epoch,fence_counter,lifecycle_generation,"
+        "transport_generation,snapshot_generation,exchange_watermark,"
+        "fetched_at_ticks,reconciliation_complete,"
+        "projection_durable_sequence,committed_at_ms)"
+        " VALUES(1,?,?,?,?,?,?,?,?,0,?) "
+        "ON CONFLICT(singleton) DO UPDATE SET "
+        "fence_epoch=excluded.fence_epoch,fence_counter=excluded.fence_counter,"
+        "lifecycle_generation=excluded.lifecycle_generation,"
+        "transport_generation=excluded.transport_generation,"
+        "snapshot_generation=excluded.snapshot_generation,"
+        "exchange_watermark=excluded.exchange_watermark,"
+        "fetched_at_ticks=excluded.fetched_at_ticks,"
+        "reconciliation_complete=excluded.reconciliation_complete,"
+        "projection_durable_sequence=0,committed_at_ms=excluded.committed_at_ms;"};
+    code = checkpoint.code();
+    if (code == SQLITE_OK)
+      code = checkpoint.bind_u64(1, recovery.full_fence.fence_epoch);
+    if (code == SQLITE_OK)
+      code = checkpoint.bind_u64(2, recovery.full_fence.fence_counter);
+    if (code == SQLITE_OK)
+      code = checkpoint.bind_u64(3, recovery.lifecycle_generation);
+    if (code == SQLITE_OK)
+      code = checkpoint.bind_u64(4, recovery.transport_generation);
+    if (code == SQLITE_OK)
+      code = checkpoint.bind_u64(5, recovery.snapshot_generation);
+    if (code == SQLITE_OK)
+      code = recovery.exchange_watermark
+                 ? checkpoint.bind_u64(6, *recovery.exchange_watermark)
+                 : checkpoint.bind_null(6);
+    if (code == SQLITE_OK)
+      code = checkpoint.bind_i64(
+          7, std::chrono::duration_cast<std::chrono::nanoseconds>(
+                 recovery.fetched_at.time_since_epoch())
+                 .count());
+    if (code == SQLITE_OK)
+      code = checkpoint.bind_int(8, recovery.reconciliation_complete ? 1 : 0);
+    if (code == SQLITE_OK) code = checkpoint.bind_i64(9, now_ms());
+    if (code != SQLITE_OK || checkpoint.step() != SQLITE_DONE)
+      return std::unexpected(runtime::AuditSinkError::unavailable);
+
+    Statement head{database_,
+                   "SELECT sequence,record_hash FROM audit_chain "
+                   "WHERE singleton=1;"};
+    if (head.code() != SQLITE_OK || head.step() != SQLITE_ROW ||
+        sqlite3_column_bytes(head.get(), 1) != 32)
+      return std::unexpected(runtime::AuditSinkError::unavailable);
+    std::uint64_t sequence =
+        static_cast<std::uint64_t>(sqlite3_column_int64(head.get(), 0));
+    Sha256Digest previous =
+        digest_from_blob(sqlite3_column_blob(head.get(), 1), 32);
+    for (const auto& event : events) {
+      const auto timestamp = now_ms();
+      auto encoded = runtime::encode_audit_event(event, timestamp);
+      auto hash = runtime::compute_audit_record_hash(
+          sequence + 1U, timestamp, previous, event);
+      if (!encoded || !hash)
+        return std::unexpected(runtime::AuditSinkError::rejected);
+      Statement insert{
+          database_,
+          "INSERT INTO audit_records(audit_sequence,occurred_at_ms,"
+          "previous_record_hash,record_hash,encoded_event) VALUES(?,?,?,?,?);"};
+      code = insert.code();
+      if (code == SQLITE_OK) code = insert.bind_u64(1, sequence + 1U);
+      if (code == SQLITE_OK) code = insert.bind_i64(2, timestamp);
+      if (code == SQLITE_OK) code = insert.bind_blob(3, previous.bytes());
+      if (code == SQLITE_OK) code = insert.bind_blob(4, hash->bytes());
+      if (code == SQLITE_OK) code = insert.bind_text(5, *encoded);
+      if (code != SQLITE_OK || insert.step() != SQLITE_DONE)
+        return std::unexpected(runtime::AuditSinkError::unavailable);
+      result.audit_receipts.push_back(
+          {sequence + 1U, timestamp, previous, *hash});
+      ++sequence;
+      previous = *hash;
+    }
+    Statement update_head{
+        database_,
+        "UPDATE audit_chain SET sequence=?,record_hash=? WHERE singleton=1;"};
+    code = update_head.code();
+    if (code == SQLITE_OK) code = update_head.bind_u64(1, sequence);
+    if (code == SQLITE_OK) code = update_head.bind_blob(2, previous.bytes());
+    if (code != SQLITE_OK || update_head.step() != SQLITE_DONE)
+      return std::unexpected(runtime::AuditSinkError::unavailable);
+    if (auto fault =
+            consume_failpoint(SqliteStoreFailpoint::recovery_commit_before_commit)) {
+      mark_failed(*fault);
+      return std::unexpected(runtime::AuditSinkError::unavailable);
+    }
+    if (transaction.commit() != SQLITE_OK)
+      return std::unexpected(runtime::AuditSinkError::unavailable);
+    fence_rollback.commit();
+    return result;
+  }
+
+  std::expected<runtime::PendingRecoveryProjection, runtime::AuditSinkError>
+  pending_recovery_projection(const AccountBinding& account) override {
+    std::lock_guard lock{mutex_};
+    if (!same_account(account, config_.account) || quarantined_ || !writable_)
+      return std::unexpected(runtime::AuditSinkError::rejected);
+    Statement checkpoint{
+        database_,
+        "SELECT fence_epoch,fence_counter,snapshot_generation FROM "
+        "recovery_checkpoint WHERE singleton=1;"};
+    const int step = checkpoint.step();
+    if (checkpoint.code() != SQLITE_OK ||
+        (step != SQLITE_ROW && step != SQLITE_DONE))
+      return std::unexpected(runtime::AuditSinkError::unavailable);
+    runtime::PendingRecoveryProjection result{};
+    if (step == SQLITE_DONE) return result;
+    result.checkpoint_fence = {
+        static_cast<std::uint64_t>(sqlite3_column_int64(checkpoint.get(), 0)),
+        static_cast<std::uint64_t>(sqlite3_column_int64(checkpoint.get(), 1))};
+    result.snapshot_generation =
+        static_cast<std::uint64_t>(sqlite3_column_int64(checkpoint.get(), 2));
+    Statement rows{
+        database_,
+        "SELECT principal_id,request_id FROM recovery_projection_outbox "
+        "ORDER BY durable_sequence;"};
+    if (rows.code() != SQLITE_OK)
+      return std::unexpected(runtime::AuditSinkError::unavailable);
+    int row_code;
+    while ((row_code = rows.step()) == SQLITE_ROW) {
+      RequestKey key{
+          parse_principal(text_column(rows.get(), 0)),
+          parse_identifier<RequestId>(text_column(rows.get(), 1))};
+      int load_code{};
+      auto request = load_request(database_, key, &load_code);
+      if (!request || load_code != SQLITE_OK || !request->outcome)
+        return std::unexpected(runtime::AuditSinkError::unavailable);
+      result.outcomes.push_back(*request->outcome);
+    }
+    if (row_code != SQLITE_DONE)
+      return std::unexpected(runtime::AuditSinkError::unavailable);
+    return result;
+  }
+
+  std::expected<void, runtime::AuditSinkError>
+  acknowledge_recovery_projection(
+      const AccountBinding& account, const central::FenceToken& fence,
+      std::uint64_t snapshot_generation,
+      std::uint64_t durable_sequence) override {
+    std::lock_guard lock{mutex_};
+    if (!same_account(account, config_.account) || quarantined_ || !writable_)
+      return std::unexpected(runtime::AuditSinkError::rejected);
+    Transaction transaction{database_};
+    if (transaction.code() != SQLITE_OK)
+      return std::unexpected(runtime::AuditSinkError::unavailable);
+    Statement checkpoint{
+        database_,
+        "UPDATE recovery_checkpoint SET projection_durable_sequence=? "
+        "WHERE singleton=1 AND fence_epoch=? AND fence_counter=? AND "
+        "snapshot_generation=?;"};
+    int code = checkpoint.code();
+    if (code == SQLITE_OK)
+      code = checkpoint.bind_u64(1, durable_sequence);
+    if (code == SQLITE_OK) code = checkpoint.bind_u64(2, fence.fence_epoch);
+    if (code == SQLITE_OK) code = checkpoint.bind_u64(3, fence.fence_counter);
+    if (code == SQLITE_OK)
+      code = checkpoint.bind_u64(4, snapshot_generation);
+    if (code != SQLITE_OK || checkpoint.step() != SQLITE_DONE ||
+        sqlite3_changes(database_) != 1)
+      return std::unexpected(runtime::AuditSinkError::rejected);
+    Statement erase{
+        database_,
+        "DELETE FROM recovery_projection_outbox WHERE durable_sequence<=?;"};
+    code = erase.code();
+    if (code == SQLITE_OK) code = erase.bind_u64(1, durable_sequence);
+    if (code != SQLITE_OK || erase.step() != SQLITE_DONE)
+      return std::unexpected(runtime::AuditSinkError::unavailable);
+    if (transaction.commit() != SQLITE_OK)
+      return std::unexpected(runtime::AuditSinkError::unavailable);
+    return {};
   }
 
   StoreResult<void> recover_armed_rows() {

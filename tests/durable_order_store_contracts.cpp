@@ -37,6 +37,9 @@ struct SqlitePersistence {
   std::shared_ptr<runtime::DurableAuditSink> audit_sink;
 };
 StoreResult<SqlitePersistence> open_sqlite_order_store(SqliteOrderStoreConfig);
+void set_sqlite_order_store_failpoint(SqliteStoreFailpoint point,
+                                      StoreErrorCode error) noexcept;
+void clear_sqlite_order_store_failpoint() noexcept;
 }
 
 namespace {
@@ -108,6 +111,95 @@ hp::NormalizedOrderOutcome accepted(const hp::RequestKey& key,
            std::string{client.client_order_id.value()}, std::string{"exchange-1"}, 42},
           {}, std::nullopt, hp::SubmissionPhase::awaiting_reply,
           false, false, false};
+}
+
+hp::NormalizedOrderOutcome reconciled_fill(
+    const hp::RequestKey& key, const hp::ClientOrderKey& client,
+    std::string_view exchange_order_id) {
+  return {hp::CanonicalOrderOutcome::filled,
+          hp::OutcomeSource::reconciliation,
+          hp::OutcomeFailureCategory::none,
+          hp::OutcomeReason::full_fill,
+          {key.principal_id, std::string{key.request_id.value()},
+           std::string{client.client_order_id.value()},
+           std::string{exchange_order_id}, 43},
+          {}, std::nullopt, hp::SubmissionPhase::awaiting_reply,
+          false, false, false};
+}
+
+hp::runtime::AuditEvent recovery_event(
+    const hp::AccountBinding& binding, const hp::RequestKey& key,
+    const hp::ClientOrderKey& client, central::FenceToken fence,
+    const hp::NormalizedOrderOutcome& outcome, unsigned char marker) {
+  hp::runtime::AuditId audit_id;
+  audit_id.bytes.fill(static_cast<std::byte>(marker));
+  return {.audit_id = audit_id,
+          .event_type =
+              hp::runtime::AuditEventType::reconciliation_correction,
+          .account = binding,
+          .principal_id = key.principal_id,
+          .request_id = key.request_id,
+          .client_order_id = client.client_order_id,
+          .fence = fence,
+          .action = hp::runtime::AuditAction::place,
+          .decision = hp::runtime::AuditDecision::completed,
+          .lifecycle_generation = 1U,
+          .snapshot_generation = 1U,
+          .request_state_before = hp::DurableRequestStatus::submit_armed,
+          .request_state_after = hp::DurableRequestStatus::accepted,
+          .canonical_outcome = outcome,
+          .service_version = digest(90),
+          .deployment_id = "sqlite-audit-recovery-contract",
+          .details = {
+              {hp::runtime::AuditDetailKey::recovery_source, "startup"},
+              {hp::runtime::AuditDetailKey::reconciliation_result,
+               "definitive"}}};
+}
+
+class ReconciledOutcomeMutation final
+    : public hp::runtime::AuditStateMutation {
+ public:
+  ReconciledOutcomeMutation(
+      hp::AccountBinding binding, hp::RequestKey request,
+      central::FenceToken fence, hp::NormalizedOrderOutcome outcome,
+      hp::ReconciliationEvidence evidence)
+      : binding_(std::move(binding)), request_(std::move(request)),
+        fence_(fence), outcome_(std::move(outcome)),
+        evidence_(std::move(evidence)) {}
+
+  std::expected<void, hp::runtime::AuditSinkError> apply(
+      hp::runtime::AuditTransactionContext& transaction) override {
+    auto* store = transaction.durable_order_store();
+    if (store == nullptr || store->account_binding() != binding_)
+      return std::unexpected(hp::runtime::AuditSinkError::rejected);
+    auto result = store->record_reconciled_outcome(
+        binding_, request_, fence_, outcome_, evidence_);
+    if (!result)
+      return std::unexpected(
+          result.error().code == hp::StoreErrorCode::busy ||
+                  result.error().code == hp::StoreErrorCode::io ||
+                  result.error().code == hp::StoreErrorCode::unavailable
+              ? hp::runtime::AuditSinkError::unavailable
+              : hp::runtime::AuditSinkError::rejected);
+    return {};
+  }
+
+ private:
+  hp::AccountBinding binding_;
+  hp::RequestKey request_;
+  central::FenceToken fence_;
+  hp::NormalizedOrderOutcome outcome_;
+  hp::ReconciliationEvidence evidence_;
+};
+
+int scalar(sqlite3* database, const char* sql) {
+  sqlite3_stmt* statement{};
+  assert(sqlite3_prepare_v2(database, sql, -1, &statement, nullptr) ==
+         SQLITE_OK);
+  assert(sqlite3_step(statement) == SQLITE_ROW);
+  const int result = sqlite3_column_int(statement, 0);
+  assert(sqlite3_finalize(statement) == SQLITE_OK);
+  return result;
 }
 
 std::filesystem::path temporary_directory() {
@@ -281,6 +373,59 @@ int main() {
   assert(replay->code == hp::LookupCode::replay);
   assert(replay->replay->response_json == response);
 
+  const auto prepare_recovery = [&](const hp::RequestKey& request_key,
+                                    const hp::ClientOrderKey& client_order,
+                                    hp::Sha256Digest fingerprint,
+                                    std::string_view risk_id) {
+    auto reserved_request = store.reserve(
+        binding,
+        reserve_command(request_key, client_order, fingerprint));
+    assert(reserved_request.has_value() &&
+           reserved_request->request.has_value());
+    const auto request_fence = reserved_request->request->fence;
+    auto parsed_risk_id = hp::RiskReservationId::parse(risk_id);
+    assert(parsed_risk_id.has_value());
+    hp::RiskDecisionRecord risk_approval{
+        hp::RiskDecision::approved,
+        hp::RiskReservationRecord{std::move(*parsed_risk_id), 12U, 13U,
+                                  hp::RiskDisposition::reserved},
+        std::nullopt};
+    auto approved = store.record_risk_decision(
+        binding, request_key, request_fence, risk_approval);
+    assert(approved.has_value());
+    auto recovery_armed = store.arm_submission(
+        binding, request_key, request_fence, digest(70), 700U);
+    assert(recovery_armed.has_value() &&
+           recovery_armed->code == hp::ArmCode::armed);
+    return request_fence;
+  };
+
+  const auto audit_request =
+      request("principal-a", "request-audit-recovery");
+  const auto audit_order =
+      order("principal-a", "client-audit-recovery");
+  const auto audit_fingerprint = digest(71);
+  const auto audit_fence =
+      prepare_recovery(audit_request, audit_order, audit_fingerprint,
+                       "risk-audit-recovery");
+  const auto audit_outcome =
+      reconciled_fill(audit_request, audit_order, "exchange-audit-recovery");
+  const hp::ReconciliationEvidence audit_evidence{
+      hp::EvidenceSource::startup_order_history, now, digest(72)};
+  ReconciledOutcomeMutation audit_mutation{
+      binding, audit_request, audit_fence, audit_outcome, audit_evidence};
+  auto audit_receipt = opened->audit_sink->transact(
+      recovery_event(binding, audit_request, audit_order, audit_fence,
+                     audit_outcome, 1U),
+      audit_mutation);
+  assert(audit_receipt.has_value() && audit_receipt->audit_sequence == 1U);
+  auto audited_state =
+      store.lookup(binding, audit_request, audit_fingerprint);
+  assert(audited_state.has_value() &&
+         audited_state->code == hp::LookupCode::replay);
+  assert(audited_state->replay.has_value() &&
+         audited_state->replay->normalized == audit_outcome);
+
   auto epoch = opened->epoch_ledger->advance_epoch(binding, fence.fence_epoch);
   assert(epoch.has_value() && *epoch > fence.fence_epoch);
   auto installed = store.install_epoch(binding, *epoch);
@@ -288,6 +433,77 @@ int main() {
   auto stale = store.record_risk_decision(binding, first_request, fence, approval);
   assert(!stale.has_value());
   assert(stale.error().code == hp::StoreErrorCode::stale_fence);
+  const auto rollback_request =
+      request("principal-a", "request-audit-rollback");
+  const auto rollback_order =
+      order("principal-a", "client-audit-rollback");
+  const auto rollback_fingerprint = digest(73);
+  const auto rollback_fence =
+      prepare_recovery(rollback_request, rollback_order, rollback_fingerprint,
+                       "risk-audit-rollback");
+  const auto rollback_outcome = reconciled_fill(
+      rollback_request, rollback_order, "exchange-audit-rollback");
+  const hp::ReconciliationEvidence rollback_evidence{
+      hp::EvidenceSource::startup_order_history, now, digest(74)};
+  hp::AccountStateSnapshot rollback_account_state{
+      .account = "0xabc",
+      .snapshot_generation = 2U,
+      .exchange_watermark = 44U,
+      .fetched_at = std::chrono::steady_clock::time_point{
+          std::chrono::milliseconds{now}},
+      .coverage = {true, true, true, true, true, true}};
+  hp::runtime::RecoveryCheckpointWrite rollback_batch{
+      .account = binding,
+      .full_fence = *store.health().current_fence,
+      .lifecycle_generation = 2U,
+      .transport_generation = 2U,
+      .snapshot_generation = 2U,
+      .exchange_watermark = 44U,
+      .fetched_at = rollback_account_state.fetched_at,
+      .account_state = rollback_account_state,
+      .reconciliation_complete = true,
+      .baseline = {*store.list_recovery_work(
+                           binding, hp::RecoveryCursor{}, 16)
+                        ->records.rbegin()},
+      .outcomes = {{rollback_request, rollback_fence, rollback_outcome,
+                    rollback_evidence}},
+      .ambiguities = {}};
+  const auto rollback_audit =
+      recovery_event(binding, rollback_request, rollback_order,
+                     rollback_fence, rollback_outcome, 2U);
+  hp::persistence::set_sqlite_order_store_failpoint(
+      hp::persistence::SqliteStoreFailpoint::recovery_commit_before_commit,
+      hp::StoreErrorCode::io);
+  auto rolled_back = opened->audit_sink->transact_recovery(
+      rollback_batch,
+      std::span<const hp::runtime::AuditEvent>{&rollback_audit, 1U});
+  assert(!rolled_back.has_value() &&
+         rolled_back.error() == hp::runtime::AuditSinkError::unavailable);
+  hp::persistence::clear_sqlite_order_store_failpoint();
+
+  sqlite3* audit_inspection{};
+  assert(sqlite3_open_v2((root / "orders.db").c_str(), &audit_inspection,
+                         SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK);
+  assert(scalar(audit_inspection, "SELECT count(*) FROM audit_records;") == 1);
+  assert(scalar(
+             audit_inspection,
+             "SELECT count(*) FROM requests WHERE "
+             "principal_id='principal-a' AND "
+             "request_id='request-audit-rollback' AND "
+             "status='submit_armed' AND outcome_kind IS NULL;") == 1);
+  assert(scalar(
+             audit_inspection,
+             "SELECT count(*) FROM risk_reservations WHERE "
+             "reservation_id='risk-audit-rollback' AND "
+             "disposition='reserved';") == 1);
+  assert(scalar(audit_inspection,
+                "SELECT count(*) FROM recovery_checkpoint;") == 0);
+  assert(scalar(audit_inspection,
+                "SELECT count(*) FROM recovery_projection_outbox;") == 0);
+  assert(scalar(audit_inspection,
+                "SELECT count(*) FROM recovery_baseline;") == 0);
+  assert(sqlite3_close(audit_inspection) == SQLITE_OK);
+
 
   opened = {};
   std::filesystem::remove_all(root);

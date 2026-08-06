@@ -246,7 +246,11 @@ int main() {
                          SQLITE_OPEN_READWRITE, nullptr) == SQLITE_OK);
   assert(sqlite3_exec(
              migration_edit,
-             "UPDATE schema_meta SET schema_version=1 WHERE singleton=1;",
+             "DROP TABLE recovery_checkpoint;"
+             "DROP TABLE recovery_projection_outbox;"
+             "DROP TABLE recovery_ambiguities;"
+             "DROP TABLE recovery_baseline;"
+             "UPDATE schema_meta SET schema_version=2 WHERE singleton=1;",
              nullptr, nullptr, nullptr) == SQLITE_OK);
   assert(sqlite3_close(migration_edit) == SQLITE_OK);
 
@@ -267,7 +271,7 @@ int main() {
              "SELECT schema_version,fence_epoch FROM schema_meta WHERE singleton=1;",
              -1, &migration_state, nullptr) == SQLITE_OK);
   assert(sqlite3_step(migration_state) == SQLITE_ROW);
-  assert(sqlite3_column_int64(migration_state, 0) == 1);
+  assert(sqlite3_column_int64(migration_state, 0) == 2);
   assert(static_cast<std::uint64_t>(
              sqlite3_column_int64(migration_state, 1)) ==
          pre_migration_epoch);

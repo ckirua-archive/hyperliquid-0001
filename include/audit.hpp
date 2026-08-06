@@ -1,10 +1,12 @@
 #pragma once
 
 #include "account_lease.hpp"
+#include "account_state.hpp"
 #include "durable_order_store.hpp"
 #include "risk.hpp"
 
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -15,6 +17,8 @@
 #include <string>
 #include <string_view>
 
+#include <utility>
+#include <vector>
 namespace hyperliquid::runtime {
 
 enum class AuditEventType : std::uint8_t {
@@ -129,6 +133,46 @@ struct AuditDurableReceipt final {
                          const AuditDurableReceipt&) = default;
 };
 
+struct RecoveryOutcomeWrite final {
+  RequestKey request;
+  central::FenceToken expected_fence;
+  NormalizedOrderOutcome outcome;
+  ReconciliationEvidence evidence;
+};
+
+struct RecoveryAmbiguityWrite final {
+  RequestKey request;
+  central::FenceToken expected_fence;
+  std::optional<ReconciliationEvidence> evidence;
+  std::int64_t next_reconcile_at_ms{};
+};
+
+struct RecoveryCheckpointWrite final {
+  AccountBinding account;
+  central::FenceToken full_fence;
+  std::uint64_t lifecycle_generation{};
+  std::uint64_t transport_generation{};
+  std::uint64_t snapshot_generation{};
+  std::optional<std::uint64_t> exchange_watermark;
+  std::chrono::steady_clock::time_point fetched_at;
+  AccountStateSnapshot account_state;
+  bool reconciliation_complete{};
+  std::vector<RecoveryRecord> baseline;
+  std::vector<RecoveryOutcomeWrite> outcomes;
+  std::vector<RecoveryAmbiguityWrite> ambiguities;
+};
+
+struct RecoveryBatchReceipt final {
+  std::vector<PersistedOrderOutcome> outcomes;
+  std::vector<AuditDurableReceipt> audit_receipts;
+};
+
+struct PendingRecoveryProjection final {
+  central::FenceToken checkpoint_fence;
+  std::uint64_t snapshot_generation{};
+  std::vector<PersistedOrderOutcome> outcomes;
+};
+
 enum class AuditSinkError : std::uint8_t { unavailable, rejected };
 
 class AuditTransactionContext {
@@ -141,8 +185,7 @@ class AuditTransactionContext {
   [[nodiscard]] virtual DurableOrderStore* durable_order_store() noexcept {
     return nullptr;
   }
-  [[nodiscard]] virtual AccountLeaseDurability*
-  account_lease_durability() noexcept {
+  [[nodiscard]] virtual AccountLeaseDurability* lease_durability() noexcept {
     return nullptr;
   }
 
@@ -170,6 +213,25 @@ class DurableAuditSink {
   // together-or-neither. No receipt may be returned before durable commit.
   [[nodiscard]] virtual std::expected<AuditDurableReceipt, AuditSinkError>
   transact(const AuditEvent& event, AuditStateMutation& mutation) = 0;
+
+  // Recovery has a wider atomicity boundary than an individual audited state
+  // transition: the baseline, every definitive/ambiguous row, its audit
+  // records, projection outbox, and checkpoint are one fenced commit.
+  [[nodiscard]] virtual std::expected<RecoveryBatchReceipt, AuditSinkError>
+  transact_recovery(const RecoveryCheckpointWrite&,
+                    std::span<const AuditEvent>) {
+    return std::unexpected(AuditSinkError::rejected);
+  }
+  [[nodiscard]] virtual std::expected<PendingRecoveryProjection, AuditSinkError>
+  pending_recovery_projection(const AccountBinding&) {
+    return std::unexpected(AuditSinkError::rejected);
+  }
+  [[nodiscard]] virtual std::expected<void, AuditSinkError>
+  acknowledge_recovery_projection(const AccountBinding&,
+                                  const central::FenceToken&, std::uint64_t,
+                                  std::uint64_t) {
+    return std::unexpected(AuditSinkError::rejected);
+  }
 };
 
 enum class AuditFailureSemantics : std::uint8_t {
@@ -231,6 +293,69 @@ class AuditAppender final {
   [[nodiscard]] std::expected<AuditDurableReceipt, AuditFailure> append(
       const AuditEvent& event, AuditStateMutation& mutation,
       AuditFailureSemantics semantics);
+  [[nodiscard]] std::expected<RecoveryBatchReceipt, AuditFailure>
+  append_recovery(const RecoveryCheckpointWrite& recovery,
+                  std::span<const AuditEvent> events,
+                  AuditFailureSemantics semantics) {
+    std::lock_guard lock{mutex_};
+    for (const auto& event : events) {
+      if (auto valid = validate_audit_event(event); !valid)
+        return std::unexpected(AuditFailure{valid.error(), semantics});
+    }
+    auto committed = sink_.transact_recovery(recovery, events);
+    if (!committed)
+      return std::unexpected(AuditFailure{
+          committed.error() == AuditSinkError::unavailable
+              ? AuditFailureCode::sink_unavailable
+              : AuditFailureCode::sink_rejected,
+          semantics});
+    if (committed->audit_receipts.size() != events.size()) {
+      return std::unexpected(
+          AuditFailure{AuditFailureCode::receipt_mismatch, semantics});
+    }
+    AuditChainHead next = head_;
+    for (const auto& receipt : committed->audit_receipts) {
+      if (receipt.audit_sequence != next.sequence + 1U ||
+          receipt.previous_record_hash != next.record_hash) {
+        return std::unexpected(
+            AuditFailure{AuditFailureCode::receipt_mismatch, semantics});
+      }
+      next = {receipt.audit_sequence, receipt.record_hash};
+    }
+    head_ = next;
+    return std::move(*committed);
+  }
+
+  [[nodiscard]] std::expected<PendingRecoveryProjection, AuditFailure>
+  pending_recovery_projection(const AccountBinding& account,
+                              AuditFailureSemantics semantics) {
+    std::lock_guard lock{mutex_};
+    auto pending = sink_.pending_recovery_projection(account);
+    if (!pending)
+      return std::unexpected(AuditFailure{
+          pending.error() == AuditSinkError::unavailable
+              ? AuditFailureCode::sink_unavailable
+              : AuditFailureCode::sink_rejected,
+          semantics});
+    return std::move(*pending);
+  }
+
+  [[nodiscard]] std::expected<void, AuditFailure>
+  acknowledge_recovery_projection(
+      const AccountBinding& account, const central::FenceToken& fence,
+      std::uint64_t snapshot_generation, std::uint64_t durable_sequence,
+      AuditFailureSemantics semantics) {
+    std::lock_guard lock{mutex_};
+    auto acknowledged = sink_.acknowledge_recovery_projection(
+        account, fence, snapshot_generation, durable_sequence);
+    if (!acknowledged)
+      return std::unexpected(AuditFailure{
+          acknowledged.error() == AuditSinkError::unavailable
+              ? AuditFailureCode::sink_unavailable
+              : AuditFailureCode::sink_rejected,
+          semantics});
+    return {};
+  }
   [[nodiscard]] AuditChainHead chain_head() const noexcept;
 
  private:

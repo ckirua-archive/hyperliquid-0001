@@ -11,7 +11,7 @@ namespace hyperliquid::persistence {
 
 namespace {
 
-constexpr std::int64_t kLatestSchemaVersion = 2;
+constexpr std::int64_t kLatestSchemaVersion = 3;
 
 int execute(sqlite3* database, const char* sql) noexcept {
   return sqlite3_exec(database, sql, nullptr, nullptr, nullptr);
@@ -21,7 +21,7 @@ int create_version_one(sqlite3* database) noexcept {
   return execute(database, R"SQL(
 CREATE TABLE schema_meta (
   singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
-  schema_version INTEGER NOT NULL CHECK (schema_version BETWEEN 1 AND 2),
+  schema_version INTEGER NOT NULL CHECK (schema_version BETWEEN 1 AND 3),
   network TEXT NOT NULL CHECK (length(CAST(network AS BLOB)) BETWEEN 1 AND 128),
   signer_account_fingerprint TEXT NOT NULL
     CHECK (length(signer_account_fingerprint) = 64),
@@ -199,6 +199,91 @@ int migrate_to_version_two(sqlite3* database, std::int64_t now_ms) noexcept {
   return code == SQLITE_OK ? finalize_code : code;
 }
 
+int migrate_to_version_three(sqlite3* database, std::int64_t now_ms) noexcept {
+  int code = execute(database, R"SQL(
+ALTER TABLE schema_meta RENAME TO schema_meta_v2;
+CREATE TABLE schema_meta (
+  singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+  schema_version INTEGER NOT NULL CHECK (schema_version BETWEEN 1 AND 3),
+  network TEXT NOT NULL CHECK (length(CAST(network AS BLOB)) BETWEEN 1 AND 128),
+  signer_account_fingerprint TEXT NOT NULL
+    CHECK (length(signer_account_fingerprint) = 64),
+  fence_epoch INTEGER NOT NULL CHECK (fence_epoch >= 0),
+  fence_counter INTEGER NOT NULL DEFAULT 0 CHECK (fence_counter >= 0),
+  durable_sequence INTEGER NOT NULL DEFAULT 0 CHECK (durable_sequence >= 0),
+  quarantined INTEGER NOT NULL DEFAULT 0 CHECK (quarantined IN (0, 1)),
+  created_at_ms INTEGER NOT NULL,
+  migrated_at_ms INTEGER NOT NULL
+) STRICT;
+INSERT INTO schema_meta(
+  singleton,schema_version,network,signer_account_fingerprint,fence_epoch,
+  fence_counter,durable_sequence,quarantined,created_at_ms,migrated_at_ms)
+SELECT singleton,3,network,signer_account_fingerprint,fence_epoch,
+  fence_counter,durable_sequence,quarantined,created_at_ms,migrated_at_ms
+FROM schema_meta_v2;
+DROP TABLE schema_meta_v2;
+
+CREATE TABLE recovery_baseline (
+  principal_id TEXT NOT NULL,
+  request_id TEXT NOT NULL,
+  fence_epoch INTEGER NOT NULL,
+  fence_counter INTEGER NOT NULL,
+  snapshot_generation INTEGER NOT NULL,
+  PRIMARY KEY (principal_id, request_id),
+  FOREIGN KEY (principal_id, request_id)
+    REFERENCES requests(principal_id, request_id)
+) WITHOUT ROWID, STRICT;
+
+CREATE TABLE recovery_ambiguities (
+  principal_id TEXT NOT NULL,
+  request_id TEXT NOT NULL,
+  owner_fence_epoch INTEGER NOT NULL,
+  owner_fence_counter INTEGER NOT NULL,
+  next_reconcile_at_ms INTEGER NOT NULL,
+  evidence_source INTEGER,
+  evidence_observed_at_ms INTEGER,
+  evidence_hash BLOB CHECK (evidence_hash IS NULL OR length(evidence_hash) = 32),
+  PRIMARY KEY (principal_id, request_id),
+  FOREIGN KEY (principal_id, request_id)
+    REFERENCES requests(principal_id, request_id)
+) WITHOUT ROWID, STRICT;
+
+CREATE TABLE recovery_projection_outbox (
+  durable_sequence INTEGER PRIMARY KEY,
+  principal_id TEXT NOT NULL,
+  request_id TEXT NOT NULL,
+  FOREIGN KEY (principal_id, request_id)
+    REFERENCES requests(principal_id, request_id)
+) STRICT;
+
+CREATE TABLE recovery_checkpoint (
+  singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+  fence_epoch INTEGER NOT NULL,
+  fence_counter INTEGER NOT NULL,
+  lifecycle_generation INTEGER NOT NULL,
+  transport_generation INTEGER NOT NULL,
+  snapshot_generation INTEGER NOT NULL,
+  exchange_watermark INTEGER,
+  fetched_at_ticks INTEGER NOT NULL,
+  reconciliation_complete INTEGER NOT NULL CHECK (reconciliation_complete IN (0, 1)),
+  projection_durable_sequence INTEGER NOT NULL DEFAULT 0,
+  committed_at_ms INTEGER NOT NULL
+) STRICT;
+)SQL");
+  if (code != SQLITE_OK) return code;
+  sqlite3_stmt* statement = nullptr;
+  code = sqlite3_prepare_v2(
+      database,
+      "UPDATE schema_meta SET schema_version=3,migrated_at_ms=? "
+      "WHERE singleton=1;",
+      -1, &statement, nullptr);
+  if (code == SQLITE_OK) code = sqlite3_bind_int64(statement, 1, now_ms);
+  if (code == SQLITE_OK && sqlite3_step(statement) != SQLITE_DONE)
+    code = sqlite3_errcode(database);
+  const int finalize_code = sqlite3_finalize(statement);
+  return code == SQLITE_OK ? finalize_code : code;
+}
+
 using SchemaDefinition = std::array<std::string, 4>;
 
 int read_schema_definitions(
@@ -240,6 +325,7 @@ int validate_canonical_schema(sqlite3* database) noexcept {
                                  SQLITE_OPEN_NOMUTEX,
                              nullptr);
   if (code == SQLITE_OK) code = create_version_one(canonical);
+  if (code == SQLITE_OK) code = migrate_to_version_three(canonical, 0);
   std::vector<SchemaDefinition> expected;
   std::vector<SchemaDefinition> actual;
   if (code == SQLITE_OK) code = read_schema_definitions(canonical, &expected);
@@ -372,6 +458,10 @@ int migrate_sqlite_schema(sqlite3* database, std::string_view network,
   if (code != SQLITE_OK) { rollback(); return code; }
   if (version == 1) {
     code = migrate_to_version_two(database, now_ms);
+    if (code != SQLITE_OK) { rollback(); return code; }
+  }
+  if (version <= 2) {
+    code = migrate_to_version_three(database, now_ms);
     if (code != SQLITE_OK) { rollback(); return code; }
   }
 

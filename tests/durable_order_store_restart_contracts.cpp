@@ -72,6 +72,34 @@ hp::NormalizedOrderOutcome accepted(const hp::RequestKey& request,
            std::string{order.client_order_id.value()}, std::string{"exchange-recovered"}, 88},
           {}, std::nullopt, hp::SubmissionPhase::awaiting_reply, false, false, false};
 }
+hp::runtime::AuditEvent recovery_event(
+    const hp::AccountBinding& binding, const hp::RequestKey& request,
+    const hp::ClientOrderKey& order, central::FenceToken fence,
+    const hp::NormalizedOrderOutcome& outcome) {
+  hp::runtime::AuditId id;
+  id.bytes[0] = std::byte{1};
+  return {.audit_id = id,
+          .event_type =
+              hp::runtime::AuditEventType::reconciliation_correction,
+          .account = binding,
+          .principal_id = request.principal_id,
+          .request_id = request.request_id,
+          .client_order_id = order.client_order_id,
+          .fence = fence,
+          .action = hp::runtime::AuditAction::place,
+          .decision = hp::runtime::AuditDecision::completed,
+          .lifecycle_generation = 1U,
+          .snapshot_generation = 1U,
+          .request_state_before = hp::DurableRequestStatus::uncertain,
+          .request_state_after = hp::DurableRequestStatus::accepted,
+          .canonical_outcome = outcome,
+          .service_version = digest(90),
+          .deployment_id = "restart-recovery-contract",
+          .details = {
+              {hp::runtime::AuditDetailKey::recovery_source, "startup"},
+              {hp::runtime::AuditDetailKey::reconciliation_result,
+               "definitive"}}};
+}
 std::filesystem::path temporary_directory() {
   std::string pattern = "/tmp/hl-restart-contract-XXXXXX";
   assert(::mkdtemp(pattern.data()) != nullptr);
@@ -134,14 +162,37 @@ int main() {
   auto claimed = restarted->order_store->claim_reconciliation(
       binding, request, recovery_fence, now, now + 1000);
   assert(claimed.has_value() && claimed->code == hp::ClaimCode::claimed);
-  assert(claimed->current.fence.fence_counter > recovery_fence.fence_counter);
+  assert(claimed->current.fence == recovery_fence);
 
   hp::ReconciliationEvidence evidence{
       hp::EvidenceSource::startup_order_history, now, digest(13)};
-  auto resolved = restarted->order_store->record_reconciled_outcome(
-      binding, request, claimed->current.fence, accepted(request, order), evidence);
-  assert(resolved.has_value());
-  const auto canonical_response = resolved->outcome.response_json;
+  const auto outcome = accepted(request, order);
+  hp::AccountStateSnapshot account_state{
+      .account = "0xabc",
+      .snapshot_generation = 1U,
+      .exchange_watermark = 88U,
+      .fetched_at = std::chrono::steady_clock::time_point{
+          std::chrono::milliseconds{now}},
+      .coverage = {true, true, true, true, true, true}};
+  hp::runtime::RecoveryCheckpointWrite recovery{
+      .account = binding,
+      .full_fence = *restarted->order_store->health().current_fence,
+      .lifecycle_generation = 1U,
+      .transport_generation = 1U,
+      .snapshot_generation = 1U,
+      .exchange_watermark = 88U,
+      .fetched_at = account_state.fetched_at,
+      .account_state = account_state,
+      .reconciliation_complete = true,
+      .baseline = {claimed->current},
+      .outcomes = {{request, claimed->current.fence, outcome, evidence}},
+      .ambiguities = {}};
+  const auto event =
+      recovery_event(binding, request, order, claimed->current.fence, outcome);
+  auto resolved = restarted->audit_sink->transact_recovery(
+      recovery, std::span<const hp::runtime::AuditEvent>{&event, 1U});
+  assert(resolved.has_value() && resolved->outcomes.size() == 1U);
+  const auto canonical_response = resolved->outcomes.front().response_json;
   assert(!canonical_response.empty());
   assert(upstream_submissions == 0);
   restarted = {};
@@ -150,6 +201,17 @@ int main() {
   auto final_process = hp::persistence::open_sqlite_order_store(
       {db.string(), ledger.string(), binding, [&] { return now; }});
   assert(final_process.has_value());
+  auto pending = final_process->audit_sink->pending_recovery_projection(binding);
+  assert(pending.has_value() && pending->outcomes.size() == 1U);
+  assert(pending->outcomes.front().response_json == canonical_response);
+  assert(final_process->audit_sink
+             ->acknowledge_recovery_projection(
+                 binding, pending->checkpoint_fence,
+                 pending->snapshot_generation,
+                 pending->outcomes.front().durable_sequence)
+             .has_value());
+  pending = final_process->audit_sink->pending_recovery_projection(binding);
+  assert(pending.has_value() && pending->outcomes.empty());
   auto replay = final_process->order_store->lookup(binding, request, fingerprint);
   assert(replay.has_value() && replay->code == hp::LookupCode::replay);
   assert(replay->replay->response_json == canonical_response);
@@ -205,6 +267,69 @@ int main() {
        [] { return 7001; }});
   assert(resumed_create.has_value());
   assert(resumed_create->order_store->health().schema_valid);
+
+  const auto pagination_root = temporary_directory();
+  auto pagination = hp::persistence::open_sqlite_order_store(
+      {(pagination_root / "orders.db").string(),
+       (pagination_root / "epoch.ledger").string(), binding,
+       [] { return 9'000; }});
+  assert(pagination.has_value());
+  constexpr std::size_t page_limit = 4U;
+  constexpr std::size_t maximum_pages = 16U;
+  for (std::size_t index = 0U;
+       index < page_limit * maximum_pages; ++index) {
+    const auto suffix = std::to_string(index);
+    hp::RequestKey page_request{
+        *central::PrincipalId::parse("pagination-principal"),
+        *hp::RequestId::parse("page-request-" + suffix)};
+    hp::ClientOrderKey page_order{
+        page_request.principal_id,
+        *hp::ClientOrderId::parse("page-order-" + suffix)};
+    hp::ReserveCommand page_command{
+        page_request, page_order, hp::Operation::place_order,
+        digest(static_cast<unsigned char>(index + 20U)),
+        {local_rejection(page_request, page_order,
+                         hp::OutcomeReason::duplicate_request),
+         local_rejection(page_request, page_order,
+                         hp::OutcomeReason::ownership_conflict),
+         local_rejection(page_request, page_order,
+                         hp::OutcomeReason::invalid_request)}};
+    auto page_reserved =
+        pagination->order_store->reserve(binding, page_command);
+    assert(page_reserved.has_value() && page_reserved->request);
+    auto risk_id = hp::RiskReservationId::parse("page-risk-" + suffix);
+    hp::RiskDecisionRecord page_approval{
+        hp::RiskDecision::approved,
+        hp::RiskReservationRecord{std::move(*risk_id), 1U, 1U,
+                                  hp::RiskDisposition::reserved},
+        std::nullopt};
+    assert(pagination->order_store
+               ->record_risk_decision(binding, page_request,
+                                      page_reserved->request->fence,
+                                      page_approval)
+               .has_value());
+    assert(pagination->order_store
+               ->arm_submission(binding, page_request,
+                                page_reserved->request->fence, digest(44), 99U)
+               .has_value());
+  }
+  hp::RecoveryCursor pagination_cursor;
+  std::size_t seen = 0U;
+  for (std::size_t page_index = 0U; page_index < maximum_pages; ++page_index) {
+    auto page = pagination->order_store->list_recovery_work(
+        binding, pagination_cursor, page_limit);
+    assert(page.has_value() && page->records.size() == page_limit);
+    seen += page->records.size();
+    if (page_index + 1U == maximum_pages) {
+      assert(!page->next);
+    } else {
+      assert(page->next);
+      pagination_cursor = *page->next;
+    }
+  }
+  assert(seen == page_limit * maximum_pages);
+  pagination = {};
+  std::filesystem::remove_all(pagination_root);
   resumed_create = {};
   std::filesystem::remove_all(empty_root);
   final_process = {};

@@ -82,7 +82,7 @@ int main() {
   assert(sqlite3_open_v2(database_path.c_str(), &inspection,
                          SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK);
   assert(scalar(inspection, "PRAGMA foreign_keys;") == 0); // Per-connection.
-  assert(scalar(inspection, "SELECT schema_version FROM schema_meta WHERE singleton=1;") == 2);
+  assert(scalar(inspection, "SELECT schema_version FROM schema_meta WHERE singleton=1;") == 3);
   assert(scalar(inspection, "SELECT fence_epoch>0 FROM schema_meta WHERE singleton=1;") == 1);
   sqlite3_stmt* mode{};
   assert(sqlite3_prepare_v2(inspection, "PRAGMA journal_mode;", -1, &mode, nullptr) == SQLITE_OK);

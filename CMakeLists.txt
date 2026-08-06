@@ -165,6 +165,7 @@ add_library(hyperliquid STATIC
   src/runtime/runtime_wiring.cpp
   src/runtime/secret_provider.cpp
   src/runtime/startup_lifecycle.cpp
+  src/runtime/startup_recovery.cpp
 )
 target_include_directories(hyperliquid PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_compile_options(hyperliquid PRIVATE -Wall -Wextra -Wpedantic -Wconversion)
@@ -328,6 +329,10 @@ if(BUILD_TESTING)
     tests/startup_lifecycle_contracts.cpp)
   target_link_libraries(startup-lifecycle-contracts PRIVATE engine hyperliquid)
   add_test(NAME startup-lifecycle-contracts COMMAND startup-lifecycle-contracts)
+  add_executable(startup-recovery-contracts
+    tests/startup_recovery_contracts.cpp)
+  target_link_libraries(startup-recovery-contracts PRIVATE engine hyperliquid)
+  add_test(NAME startup-recovery-contracts COMMAND startup-recovery-contracts)
   add_executable(secret-provider-contracts tests/secret_provider_contracts.cpp)
   target_link_libraries(secret-provider-contracts PRIVATE engine hyperliquid)
   add_test(NAME secret-provider-contracts COMMAND secret-provider-contracts)
