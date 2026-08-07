@@ -1,5 +1,6 @@
 #include "runtime.hpp"
 
+#include "risk_config.hpp"
 #include "secret_provider.hpp"
 
 #include <algorithm>
@@ -10,8 +11,10 @@
 #include <cerrno>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string_view>
 #include <tuple>
@@ -490,6 +493,9 @@ ConfigResult load_config() {
   config.private_egress_enabled =
       std::getenv("HL_PRIVATE_EGRESS_ENABLED") != nullptr &&
       parse_live_orders_enabled(std::getenv("HL_PRIVATE_EGRESS_ENABLED"));
+  config.push_order_events_enabled =
+      std::getenv("HL_PUSH_ORDER_EVENTS") != nullptr &&
+      parse_live_orders_enabled(std::getenv("HL_PUSH_ORDER_EVENTS"));
 
   const auto assign_size = [&](const char* name, ConfigErrorCode code,
                                std::size_t& output) -> std::optional<ConfigError> {
@@ -556,19 +562,42 @@ ConfigResult load_config() {
     if (auto error = read_milliseconds_env(name, code, *output))
       return std::unexpected(*error);
   }
-  const auto read_rate = [](const char* name, double& output)
+  const auto read_rate = [&config](const char* name, double& output,
+                                   bool& from_env)
       -> std::optional<ConfigError> {
     const char* value = std::getenv(name);
     if (value == nullptr) return std::nullopt;
     if (!parse_real(value, output))
       return failure(ConfigErrorCode::invalid_rate_limit,
                      std::string{name} + " is invalid");
+    from_env = true;
     return std::nullopt;
   };
-  if (auto error = read_rate("HL_RATE_LIMIT", config.rate_limit))
+  if (auto error =
+          read_rate("HL_RATE_LIMIT", config.rate_limit, config.rate_limit_from_env))
     return std::unexpected(*error);
-  if (auto error = read_rate("HL_BURST", config.rate_burst))
+  if (auto error =
+          read_rate("HL_BURST", config.rate_burst, config.rate_burst_from_env))
     return std::unexpected(*error);
+
+  if (!config.rate_limit_from_env || !config.rate_burst_from_env) {
+    std::ifstream input{config.risk_config_path};
+    if (!input) {
+      return std::unexpected(failure(ConfigErrorCode::missing_risk_config,
+                                     "HL_RISK_CONFIG_FILE is unreadable"));
+    }
+    std::ostringstream buffer;
+    buffer << input.rdbuf();
+    auto peeked = risk::peek_admission_rate_limits(buffer.str());
+    if (!peeked) {
+      return std::unexpected(failure(ConfigErrorCode::invalid_rate_limit,
+                                     "policy rate.limit/burst is invalid"));
+    }
+    if (peeked->has_value()) {
+      if (!config.rate_limit_from_env) config.rate_limit = (*peeked)->limit;
+      if (!config.rate_burst_from_env) config.rate_burst = (*peeked)->burst;
+    }
+  }
 
   return validate_config(config);
 }

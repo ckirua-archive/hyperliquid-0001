@@ -265,6 +265,31 @@ void test_errors_are_stable_and_redacted() {
          "risk_config_unknown_field");
 }
 
+void test_admission_rate_optional_and_fail_closed() {
+  using namespace hyperliquid::risk;
+  auto with_rate = replace_once(
+      valid_policy(), R"("assets": {)",
+      R"("rate": {"limit": 20.0, "burst": 5.0},
+    "assets": {)");
+  const auto ok =
+      parse_and_validate_risk_policy(with_rate, production_context(), 1U);
+  assert(ok.has_value());
+  assert((*ok)->admission_rate().has_value());
+  assert((*ok)->admission_rate()->limit == 20.0);
+  assert((*ok)->admission_rate()->burst == 5.0);
+
+  auto peeked = peek_admission_rate_limits(with_rate);
+  assert(peeked.has_value() && peeked->has_value());
+  assert((*peeked)->limit == 20.0);
+
+  auto bad = replace_once(
+      valid_policy(), R"("assets": {)",
+      R"("rate": {"limit": 0.0, "burst": 5.0},
+    "assets": {)");
+  assert_error(parse_and_validate_risk_policy(bad, production_context(), 1U),
+               RiskConfigErrorCode::invalid_value, "$.rate.limit");
+}
+
 void test_policy_file_permissions_are_enforced() {
   using namespace hyperliquid::risk;
   const std::filesystem::path path =
@@ -301,6 +326,7 @@ int main() {
   test_cross_limits_and_metadata_fail_closed();
   test_publication_is_atomic_and_invalid_reload_preserves_epoch();
   test_errors_are_stable_and_redacted();
+  test_admission_rate_optional_and_fail_closed();
   test_policy_file_permissions_are_enforced();
   return 0;
 }

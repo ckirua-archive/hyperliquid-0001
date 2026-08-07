@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <charconv>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <fcntl.h>
@@ -236,6 +237,61 @@ template <std::size_t N>
   return std::nullopt;
 }
 
+template <std::size_t N, std::size_t M>
+[[nodiscard]] std::optional<RiskConfigError> require_fields_allowing(
+    const Json& object, const std::string_view (&required)[N],
+    const std::string_view (&optional)[M], std::string_view path) {
+  if (!object.is_object()) {
+    return error(RiskConfigErrorCode::invalid_type, path);
+  }
+  for (auto member = object.begin(); member != object.end(); ++member) {
+    const std::string_view key{member.key()};
+    const bool known_required =
+        std::find(std::begin(required), std::end(required), key) !=
+        std::end(required);
+    const bool known_optional =
+        std::find(std::begin(optional), std::end(optional), key) !=
+        std::end(optional);
+    if (!known_required && !known_optional) {
+      return error(RiskConfigErrorCode::unknown_field,
+                   child_path(path, "*"));
+    }
+  }
+  for (const std::string_view field : required) {
+    if (!object.contains(field)) {
+      return error(RiskConfigErrorCode::missing_field,
+                   child_path(path, field));
+    }
+  }
+  return std::nullopt;
+}
+
+[[nodiscard]] std::expected<AdmissionRateLimits, RiskConfigError> parse_rate(
+    const Json& rate, std::string_view path) {
+  static constexpr std::string_view rate_fields[] = {"limit", "burst"};
+  if (const auto field_error = require_fields(rate, rate_fields, path)) {
+    return std::unexpected(*field_error);
+  }
+  const auto read_positive = [&](std::string_view field)
+      -> std::expected<double, RiskConfigError> {
+    if (!rate.at(std::string{field}).is_number()) {
+      return std::unexpected(
+          error(RiskConfigErrorCode::invalid_type, child_path(path, field)));
+    }
+    const double value = rate.at(std::string{field}).get<double>();
+    if (!std::isfinite(value) || value <= 0.0 || value > 1'000'000.0) {
+      return std::unexpected(
+          error(RiskConfigErrorCode::invalid_value, child_path(path, field)));
+    }
+    return value;
+  };
+  auto limit = read_positive("limit");
+  if (!limit) return std::unexpected(limit.error());
+  auto burst = read_positive("burst");
+  if (!burst) return std::unexpected(burst.error());
+  return AdmissionRateLimits{*limit, *burst};
+}
+
 [[nodiscard]] bool fixed_printable(std::string_view value,
                                    std::size_t maximum) noexcept {
   if (value.empty() || value.size() > maximum) {
@@ -397,7 +453,8 @@ RiskPolicy::RiskPolicy(
     ReferenceSource reference_source, AggregateLimits global_limits,
     AggregateLimits account_limits, AggregateLimits principal_default_limits,
     std::vector<PrincipalLimits> principal_overrides,
-    std::vector<AssetLimits> assets)
+    std::vector<AssetLimits> assets,
+    std::optional<AdmissionRateLimits> admission_rate)
     : epoch_(epoch),
       policy_id_(std::move(policy_id)),
       account_(std::move(account)),
@@ -412,7 +469,8 @@ RiskPolicy::RiskPolicy(
       account_limits_(std::move(account_limits)),
       principal_default_limits_(std::move(principal_default_limits)),
       principal_overrides_(std::move(principal_overrides)),
-      assets_(std::move(assets)) {}
+      assets_(std::move(assets)),
+      admission_rate_(std::move(admission_rate)) {}
 
 PolicyEpoch RiskPolicy::epoch() const noexcept { return epoch_; }
 std::uint32_t RiskPolicy::schema_version() const noexcept {
@@ -451,6 +509,11 @@ std::span<const PrincipalLimits> RiskPolicy::principal_overrides() const noexcep
 }
 std::span<const AssetLimits> RiskPolicy::assets() const noexcept {
   return assets_;
+}
+
+const std::optional<AdmissionRateLimits>& RiskPolicy::admission_rate()
+    const noexcept {
+  return admission_rate_;
 }
 
 const AssetLimits* RiskPolicy::asset_limits(std::int64_t asset) const noexcept {
@@ -522,7 +585,9 @@ RiskPolicyResult parse_and_validate_risk_policy(
       "startup_kill_switch", "max_batch_orders",
       "max_account_state_age_ms", "max_market_age_ms", "reference_source",
       "limits", "assets"};
-  if (const auto field_error = require_fields(root, root_fields, "$")) {
+  static constexpr std::string_view root_optional[] = {"rate"};
+  if (const auto field_error =
+          require_fields_allowing(root, root_fields, root_optional, "$")) {
     return std::unexpected(*field_error);
   }
 
@@ -753,13 +818,36 @@ RiskPolicyResult parse_and_validate_risk_policy(
         error(RiskConfigErrorCode::duplicate_asset, "$.assets.*"));
   }
 
+  std::optional<AdmissionRateLimits> admission_rate;
+  if (root.contains("rate")) {
+    auto parsed_rate = parse_rate(root.at("rate"), "$.rate");
+    if (!parsed_rate) return std::unexpected(parsed_rate.error());
+    admission_rate = *parsed_rate;
+  }
+
   return std::shared_ptr<const RiskPolicy>(new RiskPolicy(
       epoch, std::move(*policy_id), std::move(*account), network, mode,
       *startup_kill, static_cast<std::uint32_t>(*batch),
       std::chrono::milliseconds(*account_age),
       std::chrono::milliseconds(*market_age), ReferenceSource::oracle, *global,
       *account_limits, *principal_default, std::move(principal_overrides),
-      std::move(assets)));
+      std::move(assets), std::move(admission_rate)));
+}
+
+std::expected<std::optional<AdmissionRateLimits>, RiskConfigError>
+peek_admission_rate_limits(std::string_view document) {
+  auto parsed = parse_unique_json(document);
+  if (!parsed) return std::unexpected(parsed.error());
+  const Json& root = *parsed;
+  if (!root.is_object()) {
+    return std::unexpected(error(RiskConfigErrorCode::invalid_type, "$"));
+  }
+  if (!root.contains("rate")) {
+    return std::optional<AdmissionRateLimits>{};
+  }
+  auto rate = parse_rate(root.at("rate"), "$.rate");
+  if (!rate) return std::unexpected(rate.error());
+  return std::optional<AdmissionRateLimits>{*rate};
 }
 
 RiskPolicyResult load_and_validate_risk_policy(

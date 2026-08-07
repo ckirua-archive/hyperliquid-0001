@@ -1,0 +1,16 @@
+{
+  "binary_sha256": "e957e0227dbab390db6c816780452fbe710766995d7d80783e5c1b8e958c8df5",
+  "category": "lab_env_incomplete",
+  "detail": "process-level rehearsal deferred until secret-provider + durable + risk lab fixtures are present; binary checksum recorded",
+  "kind": "local_engine_rehearsal",
+  "missing_env_names": [
+    "HL_USER",
+    "HL_AGENT_ADDRESS",
+    "HL_SIGNER_SECRET_REF",
+    "HL_DURABLE_DB_PATH",
+    "HL_EPOCH_LEDGER_PATH",
+    "HL_RISK_CONFIG_FILE"
+  ],
+  "schema_version": 1,
+  "success": false
+}

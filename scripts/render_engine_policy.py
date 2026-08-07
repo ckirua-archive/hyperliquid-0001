@@ -5,8 +5,9 @@ The C++ engine loads JSON via HL_RISK_CONFIG_FILE. This bridge keeps human-
 editable YAML under policy/ while producing the exact schema consumed by
 hyperliquid::risk::parse_and_validate_risk_policy.
 
-Account rate fields are emitted under ``_platform`` (ignored by the engine
-parser) and printed as env mapping hints for HL_RATE_LIMIT / HL_BURST.
+Account rate.limit / rate.burst are embedded in the risk document so the
+engine can apply them to admission. HL_RATE_LIMIT / HL_BURST remain optional
+overrides when set in the process environment.
 """
 
 from __future__ import annotations
@@ -49,6 +50,27 @@ def _aggregate(block: dict[str, Any], label: str) -> dict[str, Any]:
             block["max_gross_reference_exposure"]
         ),
     }
+
+
+def _parse_rate(rate: dict[str, Any]) -> dict[str, float]:
+    """Accept rate.limit/burst or legacy account_rate_limit/account_burst."""
+    limit = rate.get("limit", rate.get("account_rate_limit"))
+    burst = rate.get("burst", rate.get("account_burst"))
+    if limit is None or burst is None:
+        raise SystemExit(
+            "rate requires limit and burst "
+            "(or legacy account_rate_limit / account_burst)"
+        )
+    try:
+        limit_f = float(limit)
+        burst_f = float(burst)
+    except (TypeError, ValueError) as exc:
+        raise SystemExit(f"rate.limit/burst must be numeric: {exc}") from exc
+    if not (0.0 < limit_f <= 1_000_000.0) or not (0.0 < burst_f <= 1_000_000.0):
+        raise SystemExit(
+            "rate.limit and rate.burst must be finite values in (0, 1_000_000]"
+        )
+    return {"limit": limit_f, "burst": burst_f}
 
 
 def render(account: dict[str, Any], principals: dict[str, Any]) -> dict[str, Any]:
@@ -105,14 +127,18 @@ def render(account: dict[str, Any], principals: dict[str, Any]) -> dict[str, Any
 
     rate = account.get("rate")
     if isinstance(rate, dict):
-        # Engine JSON parser rejects unknown root fields — keep platform hints
-        # out of the written risk file; return separately via sidecar metadata.
+        parsed = _parse_rate(rate)
+        document["rate"] = parsed
         document["_render_meta"] = {
             "env_mapping": {
-                "HL_RATE_LIMIT": rate.get("account_rate_limit"),
-                "HL_BURST": rate.get("account_burst"),
+                "HL_RATE_LIMIT": parsed["limit"],
+                "HL_BURST": parsed["burst"],
                 "HL_RISK_CONFIG_FILE": "<path-to-rendered-json>",
-            }
+            },
+            "note": (
+                "HL_RATE_* override policy rate when set; "
+                "engine loads rate.limit/burst from risk JSON otherwise"
+            ),
         }
     return document
 
@@ -130,7 +156,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--print-env",
         action="store_true",
-        help="print HL_* mapping hints derived from account.rate",
+        help="print HL_* mapping hints derived from account.rate (overrides)",
     )
     return parser.parse_args()
 

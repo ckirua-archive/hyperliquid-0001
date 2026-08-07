@@ -14,8 +14,10 @@ available while exposure-increasing work is blocked.
 
 ## Rate-limit pressure
 
-Account `HL_RATE_LIMIT` / policy account ceiling is the hard budget. Per-principal
-quotas are fairness only. Back off strategies before raising account rate.
+Policy `rate.limit` / `rate.burst` (rendered into `HL_RISK_CONFIG_FILE`) feed the
+engine admission token bucket. `HL_RATE_LIMIT` / `HL_BURST` override when set.
+Account risk ceilings remain the hard exposure budget. Per-principal quotas are
+fairness only. Back off strategies before raising account rate.
 
 ## Ambiguous submission
 

@@ -63,6 +63,16 @@ struct AssetLimits {
   friend bool operator==(const AssetLimits&, const AssetLimits&) = default;
 };
 
+// Optional admission rate embedded in the risk document. When present, the
+// runtime applies these values unless HL_RATE_LIMIT / HL_BURST override them.
+struct AdmissionRateLimits {
+  double limit{100.0};
+  double burst{20.0};
+
+  friend bool operator==(const AdmissionRateLimits&,
+                         const AdmissionRateLimits&) = default;
+};
+
 enum class RiskConfigErrorCode {
   invalid_json,
   document_too_large,
@@ -126,6 +136,8 @@ class RiskPolicy final {
   [[nodiscard]] std::span<const PrincipalLimits> principal_overrides() const
       noexcept;
   [[nodiscard]] std::span<const AssetLimits> assets() const noexcept;
+  [[nodiscard]] const std::optional<AdmissionRateLimits>& admission_rate()
+      const noexcept;
 
   // Missing assets are denied: there is deliberately no permissive default.
   [[nodiscard]] const AssetLimits* asset_limits(
@@ -148,7 +160,8 @@ class RiskPolicy final {
              AggregateLimits account_limits,
              AggregateLimits principal_default_limits,
              std::vector<PrincipalLimits> principal_overrides,
-             std::vector<AssetLimits> assets);
+             std::vector<AssetLimits> assets,
+             std::optional<AdmissionRateLimits> admission_rate);
 
   PolicyEpoch epoch_;
   std::string policy_id_;
@@ -165,6 +178,7 @@ class RiskPolicy final {
   AggregateLimits principal_default_limits_;
   std::vector<PrincipalLimits> principal_overrides_;
   std::vector<AssetLimits> assets_;
+  std::optional<AdmissionRateLimits> admission_rate_;
 };
 
 
@@ -191,6 +205,12 @@ using RiskPolicyResult =
 [[nodiscard]] RiskPolicyResult load_and_validate_risk_policy(
     const std::filesystem::path& path,
     const PolicyValidationContext& context, PolicyEpoch epoch);
+
+// Reads only the optional root ``rate`` object. Missing rate is success with
+// nullopt; malformed/invalid rate fails closed. Used by runtime Config load so
+// HL_RATE_* can override policy values before admission controllers start.
+[[nodiscard]] std::expected<std::optional<AdmissionRateLimits>, RiskConfigError>
+peek_admission_rate_limits(std::string_view document);
 
 class RiskPolicyPublisher final {
  public:

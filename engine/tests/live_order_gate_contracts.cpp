@@ -90,6 +90,38 @@ void test_legacy_read_only_identity_cannot_reach_live_handler() {
   assert((responses == std::vector<std::string>{R"({"error":"forbidden"})"}));
 }
 
+void test_principal_without_submit_capability_cannot_write() {
+  // Once principal credentials are configured, identities without
+  // can_submit_orders (including shared-token migration sessions) cannot
+  // reach the private write handler.
+  std::size_t handler_calls = 0U;
+  central::EngineConfig config;
+  config.private_async_handler =
+      [&handler_calls](const central::AuthenticatedConnection&,
+                       std::string_view,
+                       central::EngineConfig::PrivateCompletion) {
+        ++handler_calls;
+      };
+  TestEngine engine(std::move(config));
+
+  const auto principal = central::PrincipalId::parse("mm-core");
+  assert(principal.has_value());
+  const auto now = std::chrono::system_clock::now();
+  central::AuthenticatedConnection read_only{
+      42U, *principal, central::AuthMethod::bearer, "principal-ro", now,
+      now + std::chrono::minutes{5}, false, false};
+  std::vector<std::string> responses;
+  engine.attach(
+      std::move(read_only),
+      [&responses](central::ClientId, std::string_view response) {
+        responses.emplace_back(response);
+      });
+
+  engine.receive(42U, R"({"op":"private","command":{"op":"place_order"}})");
+  assert(handler_calls == 0U);
+  assert((responses == std::vector<std::string>{R"({"error":"forbidden"})"}));
+}
+
 }  // namespace
 
 int main() {
@@ -97,4 +129,5 @@ int main() {
   test_explicit_enable_values_are_opt_in();
   test_non_explicit_values_remain_disabled();
   test_legacy_read_only_identity_cannot_reach_live_handler();
+  test_principal_without_submit_capability_cannot_write();
 }

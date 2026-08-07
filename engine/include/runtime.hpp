@@ -53,6 +53,9 @@ struct Config {
   bool live_orders_enabled{false};
   bool mainnet_live_orders_confirmed{false};
   bool private_egress_enabled{false};
+  // When true, engine may emit unsolicited order/fill push frames after
+  // durable projection commit. Default off; scaffold only until DV push lands.
+  bool push_order_events_enabled{false};
 
   std::string endpoint_host{"api.hyperliquid-testnet.xyz"};
   std::string endpoint_port{"443"};
@@ -73,6 +76,10 @@ struct Config {
   std::chrono::milliseconds reconnect_max_backoff{5000};
   double rate_limit{100.0};
   double rate_burst{20.0};
+  // True when the corresponding HL_RATE_* env var was explicitly set. Policy
+  // rate.limit/burst from HL_RISK_CONFIG_FILE fills unset fields only.
+  bool rate_limit_from_env{false};
+  bool rate_burst_from_env{false};
   std::size_t max_queue_depth{128};
   std::size_t max_request_bytes{64U * 1024U};
   std::size_t max_response_bytes{4096U};

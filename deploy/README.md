@@ -17,6 +17,24 @@ Unified host story for the HIP-3 trading monorepo:
 4. Start `hip3-feed` (independent of engine).
 5. Start strategy processes once feed `/ready` and engine `/ready` are green.
 
+## Proxy → principal binding
+
+Public clients terminate TLS at `central-engine-proxy` (Envoy). The proxy must
+forward a single trusted principal identity to the engine Unix listener:
+
+- Set engine `HL_CLIENT_AUTH_MODE=proxy_mtls` and `HL_TRUSTED_PROXY_UID` to the
+  proxy service UID.
+- Envoy injects exactly one forwarded-principal header that the engine maps to
+  `UpgradeRequest::forwarded_principal` (see `engine/include/client_auth.hpp`).
+- Operator principals listed in the auth config may receive `can_operate`;
+  trading principals receive per-credential `can_submit_orders` from the
+  credential registry (`HL_CLIENT_CREDENTIAL_REGISTRY`).
+- Shared `HL_CLIENT_TOKEN` is migration-only: once the registry is configured,
+  shared-token sessions are `legacy_read_only` and cannot place/cancel live.
+
+Strategies authenticate with a **per-principal** bearer token (`HL_PRINCIPAL_TOKEN`
+or `--engine-token`), never with `HL_AGENT_KEY`.
+
 ## Feed outage
 
 Strategies pause **entries**. Engine continues to accept authenticated **cancels**.

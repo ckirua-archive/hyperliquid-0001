@@ -173,6 +173,11 @@ class EngineClient:
             {"op": "private", "command": {"op": "runtime_info"}}
         ).require_ok()
 
+    def subscribe_order_events(self) -> EngineResponse:
+        """Request order/fill push frames (scaffold; may return unsupported)."""
+        from .events import subscribe_order_events_payload
+
+        return self._request(subscribe_order_events_payload())
 
     def place_order(
         self,

@@ -22,12 +22,11 @@ max_market_age_ms: 1000
 reference_source: oracle
 
 # Account-level Hyperliquid budget (hard ceiling). Admission enforces this
-# across all principals. HL_RATE_LIMIT remains the transport rate budget.
+# across all principals. Policy rate feeds engine admission; HL_RATE_LIMIT /
+# HL_BURST remain optional overrides (not the sole source).
 rate:
-  # Documented mapping to HL_RATE_LIMIT / HL_BURST (env still authoritative
-  # for the token bucket until engine loads rate from policy).
-  account_rate_limit: 20
-  account_burst: 5
+  limit: 20
+  burst: 5
 
 limits:
   global:

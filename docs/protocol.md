@@ -212,6 +212,7 @@ The synchronous SDK exports:
 
 ```python
 from hyperliquid_engine import EngineClient, EngineClientError, EngineResponse, Order
+from hyperliquid_engine import OrderEvent, iter_order_events
 ```
 
 `EngineClient.connect()` authenticates automatically. Public operations are:
@@ -224,3 +225,40 @@ from hyperliquid_engine import EngineClient, EngineClientError, EngineResponse, 
 Every method sends one request and waits for one response. `require_ok()` raises
 `EngineClientError` when the engine returns an unsuccessful object. The SDK is
 synchronous and does not multiplex concurrent requests on one socket.
+
+## Push order / fill events (scaffold)
+
+When `HL_PUSH_ORDER_EVENTS=1` is enabled on the engine (default **off**), the
+authenticated connection may receive unsolicited push frames after durable
+projection commit. Until the full listener is wired, clients should treat this
+as optional and keep request/response place/cancel as the source of truth.
+
+Push frame shape (stable draft):
+
+```json
+{
+  "ok": true,
+  "event": "order",
+  "kind": "fill",
+  "request_id": "strategy-a-request-1",
+  "client_order_id": "strategy-a-order-1",
+  "exchange_order_id": "123456",
+  "state": "partially_filled",
+  "principal_id": "mm-core"
+}
+```
+
+`kind` is one of `accepted`, `open`, `partially_filled`, `filled`, `canceled`,
+`rejected`, `indeterminate`. The Python helper `iter_order_events` consumes
+these frames when present and ignores unrelated messages. Strategies must never
+resend on `indeterminate`.
+
+Subscribe (client-initiated, reserved):
+
+```json
+{"op":"subscribe","channel":"order_events"}
+```
+
+Until the engine advertises the flag in `runtime_info`, subscribe may return
+`{"error":"unsupported"}`. The SDK stub records intent without requiring the
+server push path to be live.

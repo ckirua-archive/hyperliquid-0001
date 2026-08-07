@@ -20,7 +20,7 @@ configuration causes startup to fail with a redacted diagnostic.
 | `HL_NETWORK` | No | `testnet` | Exactly `testnet` or `mainnet`. Selects the first-party REST and WebSocket endpoints. |
 | `HL_ENABLE_LIVE_ORDERS` | No | disabled | Enables live submission only for `1`, `true`, or `yes`, case-insensitively. |
 | `HL_CONFIRM_MAINNET_LIVE_ORDERS` | No | disabled | Additional mainnet live-order gate. Mainnet remains dry-run unless this and `HL_ENABLE_LIVE_ORDERS` are enabled. |
-| `HL_CLIENT_TOKEN` | Operationally required | empty | Shared token used by client `auth` messages. Empty means no client can authenticate. |
+| `HL_CLIENT_TOKEN` | Migration only | empty | Shared token for legacy `auth` messages. When a principal credential registry is configured, shared-token sessions are `legacy_read_only` and **cannot** authorize live writes. Prefer per-principal bearer credentials or proxy mTLS with forwarded principal. |
 
 Dry-run mode still validates and signs place/cancel actions. The response
 contains the signed envelope; treat it as sensitive and do not route it into
@@ -36,11 +36,11 @@ ordinary logs or telemetry.
 | `HL_MAX_RECONNECT_ATTEMPTS` | `3` | `1..1000` |
 | `HL_RECONNECT_INITIAL_BACKOFF_MS` | `100` | Positive, at most one hour. |
 | `HL_RECONNECT_MAX_BACKOFF_MS` | `5000` | At least the initial backoff and at most one hour. |
-| `HL_RATE_LIMIT` | `100` | Finite value in `(0, 1,000,000]`. |
-| `HL_BURST` | `20` | Finite value in `(0, 1,000,000]`. |
+| `HL_RATE_LIMIT` | Policy `rate.limit` else `100` | Finite value in `(0, 1,000,000]`. Overrides policy when set. |
+| `HL_BURST` | Policy `rate.burst` else `20` | Finite value in `(0, 1,000,000]`. Overrides policy when set. |
 | `HL_MAX_QUEUE_DEPTH` | `128` | `1..1,000,000`; also bounds pending upstream work. |
 | `HL_REQUEST_TIMEOUT_MS` | `30000` | Positive, at most 24 hours. |
-| `HL_HEALTH_PORT` | `0` | Loopback health port. `0` requests an ephemeral port; deployment should set a fixed value. |
+| `HL_PUSH_ORDER_EVENTS` | No | disabled | Opt-in scaffold for unsolicited order/fill push frames after durable projection. Default off; request/response remains authoritative. |
 
 Production-like defaults are provided in
 `deploy/engine/central-engine.env.example`. Do not place credentials in that tracked
@@ -119,12 +119,14 @@ python3 scripts/render_engine_policy.py \
 | Policy field | Engine binding |
 |---|---|
 | account + limits + assets | `HL_RISK_CONFIG_FILE` (JSON document) |
-| `rate.account_rate_limit` | Map to `HL_RATE_LIMIT` (env still authoritative for the token bucket) |
-| `rate.account_burst` | Map to `HL_BURST` |
+| `rate.limit` / `rate.burst` | Engine admission token bucket (embedded in risk JSON); fail-closed if present but invalid |
+| `HL_RATE_LIMIT` | Optional override of policy `rate.limit` |
+| `HL_BURST` | Optional override of policy `rate.burst` |
 | principal overrides | Embedded in risk JSON `limits.principal_overrides` |
 
 Invalid policy fails closed at load. Account ceilings remain hard even when the
-sum of principal quotas is higher.
+sum of principal quotas is higher. When policy omits `rate`, engine defaults
+(`100` / `20`) apply unless overridden by `HL_RATE_*`.
 
 ## systemd deployment
 
