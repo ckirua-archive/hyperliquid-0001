@@ -190,13 +190,24 @@ class EngineClient:
             unix_socket=self.unix_socket,
         )
 
-    def connect(self) -> "EngineClient":
-        if self._socket is not None:
+    def connect(self, *, force: bool = False) -> "EngineClient":
+        if force:
+            self.close()
+        elif self._socket is not None:
             return self
         factory = self._factory
         if factory is None:
             factory = self._default_factory
-        self._socket = factory(self.url, timeout=self.timeout)
+        try:
+            self._socket = factory(self.url, timeout=self.timeout)
+        except TimeoutError as exc:
+            self._socket = None
+            raise EngineClientError(
+                f"engine connect timed out after {self.timeout}s"
+            ) from exc
+        except OSError as exc:
+            self._socket = None
+            raise EngineClientError(f"engine connect failed: {exc}") from exc
         try:
             if not self.upgrade_auth:
                 self._request({"op": "auth", "token": self.token}).require_ok()
@@ -205,10 +216,17 @@ class EngineClient:
             raise
         return self
 
+    def reconnect(self) -> "EngineClient":
+        """Close any stale socket and open a fresh connection."""
+        return self.connect(force=True)
+
     def close(self) -> None:
         socket, self._socket = self._socket, None
         if socket is not None:
-            socket.close()
+            try:
+                socket.close()
+            except Exception:
+                pass
 
     def __enter__(self) -> "EngineClient":
         return self.connect()
@@ -294,8 +312,18 @@ class EngineClient:
             self._socket.send(json.dumps(message, separators=(",", ":")))
             raw = self._socket.recv()
             payload = json.loads(raw)
+        except TimeoutError as exc:
+            # Drop the half-open socket so the next call must reconnect.
+            self.close()
+            raise EngineClientError(
+                f"engine request timed out after {self.timeout}s "
+                f"(op={message.get('op')!r}); call reconnect() and retry"
+            ) from exc
         except (OSError, TypeError, ValueError) as exc:
-            raise EngineClientError("invalid engine transport response") from exc
+            self.close()
+            raise EngineClientError(
+                f"invalid engine transport response (op={message.get('op')!r})"
+            ) from exc
         if not isinstance(payload, dict):
             raise EngineClientError("engine response must be a JSON object")
         return EngineResponse(payload)

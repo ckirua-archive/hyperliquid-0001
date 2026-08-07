@@ -92,15 +92,20 @@ class PicowsSocket:
             daemon=True,
         )
         self._thread.start()
-        if not self._ready.wait(self._timeout):
+        try:
+            if not self._ready.wait(self._timeout):
+                raise TimeoutError(
+                    f"picows connect timed out after {self._timeout}s"
+                )
+            if self._connect_error is not None:
+                raise self._connect_error
+            if self._transport is None or self._closed:
+                raise OSError("picows connect failed")
+        except BaseException:
+            # Interrupt / timeout / handshake error must not leave a live thread
+            # holding the unix socket (that looks like a forever-hung notebook).
             self.close()
-            raise TimeoutError(f"picows connect timed out after {self._timeout}s")
-        if self._connect_error is not None:
-            self.close()
-            raise self._connect_error
-        if self._transport is None:
-            self.close()
-            raise OSError("picows connect failed")
+            raise
 
     def _thread_main(self) -> None:
         asyncio.set_event_loop(self._loop)
@@ -139,12 +144,24 @@ class PicowsSocket:
             self._url,
             **kwargs,
         )
+        if self._closed:
+            try:
+                transport.disconnect()
+            finally:
+                self._ready.set()
+            return
         # ws_connect returns after handshake; listener also marks ready.
         self._transport = transport
         self._ready.set()
         await transport.wait_disconnected()
 
     def _on_connected(self, transport: WSTransport) -> None:
+        if self._closed:
+            try:
+                transport.disconnect()
+            finally:
+                self._ready.set()
+            return
         self._transport = transport
         self._ready.set()
 
@@ -155,6 +172,8 @@ class PicowsSocket:
     def send(self, payload: str) -> None:
         if self._closed or self._transport is None:
             raise OSError("not connected")
+        if self._loop.is_closed():
+            raise OSError("connection closed")
         data = payload.encode("utf-8")
         error: list[BaseException] = []
         done = threading.Event()
@@ -168,9 +187,14 @@ class PicowsSocket:
             finally:
                 done.set()
 
-        self._loop.call_soon_threadsafe(_send)
+        try:
+            self._loop.call_soon_threadsafe(_send)
+        except RuntimeError as exc:
+            raise OSError("connection closed") from exc
         if not done.wait(self._timeout):
-            raise TimeoutError("picows send timed out")
+            raise TimeoutError(
+                f"picows send timed out after {self._timeout}s"
+            )
         if error:
             raise error[0]
 
@@ -180,7 +204,9 @@ class PicowsSocket:
         try:
             item = self._incoming.get(timeout=self._timeout)
         except queue.Empty as exc:
-            raise TimeoutError("picows recv timed out") from exc
+            raise TimeoutError(
+                f"picows recv timed out after {self._timeout}s"
+            ) from exc
         if item is None:
             raise OSError("connection closed")
         return item
@@ -190,6 +216,8 @@ class PicowsSocket:
             if self._closed:
                 return
             self._closed = True
+        # Always wake a blocked recv, even if disconnect below stalls.
+        self._incoming.put(None)
         transport = self._transport
         if transport is not None and not self._loop.is_closed():
             done = threading.Event()
@@ -199,13 +227,14 @@ class PicowsSocket:
                     if not transport.is_close_frame_sent:
                         transport.send_close(WSCloseCode.OK)
                     transport.disconnect()
+                except Exception:
+                    pass
                 finally:
                     done.set()
 
             try:
                 self._loop.call_soon_threadsafe(_close)
-                done.wait(min(self._timeout, 5.0))
+                done.wait(min(self._timeout, 2.0))
             except RuntimeError:
                 pass
-        self._incoming.put(None)
-        self._thread.join(timeout=min(self._timeout, 5.0))
+        self._thread.join(timeout=min(self._timeout, 2.0))
