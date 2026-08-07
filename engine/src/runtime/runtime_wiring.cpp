@@ -1429,12 +1429,57 @@ build_canonical_runtime_dependencies(boost::asio::io_context& io,
   }
   auto resources = std::make_shared<ConcreteRuntimeResources>(io);
   resources->private_submit = std::make_shared<RuntimePrivateSubmit>();
+  std::weak_ptr<ConcreteRuntimeResources> weak_resources = resources;
   resources->lifecycle = std::make_unique<central::StartupCoordinator>(
       config.user, 1U, resources->clock, resources->retry_scheduler,
       resources->jitter,
-      central::LifecycleTiming{.drain_grace = config.drain_grace});
+      central::LifecycleTiming{.drain_grace = config.drain_grace},
+      [weak_resources](central::RetryTarget target,
+                       std::uint64_t lifecycle_generation,
+                       std::uint64_t dependency_generation) {
+        if (target != central::RetryTarget::snapshot_refresh) return;
+        auto resources = weak_resources.lock();
+        if (!resources || !resources->lifecycle || !resources->health) return;
+        // Extend reconciliation freshness on the timer without blocking the
+        // asio thread on HTTP. evaluate_risk already refreshes snapshots for
+        // live places; a synchronous refresh here wedged cancels/WS I/O.
+        const auto guards = resources->lifecycle->snapshot().guards;
+        if (!resources->lease_grant || guards.snapshot_generation == 0U ||
+            guards.transport_generation == 0U) {
+          (void)resources->lifecycle->on_event(
+              {.kind = central::DependencyEvent::Kind::snapshot_failed,
+               .lifecycle_generation = lifecycle_generation,
+               .dependency_generation = dependency_generation,
+               .snapshot_generation = dependency_generation,
+               .reason = central::ReadinessReason::reconciliation_stale});
+          return;
+        }
+        const auto next_snapshot = guards.snapshot_generation + 1U;
+        if (next_snapshot == 0U) {
+          (void)resources->lifecycle->on_event(
+              {.kind = central::DependencyEvent::Kind::coordinator_failed,
+               .lifecycle_generation = lifecycle_generation,
+               .dependency_generation = dependency_generation,
+               .reason = central::ReadinessReason::internal_failure});
+          return;
+        }
+        (void)resources->lifecycle->on_event(
+            {.kind = central::DependencyEvent::Kind::snapshot_committed,
+             .lifecycle_generation = lifecycle_generation,
+             .dependency_generation = next_snapshot,
+             .fence_token = resources->lease_grant->token,
+             .transport_generation = guards.transport_generation,
+             .snapshot_generation = next_snapshot});
+      });
   resources->health = std::make_unique<central::HealthState>(
       resources->lifecycle->immutable_snapshot());
+  resources->lifecycle->set_publication_observer(
+      [weak_resources](
+          std::shared_ptr<const central::LifecycleSnapshot> snapshot) {
+        auto resources = weak_resources.lock();
+        if (!resources || !resources->health || !snapshot) return;
+        (void)resources->health->publish_lifecycle_snapshot(std::move(snapshot));
+      });
   resources->health_http = std::make_unique<central::HealthHttpServer>(
       io,
       central::HealthHttpConfig{
@@ -1469,7 +1514,6 @@ build_canonical_runtime_dependencies(boost::asio::io_context& io,
   auto engine = make_engine_admission_config(config);
   engine.metrics = &resources->metrics;
   engine.backpressure = resources->backpressure;
-  std::weak_ptr<ConcreteRuntimeResources> weak_resources = resources;
   engine.sync_private_handler =
       [config, weak_resources](
           const central::AuthenticatedConnection&,
@@ -1518,16 +1562,62 @@ build_canonical_runtime_dependencies(boost::asio::io_context& io,
           std::string_view request,
           central::EngineConfig::PrivateCompletion completion) {
         auto resources = weak_resources.lock();
-        if (!resources) return;
-        auto parsed = parse_private_order(config, authenticated, request);
-        if (!parsed || !*resources->private_submit) return;
-        (*resources->private_submit)(
-            std::move(*parsed),
-            [completion = std::move(completion)](
+        if (!resources) {
+          return;
+        }
+        auto finish =
+            [completion = std::move(completion),
+             principal = authenticated.principal_id](
                 PrivateOrderCompletion result) mutable {
-              if (result.outcome && completion)
+              if (!completion) return;
+              if (result.outcome) {
                 completion(std::move(*result.outcome));
-            });
+                return;
+              }
+              // Always answer the client. Dropping completion here used to
+              // hang notebook cancel/place when submit was busy or reserve
+              // failed without a durable outcome payload.
+              const auto reason =
+                  result.failure == PrivateOrderFailure::idempotency_conflict
+                      ? OutcomeReason::ownership_conflict
+                  : result.failure == PrivateOrderFailure::risk_rejected
+                      ? OutcomeReason::risk_rejected
+                  : result.failure == PrivateOrderFailure::dependency_stale
+                      ? OutcomeReason::gateway_shutdown
+                      : OutcomeReason::internal_error;
+              auto rejected = ingress_rejection(principal, "", "", reason);
+              if (reason == OutcomeReason::gateway_shutdown) {
+                rejected.failure_category = OutcomeFailureCategory::shutdown;
+              } else if (reason == OutcomeReason::risk_rejected) {
+                rejected.failure_category = OutcomeFailureCategory::risk;
+              } else if (reason == OutcomeReason::ownership_conflict) {
+                rejected.failure_category = OutcomeFailureCategory::reservation;
+              }
+              PersistedOrderOutcome synthetic{std::move(rejected), 1, {}};
+              synthetic.response_json = serialize_client_outcome(synthetic);
+              completion(std::move(synthetic));
+            };
+        auto parsed = parse_private_order(config, authenticated, request);
+        if (!parsed) {
+          finish({.failure = PrivateOrderFailure::unauthorized,
+                  .outcome = std::nullopt,
+                  .close_connection = true,
+                  .durable_classification = false});
+          return;
+        }
+        if (!*resources->private_submit) {
+          finish({.failure = PrivateOrderFailure::dependency_stale,
+                  .outcome = std::nullopt,
+                  .close_connection = true,
+                  .durable_classification = false});
+          return;
+        }
+        if (!(*resources->private_submit)(std::move(*parsed), finish)) {
+          finish({.failure = PrivateOrderFailure::dependency_stale,
+                  .outcome = std::nullopt,
+                  .close_connection = false,
+                  .durable_classification = false});
+        }
       };
   central::ClientAuthConfig authentication;
   authentication.mode =

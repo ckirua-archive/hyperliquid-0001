@@ -235,6 +235,7 @@ struct StartupCoordinator::Impl {
   JitterSource& jitter;
   LifecycleTiming timing;
   RetryObserver retry_observer;
+  PublicationObserver publication_observer;
   mutable std::mutex mutex;
   LifecycleState state{LifecycleState::validating_configuration};
   LifecycleGuards guards;
@@ -390,6 +391,12 @@ struct StartupCoordinator::Impl {
                                        : next->reasons.front());
     }
     published = std::move(next);
+    if (publication_observer) {
+      try {
+        publication_observer(published);
+      } catch (...) {
+      }
+    }
   }
 
   void cancel_timer(std::optional<ScheduledTaskId>& timer) noexcept {
@@ -801,6 +808,30 @@ struct StartupCoordinator::Impl {
           return EventDisposition::ignored_stale;
         }
         break;
+      case Kind::snapshot_expired:
+        // Must run before admission revoke. A stale expiry used to revoke the
+        // write gate and then return ignored_stale without publish_locked,
+        // leaving /ready green while every place failed with gateway_shutdown.
+        if (!event.snapshot_generation ||
+            *event.snapshot_generation != guards.snapshot_generation ||
+            !event.transport_generation ||
+            *event.transport_generation != guards.transport_generation) {
+          return EventDisposition::ignored_stale;
+        }
+        break;
+      case Kind::writer_lease_lost:
+        if (event.dependency_generation != lease_generation) {
+          return EventDisposition::ignored_stale;
+        }
+        break;
+      case Kind::upstream_disconnected: {
+        const auto generation =
+            event.transport_generation.value_or(event.dependency_generation);
+        if (generation != guards.transport_generation) {
+          return EventDisposition::ignored_stale;
+        }
+        break;
+      }
       default:
         break;
     }
@@ -986,9 +1017,6 @@ struct StartupCoordinator::Impl {
         advance_after_success_locked();
         break;
       case Kind::writer_lease_lost:
-        if (event.dependency_generation != lease_generation) {
-          return EventDisposition::ignored_stale;
-        }
         guards.writer_lease_held = false;
         guards.fence_current = false;
         guards.private_egress_enabled = false;
@@ -1027,11 +1055,6 @@ struct StartupCoordinator::Impl {
         break;
       }
       case Kind::upstream_disconnected: {
-        const auto generation =
-            event.transport_generation.value_or(event.dependency_generation);
-        if (generation != guards.transport_generation) {
-          return EventDisposition::ignored_stale;
-        }
         guards.upstream_info_healthy = false;
         guards.upstream_submission_healthy = false;
         guards.recovery_scan_complete = false;
@@ -1116,12 +1139,6 @@ struct StartupCoordinator::Impl {
         }
         break;
       case Kind::snapshot_expired:
-        if (!event.snapshot_generation ||
-            *event.snapshot_generation != guards.snapshot_generation ||
-            !event.transport_generation ||
-            *event.transport_generation != guards.transport_generation) {
-          return EventDisposition::ignored_stale;
-        }
         guards.reconciliation_fresh = false;
         guards.initial_checkpoint_committed = false;
         degrade_locked(reason_or(ReadinessReason::reconciliation_stale));
@@ -1279,6 +1296,12 @@ void StartupCoordinator::begin_drain(
   std::lock_guard lock(impl_->mutex);
   impl_->begin_drain_locked(deadline);
   impl_->publish_locked();
+}
+
+void StartupCoordinator::set_publication_observer(
+    PublicationObserver observer) {
+  std::lock_guard lock(impl_->mutex);
+  impl_->publication_observer = std::move(observer);
 }
 
 LifecycleSnapshot StartupCoordinator::snapshot() const {

@@ -284,6 +284,8 @@ struct RetryStatus {
 using RetryObserver = std::function<void(
     RetryTarget, std::uint64_t lifecycle_generation,
     std::uint64_t dependency_generation)>;
+using PublicationObserver =
+    std::function<void(std::shared_ptr<const LifecycleSnapshot>)>;
 
 class StartupCoordinator final {
  public:
@@ -299,6 +301,7 @@ class StartupCoordinator final {
   void start();
   [[nodiscard]] EventDisposition on_event(const DependencyEvent& event);
   void begin_drain(std::chrono::steady_clock::time_point deadline);
+  void set_publication_observer(PublicationObserver observer);
 
   [[nodiscard]] LifecycleSnapshot snapshot() const;
   [[nodiscard]] std::shared_ptr<const LifecycleSnapshot> immutable_snapshot()

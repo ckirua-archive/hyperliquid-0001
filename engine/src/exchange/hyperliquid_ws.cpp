@@ -1582,9 +1582,10 @@ struct HyperliquidWebSocketGateway::Impl {
         tombstone->second.response_hash != hash) {
       if (!tombstone->second.conflict_reported) {
         tombstone->second.conflict_reported = true;
-        if (lifecycle_gate != nullptr) {
-          lifecycle_gate->revoke(central::ReadinessReason::reconciliation_stale);
-        }
+        // Do not revoke the write gate here. A raw gate revoke desyncs from
+        // StartupCoordinator (/ready stays serving while places fail with
+        // gateway_shutdown). Conflicting late bodies are surfaced through the
+        // reconciliation observer when wired.
         if (tombstone->second.context && config.reconciliation_observer) {
           SubmissionContext context = *tombstone->second.context;
           context.phase = tombstone->second.phase;

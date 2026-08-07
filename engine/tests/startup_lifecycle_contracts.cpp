@@ -628,6 +628,35 @@ void test_refresh_failure_uses_freshness_deadline_without_sleeps() {
   assert(!fixture.coordinator.write_gate().validate(*permit));
 }
 
+void test_stale_snapshot_expiry_does_not_wedge_write_gate() {
+  Fixture fixture;
+  reach_serving(fixture);
+  const auto permit = fixture.coordinator.write_gate().try_acquire();
+  assert(permit.has_value());
+  assert(fixture.coordinator.write_gate().is_open());
+
+  auto refreshed = fixture.event(DependencyEvent::Kind::snapshot_committed, 2U);
+  refreshed.snapshot_generation = 2U;
+  fixture.apply(refreshed);
+  assert(fixture.coordinator.snapshot().ready);
+  assert(fixture.coordinator.write_gate().is_open());
+
+  // Expiry for the superseded snapshot generation must be ignored without
+  // permanently closing admission while readiness still reports serving.
+  auto stale_expiry = fixture.event(DependencyEvent::Kind::snapshot_expired, 1U);
+  stale_expiry.snapshot_generation = 1U;
+  stale_expiry.transport_generation = 1U;
+  stale_expiry.reason = ReadinessReason::reconciliation_stale;
+  assert(fixture.coordinator.on_event(stale_expiry) ==
+         EventDisposition::ignored_stale);
+  assert(fixture.coordinator.snapshot().ready);
+  assert(fixture.coordinator.snapshot().state == LifecycleState::serving);
+  assert(fixture.coordinator.write_gate().is_open());
+  const auto fresh_permit = fixture.coordinator.write_gate().try_acquire();
+  assert(fresh_permit.has_value());
+  assert(fixture.coordinator.write_gate().validate(*fresh_permit));
+}
+
 void test_drain_order_deadline_and_terminal_states() {
   Fixture fixture;
   reach_serving(fixture);
@@ -704,6 +733,7 @@ int main() {
   test_scheduler_failures_never_escape_and_fail_closed();
   test_freshness_scheduler_failures_revoke_before_failure_publication();
   test_refresh_failure_uses_freshness_deadline_without_sleeps();
+  test_stale_snapshot_expiry_does_not_wedge_write_gate();
   test_drain_order_deadline_and_terminal_states();
   test_drain_is_terminal_from_every_active_phase();
 }
