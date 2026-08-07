@@ -31,8 +31,6 @@ import sys
 import time
 from typing import Any
 
-import websocket
-
 try:
     from hyperliquid_engine import EngineClient, Order
 except ImportError:
@@ -70,12 +68,6 @@ def _free_local_port() -> int:
         probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         probe.bind(("127.0.0.1", 0))
         return int(probe.getsockname()[1])
-
-
-def _local_connection(url: str, **options: Any) -> Any:
-    options["http_proxy_host"] = None
-    options["http_proxy_port"] = None
-    return websocket.create_connection(url, **options)
 
 
 def _wait_until_listening(
@@ -124,7 +116,6 @@ def _rehearse(url: str, token: str, timeout: float) -> None:
         url=url,
         token=token,
         timeout=timeout,
-        websocket_factory=_local_connection,
     ) as client:
         ping = client.ping()
         _require(ping.payload.get("ok") is True, "engine ping was not accepted")

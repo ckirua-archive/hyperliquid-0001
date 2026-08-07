@@ -6,7 +6,7 @@ Prerequisites:
 * Run from the repository root.
 * An already-built, executable central-engine must exist at
   engine/build-cxx26/central-engine (or be supplied with --engine).
-* Install the Python package and its websocket-client dependency in the
+* Install the Python package and its picows dependency in the
   active environment: python -m pip install -e ./sdk/python
 * Loopback TCP connections and an ephemeral local port must be available.
 

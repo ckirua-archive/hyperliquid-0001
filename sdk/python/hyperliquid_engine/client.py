@@ -5,7 +5,6 @@ from decimal import Decimal, InvalidOperation
 import json
 import os
 import secrets
-import socket as socketlib
 from typing import Any, Callable, Mapping, Protocol
 from urllib.parse import urlsplit
 
@@ -167,23 +166,17 @@ class EngineClient:
 
     def _default_factory(self, url: str, timeout: float | None = None) -> _Socket:
         try:
-            from websocket import create_connection
+            from ._ws import PicowsSocket
         except ImportError as exc:  # pragma: no cover - dependency packaging guard
             raise EngineClientError(
-                "websocket-client is required; install the package dependencies"
+                "picows is required; install the package dependencies"
             ) from exc
-        headers = [f"Authorization: Bearer {self.token}"]
-        options: dict[str, Any] = {
-            "header": headers,
-            "timeout": timeout,
-            "suppress_origin": True,
-        }
-        if self.unix_socket is not None:
-            linked = socketlib.socket(socketlib.AF_UNIX, socketlib.SOCK_STREAM)
-            linked.settimeout(timeout)
-            linked.connect(self.unix_socket)
-            options["socket"] = linked
-        return create_connection(url, **options)
+        return PicowsSocket(
+            url,
+            timeout=timeout if timeout is not None else self.timeout,
+            headers={"Authorization": f"Bearer {self.token}"},
+            unix_socket=self.unix_socket,
+        )
 
     def connect(self) -> "EngineClient":
         if self._socket is not None:
