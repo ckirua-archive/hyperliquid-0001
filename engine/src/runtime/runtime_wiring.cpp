@@ -797,8 +797,13 @@ struct SerializedPrivateOrderOrchestrator::State final
   void fail_before_arm(const std::shared_ptr<Work>& work,
                        PrivateOrderFailure failure,
                        OutcomeFailureCategory category, OutcomeReason reason) {
+    // Non-retryable so the durable store releases the risk reservation. A
+    // retryable_pre_submit leave-behind keeps reserved exposure and the next
+    // place fails with risk_asset_exposure_limit / risk_rejected.
+    // durable_sequence=0 also makes serialize_client_outcome emit a canned
+    // internal_error, masking the real category/reason below.
     const auto outcome = rejection(work->order.submission_context, category,
-                                   reason, true);
+                                   reason, false);
     StoreResult<MutationResult> result = std::unexpected(
         StoreError{StoreErrorCode::unavailable, TransactionBoundary::risk});
     try {
@@ -815,9 +820,10 @@ struct SerializedPrivateOrderOrchestrator::State final
     } else if (result->current.outcome) {
       persisted(work, *result->current.outcome, failure);
     } else {
-      // Store may leave retryable_pre_submit without a durable outcome. Still
-      // answer the client so callers do not hang on the websocket.
-      PersistedOrderOutcome synthetic{outcome, 0, {}};
+      // Defensive: store should persist a durable outcome for non-retryable
+      // rejections. If it does not, still answer without durable_sequence 0
+      // (that path serializes as a canned internal_error).
+      PersistedOrderOutcome synthetic{outcome, 1, {}};
       synthetic.response_json = serialize_client_outcome(synthetic);
       complete(work, {.failure = failure,
                       .outcome = std::move(synthetic),

@@ -2477,8 +2477,6 @@ class SqliteOrderStore final : public DurableOrderStore,
     if (meta.code() != SQLITE_OK || meta.step() != SQLITE_ROW ||
         static_cast<risk::Revision>(
             sqlite3_column_int64(meta.get(), 0)) != cas_ledger) {
-      std::cerr << "risk-reserve deny meta_cas cas_ledger=" << cas_ledger
-                << '\n';
       return std::unexpected(risk::RiskStateTransactionError{
           risk::ReservationError::state_conflict,
           StoreError{StoreErrorCode::stale_fence,
@@ -2500,14 +2498,12 @@ class SqliteOrderStore final : public DurableOrderStore,
             sqlite3_column_int64(request.get(), 1)) !=
             current_fence_.fence_counter ||
         text_column(request.get(), 2) != "reserved") {
-      std::cerr << "risk-reserve deny request_status\n";
       return std::unexpected(risk::RiskStateTransactionError{
           risk::ReservationError::state_conflict,
           StoreError{StoreErrorCode::stale_fence,
                      TransactionBoundary::risk}});
     }
     if (auto recorded = append_risk_audit_locked(audited); !recorded) {
-      std::cerr << "risk-reserve deny audit_append\n";
       return std::unexpected(risk::RiskStateTransactionError{
           recorded.error() == risk::AuditError::unavailable
               ? risk::ReservationError::audit_unavailable
@@ -2530,11 +2526,10 @@ class SqliteOrderStore final : public DurableOrderStore,
     if (code == SQLITE_OK) code = insert.bind_i64(6, now_ms());
     if (code == SQLITE_OK) code = insert.bind_i64(7, now_ms());
     if (code != SQLITE_OK || insert.step() != SQLITE_DONE) {
-      std::cerr << "risk-reserve deny insert_reservation sql="
-                << sqlite3_errcode(database_) << '\n';
       return std::unexpected(risk_transaction_sql_error(
           sqlite3_errcode(database_), TransactionBoundary::risk));
     }
+    for (const auto& delta : deltas) {
       Statement insert_delta{database_,
           "INSERT INTO risk_reservation_deltas(reservation_id,asset,"
           "worst_case_sign,worst_case_magnitude,"

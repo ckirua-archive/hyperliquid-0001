@@ -108,6 +108,7 @@ limits:
     max_reserved_reference_notional: "12"
     max_gross_reference_exposure: "12"
 assets:
+  # BTC (asset 0): sized for the ~$10 notebook/canary limit buy (~10% below mid).
   "0":
     max_order_size: "0.001"
     max_order_notional: "12"

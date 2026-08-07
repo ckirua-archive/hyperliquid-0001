@@ -1,6 +1,5 @@
 {
   "cancel": {
-    "error": null,
     "ok": true,
     "outcome": "canceled"
   },
@@ -11,16 +10,20 @@
   },
   "place": {
     "error": null,
-    "exchange_order_id": 512338282890,
+    "exchange_order_id": "512365776896",
+    "failure_category": null,
+    "failure_reason": null,
     "ok": true,
-    "outcome": "open"
+    "outcome": "open",
+    "risk_code": null,
+    "source": "exchange_response"
   },
   "plan": {
     "asset": 0,
     "coin": "BTC",
-    "mid": "65029.5",
-    "notional": "10.53468",
-    "price": "58526",
+    "mid": "64941.5",
+    "notional": "10.52046",
+    "price": "58447",
     "side": "buy",
     "size": "0.00018"
   },

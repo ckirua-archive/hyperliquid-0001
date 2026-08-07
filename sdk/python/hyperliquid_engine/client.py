@@ -62,6 +62,18 @@ class EngineResponse:
     def require_ok(self) -> "EngineResponse":
         if not self.ok:
             error = self.payload.get("error", "engine rejected request")
+            failure = self.payload.get("failure")
+            if isinstance(failure, dict):
+                category = failure.get("category")
+                reason = failure.get("reason")
+                detail = failure.get("risk_code") or failure.get("code")
+                parts = [str(error)]
+                if category or reason:
+                    parts.append(
+                        f"{category or '?'}/{reason or '?'}"
+                        + (f"/{detail}" if detail else "")
+                    )
+                raise EngineClientError(" ".join(parts))
             raise EngineClientError(str(error))
         return self
 
