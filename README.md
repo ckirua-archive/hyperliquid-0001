@@ -43,11 +43,12 @@ ctest --test-dir engine/build-cxx26 --output-on-failure
 python3 -m pip install -e ./sdk/python
 ```
 
-### HIP-3 feed (Rust)
+### HIP-3 feed (C++, CMake)
 
 ```bash
-cargo build --manifest-path feeds/hip3/Cargo.toml
-cargo test --manifest-path feeds/hip3/Cargo.toml
+cmake -S feeds/hip3 -B feeds/hip3/build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build feeds/hip3/build --parallel
+ctest --test-dir feeds/hip3/build --output-on-failure
 ```
 
 ## Safe local rehearsal

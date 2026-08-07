@@ -9,6 +9,7 @@ Type=simple
 User=hip3-feed
 Group=hip3-feed
 EnvironmentFile=-/etc/hip3-feed.env
+# Install the CMake-built binary from feeds/hip3/build/hip3-feed
 ExecStart=/usr/local/bin/hip3-feed
 Restart=on-failure
 RestartSec=2

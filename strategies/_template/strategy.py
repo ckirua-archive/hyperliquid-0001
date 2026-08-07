@@ -3,6 +3,7 @@
 Dry-run / rehearsal oriented. Does not place live orders unless the engine is
 configured for live writes (operators only — never from this process's env).
 
+Market data: connect to the in-repo C++ `hip3-feed` (JSON-lines TCP + /ready).
 Authenticate with a per-principal engine token (`HL_PRINCIPAL_TOKEN` preferred;
 `HL_CLIENT_TOKEN` is a shared migration fallback and must not be used for live
 writes once principal credentials are configured).

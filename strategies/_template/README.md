@@ -4,7 +4,9 @@ Canonical skeleton for a HIP-3 strategy process.
 
 ## Rules
 
-1. Connect to `feeds/hip3` for public market data.
+1. Connect to `feeds/hip3` (`hip3-feed` C++ binary) for public market data
+   (JSON-lines TCP + `/ready` health). Build with
+   `cmake -S feeds/hip3 -B feeds/hip3/build && cmake --build feeds/hip3/build`.
 2. Connect to `central-engine` via `sdk/python` for all orders.
 3. Namespace every `request_id` / `client_order_id` as `{principal}-{ulid}`.
 4. Treat `indeterminate` as unresolved — never resend the same intent.

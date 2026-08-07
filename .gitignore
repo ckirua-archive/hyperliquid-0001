@@ -10,7 +10,8 @@ CMakeFiles/
 __pycache__/
 /build-release/
 *.py[cod]
-/feeds/hip3/target/
+/feeds/hip3/build/
+/feeds/hip3/build-*/
 /sdk/python/*.egg-info/
 /sdk/python/dist/
 /sdk/python/build/

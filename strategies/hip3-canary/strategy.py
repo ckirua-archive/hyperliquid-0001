@@ -1,5 +1,8 @@
 """HIP-3 hip3-canary strategy: feed + engine SDK, namespaced IDs, no agent keys.
 
+Consumes in-repo C++ `hip3-feed` for public MD; submits intents via engine SDK.
+"""
+
 Dry-run / rehearsal oriented. Does not place live orders unless the engine is
 configured for live writes (operators only — never from this process's env).
 

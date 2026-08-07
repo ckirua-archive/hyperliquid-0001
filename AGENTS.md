@@ -15,7 +15,7 @@
 |---|---|---|
 | `engine/` | Gateway, risk, durability, signing | Strategy logic, public MD fanout |
 | `sdk/python/` | Client helpers and advisory caps | Authoritative risk or keys |
-| `feeds/hip3/` | Public MD only | Orders, keys, account state writes |
+| `feeds/hip3/` | Public MD only (C++ `hip3-feed`) | Orders, keys, account state writes; do not pull in external feed repos (e.g. feed-rs) |
 | `strategies/*` | Signal → intent | Agent keys, bypassing engine |
 | `policy/` | Account + principal ceilings | Hot-path strategy code |
 | `deploy/` | Units, proxy, firewall, monitoring | Source invariants |
