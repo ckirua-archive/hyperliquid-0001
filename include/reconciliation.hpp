@@ -46,8 +46,18 @@ struct OpenOrderSnapshotError {
   std::string message;
 };
 
-using OpenOrderSnapshotRecord = OpenOrderRecord;
-using OpenOrderSnapshot = std::vector<OpenOrderRecord>;
+struct OpenOrderSnapshotRecord {
+  std::string account;
+  std::string client_order_id;
+  OrderStatus status{OrderStatus::open};
+  std::string exchange_order_id;
+  long double quantity{0.0L};
+  long double filled_quantity{0.0L};
+  long double remaining_quantity{0.0L};
+  std::uint64_t sequence{0};
+};
+
+using OpenOrderSnapshot = std::vector<OpenOrderSnapshotRecord>;
 using OpenOrderSnapshotParseResult =
     std::expected<OpenOrderSnapshot, OpenOrderSnapshotError>;
 using OpenOrdersSnapshotResult = OpenOrderSnapshotParseResult;
@@ -89,8 +99,8 @@ struct OrderEvidence {
 };
 
 // Exact decimal facts captured with an authoritative open-order snapshot.
-// Legacy OpenOrderRecord quantities are binary projections and must never be
-// promoted into canonical reconciliation evidence.
+// Binary snapshot quantities below are used only for the legacy state-model
+// projection; canonical reconciliation evidence always uses exact decimals.
 struct OpenOrderQuantityFact {
   ClientOrderId client_order_id;
   ExchangeOrderId exchange_order_id;
@@ -105,7 +115,7 @@ struct SnapshotBundle {
   std::uint64_t transport_generation;
   std::optional<std::uint64_t> exchange_watermark;
   std::chrono::steady_clock::time_point fetched_at;
-  std::vector<OpenOrderRecord> open_orders;
+  std::vector<OpenOrderSnapshotRecord> open_orders;
   std::vector<OrderEvidence> order_evidence;
   AccountStateSnapshot account_state;
   SnapshotQueryCoverage open_orders_coverage;

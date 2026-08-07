@@ -318,7 +318,10 @@ void append_named_string(std::string& output, std::string_view name,
 
 [[nodiscard]] bool validate_normalized(
     const hyperliquid::NormalizedOrderOutcome& normalized) {
-  if (!valid_identifier(normalized.correlation.request_id) ||
+  if (normalized.correlation.transport_id == 0U ||
+      (normalized.exchange_sequence.has_value() &&
+       *normalized.exchange_sequence == 0U) ||
+      !valid_identifier(normalized.correlation.request_id) ||
       !valid_identifier(normalized.correlation.client_order_id) ||
       (normalized.correlation.exchange_order_id.has_value() &&
        !valid_identifier(*normalized.correlation.exchange_order_id))) {
@@ -340,15 +343,8 @@ void append_named_string(std::string& output, std::string_view name,
 
 std::string serialize_client_outcome(
     const hyperliquid::PersistedOrderOutcome& persisted) {
-  if (!persisted.response_json.empty()) {
-    if (persisted.response_json.size() > kResponseMaximum) {
-      throw std::length_error("persisted client response exceeds bound");
-    }
-    return persisted.response_json;
-  }
-
   const auto& normalized = persisted.normalized;
-  if (!validate_normalized(normalized)) {
+  if (persisted.durable_sequence == 0U || !validate_normalized(normalized)) {
     return std::string{kInternalErrorResponse};
   }
   const bool successful = is_success(normalized.outcome);
@@ -424,6 +420,16 @@ std::string serialize_client_outcome(
 
   if (output.size() > kResponseMaximum) {
     throw std::length_error("serialized client response exceeds bound");
+  }
+
+  if (!persisted.response_json.empty()) {
+    if (persisted.response_json.size() > kResponseMaximum) {
+      throw std::length_error("persisted client response exceeds bound");
+    }
+    if (persisted.response_json != output) {
+      return std::string{kInternalErrorResponse};
+    }
+    return persisted.response_json;
   }
   return output;
 }

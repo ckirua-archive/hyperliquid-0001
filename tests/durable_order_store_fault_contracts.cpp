@@ -1,6 +1,7 @@
 #include "account_lease.hpp"
 #include "audit.hpp"
 #include "durable_order_store.hpp"
+#include "sqlite_order_store.hpp"
 #include <sqlite3.h>
 
 #include <cassert>
@@ -15,30 +16,6 @@
 #include <unistd.h>
 
 namespace hp = hyperliquid;
-namespace hyperliquid::persistence {
-enum class SqliteStoreFailpoint : std::uint8_t {
-  none, open_after_ledger_fsync, migration_before_commit,
-  reserve_before_commit, risk_before_commit, arm_before_commit,
-  outcome_before_commit, recovery_claim_before_commit,
-  recovery_commit_before_commit, epoch_before_commit,
-  audit_before_commit, lease_before_commit,
-};
-struct SqliteOrderStoreConfig {
-  std::string database_path;
-  std::string epoch_ledger_path;
-  AccountBinding account;
-  std::function<std::int64_t()> wall_clock;
-};
-struct SqlitePersistence {
-  std::shared_ptr<DurableOrderStore> order_store;
-  std::shared_ptr<DurableEpochLedger> epoch_ledger;
-  std::shared_ptr<runtime::AccountLeaseDurability> lease_durability;
-  std::shared_ptr<runtime::DurableAuditSink> audit_sink;
-};
-void set_sqlite_order_store_failpoint(SqliteStoreFailpoint, StoreErrorCode) noexcept;
-void clear_sqlite_order_store_failpoint() noexcept;
-StoreResult<SqlitePersistence> open_sqlite_order_store(SqliteOrderStoreConfig);
-}
 
 namespace {
 hp::Sha256Digest digest(unsigned char seed) {

@@ -45,25 +45,50 @@ void test_runtime_nonce_and_config() {
   Environment user("HL_USER");
   Environment address("HL_AGENT_ADDRESS");
   Environment network("HL_NETWORK");
-  Environment key("HL_AGENT_KEY");
+  Environment secret("HL_SIGNER_SECRET_REF");
+  Environment database("HL_DURABLE_DB_PATH");
+  Environment ledger("HL_EPOCH_LEDGER_PATH");
+  Environment risk("HL_RISK_CONFIG_FILE");
+  Environment proxy_uid("HL_TRUSTED_PROXY_UID");
+  Environment inline_key("HL_AGENT_KEY");
 
   user.set("0x1111111111111111111111111111111111111111");
   address.set("0x2222222222222222222222222222222222222222");
   network.unset();
-  key.unset();
-  const ConfigResult missing_key = load_config();
-  assert(!missing_key.has_value());
-  assert(missing_key.error().code == ConfigErrorCode::missing_agent_key);
-  assert(missing_key.error().message.find("HL_AGENT_KEY") != std::string::npos);
-  assert(missing_key.error().message.find("0x") == std::string::npos);
+  secret.unset();
+  database.set("/tmp/hyperliquid-production-contract/orders.sqlite");
+  ledger.set("/tmp/hyperliquid-production-contract/epoch.ledger");
+  risk.set("/tmp/hyperliquid-production-contract/risk.json");
+  proxy_uid.set("1000");
+  inline_key.unset();
+  const ConfigResult missing_secret = load_config();
+  assert(!missing_secret.has_value());
+  assert(missing_secret.error().code ==
+         ConfigErrorCode::missing_signer_secret);
+  assert(missing_secret.error().message.find("HL_SIGNER_SECRET_REF") !=
+         std::string::npos);
+  assert(missing_secret.error().message.find("0x") == std::string::npos);
 
-  key.set("test-only-placeholder");
+  secret.set("secret://workload-vault/trading/agent-key@contract-test");
   const ConfigResult config = load_config();
   assert(config.has_value());
   assert(config->network == Network::testnet);
-  assert(config->endpoints.info == "https://api.hyperliquid-testnet.xyz/info");
-  assert(config->endpoints.exchange == "https://api.hyperliquid-testnet.xyz/exchange");
-  assert(config->endpoints.websocket == "wss://api.hyperliquid-testnet.xyz/ws");
+  assert(config->agent_key.empty());
+  assert(config->endpoints.info ==
+         "https://api.hyperliquid-testnet.xyz/info");
+  assert(config->endpoints.exchange ==
+         "https://api.hyperliquid-testnet.xyz/exchange");
+  assert(config->endpoints.websocket ==
+         "wss://api.hyperliquid-testnet.xyz/ws");
+
+  inline_key.set("forbidden-inline-secret");
+  const ConfigResult inline_secret = load_config();
+  assert(!inline_secret.has_value());
+  assert(inline_secret.error().code ==
+         ConfigErrorCode::forbidden_inline_secret);
+  assert(inline_secret.error().message.find("forbidden-inline-secret") ==
+         std::string::npos);
+  inline_key.unset();
 
   network.set("bogus");
   const ConfigResult invalid_network = load_config();
@@ -75,9 +100,9 @@ void test_runtime_nonce_and_config() {
   assert(mainnet.has_value());
   assert(mainnet->network == Network::mainnet);
   assert(mainnet->endpoints.info == "https://api.hyperliquid.xyz/info");
-  assert(mainnet->endpoints.exchange == "https://api.hyperliquid.xyz/exchange");
+  assert(mainnet->endpoints.exchange ==
+         "https://api.hyperliquid.xyz/exchange");
   assert(mainnet->endpoints.websocket == "wss://api.hyperliquid.xyz/ws");
-
   NonceAllocator allocator(1'000'000'000'000ULL);
   const std::uint64_t before = unix_time_milliseconds();
   const std::uint64_t first = allocator.next();
@@ -131,41 +156,6 @@ void test_http_and_websocket_envelopes() {
          R"({"method":"post","id":42,"request":{"type":"action","payload":{"action":"cancel","cancels":[]},"signature":"sig\"\\"}})");
 }
 
-void test_websocket_bounded_callbacks() {
-  using namespace hyperliquid;
-  boost::asio::io_context io;
-  WebSocketConfig config;
-  config.endpoint = WebSocketEndpoint{"invalid.example.invalid", "443", "/ws"};
-  config.max_pending_requests = 1;
-  config.first_request_id = 9;
-  HyperliquidWebSocketGateway gateway(io, config);
-
-  bool first_called = false;
-  gateway.submit("{}", "opaque-signature", [&](SubmitResult result) {
-    first_called = true;
-    assert(!result.ok());
-  });
-  assert(gateway.pending_size() == 1);
-
-  bool second_called = false;
-  gateway.submit("{}", "opaque-signature", [&](SubmitResult result) {
-    second_called = true;
-    assert(!result.ok());
-    assert(result.error->code == ErrorCode::gateway_unavailable);
-  });
-  assert(second_called);
-  assert(gateway.pending_size() == 1);
-
-  const WebSocketResponseHandling malformed = gateway.handle_response("{}");
-  assert(malformed.status == WebSocketResponseStatus::malformed);
-  const WebSocketResponseHandling unknown =
-      gateway.handle_response(R"({"id":99,"status":"ok"})");
-  assert(unknown.status == WebSocketResponseStatus::unknown_id);
-
-  gateway.close();
-  assert(first_called);
-  assert(gateway.pending_size() == 0);
-}
 
 void test_account_snapshot_and_bounded_callbacks() {
   using namespace hyperliquid;
@@ -235,68 +225,12 @@ void test_metrics_snapshot() {
   assert(metrics.snapshot().upstream_latency.empty());
 }
 
-class TestSigner final : public hyperliquid::Signer {
- public:
-  hyperliquid::SignResult sign(std::string_view payload) override {
-    seen = std::string(payload);
-    return hyperliquid::SignResult{"injected-signature", std::nullopt};
-  }
-  std::string seen;
-};
-
-class TestGateway final : public hyperliquid::ExchangeGateway {
- public:
-  void submit(std::string payload, std::string signature,
-              hyperliquid::SubmitCallback callback) override {
-    ++calls;
-    seen_payload = std::move(payload);
-    seen_signature = std::move(signature);
-    if (callback) callback(hyperliquid::SubmitResult{true, std::nullopt});
-  }
-  int calls{0};
-  std::string seen_payload;
-  std::string seen_signature;
-};
-
-void test_injected_private_action_boundary() {
-  using namespace hyperliquid;
-  const OrderRequest request{3, true, "100.5", "2", false, "Gtc"};
-  TestSigner signer;
-  TestGateway gateway;
-  PrivateActionBoundary boundary(&signer, &gateway);
-  SubmitResult result;
-  boundary.submit_order(request, [&](SubmitResult value) { result = std::move(value); });
-  assert(result.ok());
-  assert(gateway.calls == 1);
-  assert(gateway.seen_signature == "injected-signature");
-  assert(signer.seen.find(R"("action":"order")") != std::string::npos);
-
-  bool called = false;
-  PrivateActionBoundary no_signer(nullptr, &gateway);
-  no_signer.submit_order(request, [&](SubmitResult value) {
-    called = true;
-    assert(!value.ok());
-    assert(value.error->code == ErrorCode::signer_unavailable);
-  });
-  assert(called);
-
-  called = false;
-  boundary.submit_order(OrderRequest{3, true, "", "2", false, "Gtc"},
-                        [&](SubmitResult value) {
-                          called = true;
-                          assert(!value.ok());
-                          assert(value.error->code == ErrorCode::missing_price);
-                        });
-  assert(called);
-}
 
 }  // namespace
 
 int main() {
   test_runtime_nonce_and_config();
   test_http_and_websocket_envelopes();
-  test_websocket_bounded_callbacks();
   test_account_snapshot_and_bounded_callbacks();
   test_metrics_snapshot();
-  test_injected_private_action_boundary();
 }

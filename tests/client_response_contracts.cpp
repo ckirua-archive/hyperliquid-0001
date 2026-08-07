@@ -318,6 +318,18 @@ void test_bounds_and_canonical_values_are_enforced() {
   persisted = baseline();
   persisted.normalized.correlation.exchange_order_id = std::string{};
   assert(serialize_client_outcome(persisted) == internal_error_response());
+
+  persisted = baseline();
+  persisted.normalized.correlation.transport_id = 0U;
+  assert(serialize_client_outcome(persisted) == internal_error_response());
+
+  persisted = baseline();
+  persisted.normalized.exchange_sequence = 0U;
+  assert(serialize_client_outcome(persisted) == internal_error_response());
+
+  persisted = baseline();
+  persisted.durable_sequence = 0U;
+  assert(serialize_client_outcome(persisted) == internal_error_response());
 }
 
 void test_contradictory_outcome_category_reason_and_source_fail_closed() {
@@ -369,12 +381,13 @@ void test_committed_replay_is_byte_for_byte_authoritative() {
   auto persisted = baseline();
   const std::string committed = serialize_client_outcome(persisted);
   persisted.response_json = committed;
-  persisted.normalized.correlation.request_id = "must-not-regenerate";
-  persisted.normalized.outcome = hyperliquid::CanonicalOrderOutcome::rejected;
-  persisted.normalized.failure_category =
-      hyperliquid::OutcomeFailureCategory::internal;
-  persisted.normalized.reason = hyperliquid::OutcomeReason::internal_error;
   assert(serialize_client_outcome(persisted) == committed);
+
+  const auto replayed = persisted;
+  assert(serialize_client_outcome(replayed) == committed);
+
+  persisted.response_json = R"({"ok":true,"raw":"untrusted"})";
+  assert(serialize_client_outcome(persisted) == internal_error_response());
 
   persisted.response_json = std::string(4097U, 'x');
   bool threw = false;

@@ -4,130 +4,594 @@ on:
   pull_request:
   push:
     branches: [main]
+    tags: ["v*"]
   workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: release-gates-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
 env:
-  SOURCE_DATE_EPOCH: "1767225600"
+  BUILD_JOBS: "4"
+  RELEASE_BASE_DIGEST: sha256:cde79a7114216f9a1a66509932adabdd1e8620d8c8d11be19a34ee4b22d66c91
+  RELEASE_BASE_IMAGE: gcc:16.1.0-trixie@sha256:cde79a7114216f9a1a66509932adabdd1e8620d8c8d11be19a34ee4b22d66c91
   RELEASE_IMAGE: central-engine-release-toolchain:gcc-16.1.0
+  SCHEMA_MIGRATION_VERSION: "3"
+  SOURCE_DATE_EPOCH: "1767225600"
 
 jobs:
-  release:
-    name: GCC 16 C++26 Release
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
+  static-validation:
+    name: Deployment, scripts, and manifest contract
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - name: Build pinned GCC 16 toolchain image
-        run: docker build --pull --tag "$RELEASE_IMAGE" - < Dockerfile.release
-      - name: Build and test Release
+      - name: Check out exact source revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Validate pinned deployment and operations contracts
         run: |
-          mkdir -p "$RUNNER_TEMP/release-artifacts"
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          import py_compile
+          import re
+
+          required_assets = {
+              "deploy/central-engine.service",
+              "deploy/central-engine-proxy.service",
+              "deploy/central-engine.env.example",
+              "deploy/envoy/central-engine.yaml",
+              "deploy/firewall/central-engine.rules",
+              "deploy/monitoring/central-engine-alerts.yml",
+              "deploy/monitoring/central-engine-dashboard.json",
+          }
+          required_scripts = {
+              "scripts/backup_durable_state.py",
+              "scripts/restore_durable_state.py",
+              "scripts/operations_chaos.py",
+              "scripts/testnet_smoke.py",
+              "scripts/testnet_soak.py",
+              "scripts/verify_reproducible_build.py",
+          }
+          missing = sorted(path for path in required_assets | required_scripts if not Path(path).is_file())
+          if missing:
+              raise SystemExit(f"missing required release inputs: {missing}")
+
+          expected = {
+              "deploy/central-engine.env.example": (
+                  "HL_SECRET_PROVIDER_ENDPOINT=unix:/run/central-engine/secret-provider.sock",
+                  "HL_WORKLOAD_IDENTITY_AUDIENCE=central-engine",
+                  "HL_SECRET_PROVIDER_TIMEOUT_MS=5000",
+                  "HL_HEALTH_PORT=8081",
+                  "HL_CLIENT_LISTEN=unix:/run/central-engine/client.sock",
+                  "HL_DURABLE_DB_PATH=/var/lib/central-engine/state/orders.sqlite3",
+                  "HL_EPOCH_LEDGER_PATH=/var/lib/central-engine-epoch/epoch.ledger",
+              ),
+              "deploy/central-engine.service": (
+                  "ExecStart=/usr/local/bin/central-engine",
+                  "RequiresMountsFor=/var/lib/central-engine/state /var/lib/central-engine-epoch",
+              ),
+              "deploy/central-engine-proxy.service": (
+                  "http://127.0.0.1:8081/ready",
+                  "central-engine.service",
+              ),
+              "deploy/envoy/central-engine.yaml": ("/run/central-engine/client.sock",),
+              "scripts/backup_durable_state.py": (
+                  "source_db.backup",
+                  '"excluded": ["epoch_ledger", "writer_lock"]',
+                  "fence_token",
+              ),
+              "scripts/restore_durable_state.py": (
+                  'LEDGER_MAGIC = "HL-EPOCH-LEDGER-1"',
+                  'document.get("excluded") != ["epoch_ledger", "writer_lock"]',
+                  'parser.add_argument("--promote"',
+                  "os.fsync",
+                  "fence_token",
+              ),
+              "scripts/operations_chaos.py": (
+                  "reconciliation_complete_before_ready",
+                  "durable_outcomes_preserved_after_recovery",
+                  "indeterminate_outcome_resolved",
+              ),
+          }
+          for name, tokens in expected.items():
+              contents = Path(name).read_text(encoding="utf-8")
+              absent = [token for token in tokens if token not in contents]
+              if absent:
+                  raise SystemExit(f"{name} is missing frozen contract markers: {absent}")
+
+          dockerfile = Path("Dockerfile.release").read_text(encoding="utf-8")
+          expected_from = f"FROM {__import__('os').environ['RELEASE_BASE_IMAGE']}"
+          if expected_from not in dockerfile:
+              raise SystemExit("Dockerfile.release does not use the pinned GCC 16 container digest")
+          schema = Path("src/persistence/sqlite_schema.cpp").read_text(encoding="utf-8")
+          version = __import__("os").environ["SCHEMA_MIGRATION_VERSION"]
+          if f"SELECT singleton,{version},network" not in schema:
+              raise SystemExit("SQLite migration version and release metadata disagree")
+          if re.search(r"(?i)(private[_ -]?key|bearer[_ -]?token)\s*=\s*[^.#\s]", Path("deploy/central-engine.env.example").read_text(encoding="utf-8")):
+              raise SystemExit("deployment example contains credential-shaped material")
+          json.loads(Path("deploy/monitoring/central-engine-dashboard.json").read_text(encoding="utf-8"))
+          for script in sorted(required_scripts):
+              py_compile.compile(script, doraise=True)
+          print("static_release_contract=true")
+          PY
+      - name: Record static validation attestation
+        run: |
+          mkdir -p "$RUNNER_TEMP/static-attestation"
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          evidence = {
+              "schema_version": 1,
+              "source_revision": os.environ["GITHUB_SHA"],
+              "status": "passed",
+              "suite": "deployment-script-static-contract",
+              "toolchain_container_digest": os.environ["RELEASE_BASE_DIGEST"],
+              "workflow_run_id": os.environ["GITHUB_RUN_ID"],
+          }
+          Path(os.environ["RUNNER_TEMP"], "static-attestation", "attestation.json").write_text(
+              json.dumps(evidence, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8"
+          )
+          PY
+      - name: Upload static validation attestation
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: static-validation-attestation
+          path: ${{ runner.temp }}/static-attestation/attestation.json
+          if-no-files-found: error
+          retention-days: 7
+
+  release-contract:
+    name: GCC 16 C++26 deterministic Release contract
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - name: Check out exact source revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Build pinned GCC 16 toolchain image
+        timeout-minutes: 15
+        run: |
+          sed '1{/^# syntax=/d;}' Dockerfile.release > "$RUNNER_TEMP/Dockerfile.release"
+          docker build --pull --file "$RUNNER_TEMP/Dockerfile.release" --tag "$RELEASE_IMAGE" .
+      - name: Generate source and test manifest
+        run: |
+          mkdir -p "$RUNNER_TEMP/release-candidate"
+          python3 - <<'PY'
+          import hashlib, subprocess
+          from pathlib import Path
+          roots = ["CMakeLists.txt", "Dockerfile.release", "benchmarks", "include", "src", "tests"]
+          raw = subprocess.check_output(["git", "ls-files", "-z", "--", *roots])
+          names = sorted((name for name in raw.split(b"\0") if name))
+          if not names:
+              raise SystemExit("source/test manifest is empty")
+          lines = []
+          for encoded in names:
+              name = encoded.decode("utf-8")
+              lines.append(f"{hashlib.sha256(Path(name).read_bytes()).hexdigest()}  {name}\n")
+          output = Path(__import__("os").environ["RUNNER_TEMP"], "release-candidate", "source-test-manifest.sha256")
+          output.write_text("".join(lines), encoding="utf-8")
+          Path(str(output) + ".sha256").write_text(
+              f"{hashlib.sha256(output.read_bytes()).hexdigest()}  source-test-manifest.sha256\n", encoding="ascii"
+          )
+          PY
+      - name: Build and run complete deterministic contract suite
+        timeout-minutes: 30
+        run: |
           docker run --rm \
             --user "$(id -u):$(id -g)" \
             --env HOME=/tmp \
+            --env LANG=C \
+            --env LC_ALL=C \
             --env SOURCE_DATE_EPOCH \
+            --env TZ=UTC \
             --volume "$GITHUB_WORKSPACE:/src:ro" \
-            --volume "$RUNNER_TEMP/release-artifacts:/out" \
+            --volume "$RUNNER_TEMP/release-candidate:/out" \
             "$RELEASE_IMAGE" \
             bash -euc '
               cmake -S /src -B /tmp/release-build -G Ninja \
                 -DCMAKE_BUILD_TYPE=Release \
                 -DENABLE_REPRODUCIBLE_BUILD=ON
-              cmake --build /tmp/release-build --parallel
-              ctest --test-dir /tmp/release-build --output-on-failure
+              cmake --build /tmp/release-build --parallel 4
+              CTEST_PARALLEL_LEVEL=1 ctest --test-dir /tmp/release-build \
+                --no-tests=error --output-on-failure
               install -m 0755 /tmp/release-build/central-engine /out/central-engine
               cd /out
               sha256sum central-engine > central-engine.sha256
             '
-      - name: Upload Release binary and checksum
-        uses: actions/upload-artifact@v4
+      - name: Record release contract attestation
+        run: |
+          cd "$RUNNER_TEMP/release-candidate"
+          sha256sum --check central-engine.sha256
+          sha256sum --check source-test-manifest.sha256.sha256
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          root = Path(os.environ["RUNNER_TEMP"], "release-candidate")
+          executable_sha256 = (root / "central-engine.sha256").read_text(encoding="ascii").split()[0]
+          manifest_sha256 = (root / "source-test-manifest.sha256.sha256").read_text(encoding="ascii").split()[0]
+          evidence = {
+              "executable_sha256": executable_sha256,
+              "schema_version": 1,
+              "source_manifest_sha256": manifest_sha256,
+              "source_revision": os.environ["GITHUB_SHA"],
+              "status": "passed",
+              "suite": "gcc16-cxx26-release-full-contract",
+              "toolchain_container_digest": os.environ["RELEASE_BASE_DIGEST"],
+              "workflow_run_id": os.environ["GITHUB_RUN_ID"],
+          }
+          (root / "attestation.json").write_text(
+              json.dumps(evidence, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8"
+          )
+          PY
+      - name: Upload release candidate evidence
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: central-engine-gcc16-release
-          path: |
-            ${{ runner.temp }}/release-artifacts/central-engine
-            ${{ runner.temp }}/release-artifacts/central-engine.sha256
+          name: release-candidate
+          path: ${{ runner.temp }}/release-candidate
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 7
 
   asan-ubsan:
-    name: GCC 16 ASan and UBSan
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
+    name: GCC 16 ASan and UBSan full suite
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
     steps:
-      - uses: actions/checkout@v4
+      - name: Check out exact source revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
       - name: Build pinned GCC 16 toolchain image
-        run: docker build --pull --tag "$RELEASE_IMAGE" - < Dockerfile.release
-      - name: Build and test with ASan and UBSan
+        timeout-minutes: 15
+        run: |
+          sed '1{/^# syntax=/d;}' Dockerfile.release > "$RUNNER_TEMP/Dockerfile.release"
+          docker build --pull --file "$RUNNER_TEMP/Dockerfile.release" --tag "$RELEASE_IMAGE" .
+      - name: Run ASan and UBSan full suite
+        timeout-minutes: 30
         run: |
           docker run --rm \
             --user "$(id -u):$(id -g)" \
             --env HOME=/tmp \
-            --env ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 \
+            --env LANG=C \
+            --env LC_ALL=C \
+            --env ASAN_OPTIONS=detect_leaks=1:halt_on_error=1:strict_string_checks=1 \
             --env UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+            --env TZ=UTC \
             --volume "$GITHUB_WORKSPACE:/src:ro" \
             "$RELEASE_IMAGE" \
             bash -euc '
               cmake -S /src -B /tmp/asan-ubsan-build -G Ninja \
-                -DCMAKE_BUILD_TYPE=Debug \
-                -DENABLE_SANITIZERS=ON
-              cmake --build /tmp/asan-ubsan-build --parallel
-              ctest --test-dir /tmp/asan-ubsan-build --output-on-failure
+                -DCMAKE_BUILD_TYPE=Debug -DENABLE_SANITIZERS=ON
+              cmake --build /tmp/asan-ubsan-build --parallel 4
+              CTEST_PARALLEL_LEVEL=1 ctest --test-dir /tmp/asan-ubsan-build \
+                --no-tests=error --output-on-failure
             '
+      - name: Record sanitizer attestation
+        run: |
+          mkdir -p "$RUNNER_TEMP/asan-ubsan-attestation"
+          SUITE=gcc16-asan-ubsan-full-suite python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          evidence = {
+              "schema_version": 1, "source_revision": os.environ["GITHUB_SHA"],
+              "status": "passed", "suite": os.environ["SUITE"],
+              "toolchain_container_digest": os.environ["RELEASE_BASE_DIGEST"],
+              "workflow_run_id": os.environ["GITHUB_RUN_ID"],
+          }
+          Path(os.environ["RUNNER_TEMP"], "asan-ubsan-attestation", "attestation.json").write_text(
+              json.dumps(evidence, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8"
+          )
+          PY
+      - name: Upload sanitizer attestation
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: asan-ubsan-attestation
+          path: ${{ runner.temp }}/asan-ubsan-attestation/attestation.json
+          if-no-files-found: error
+          retention-days: 7
 
   tsan:
-    name: GCC 16 TSan
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
+    name: GCC 16 TSan full suite
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
     steps:
-      - uses: actions/checkout@v4
+      - name: Check out exact source revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
       - name: Build pinned GCC 16 toolchain image
-        run: docker build --pull --tag "$RELEASE_IMAGE" - < Dockerfile.release
-      - name: Build and test with TSan
+        timeout-minutes: 15
+        run: |
+          sed '1{/^# syntax=/d;}' Dockerfile.release > "$RUNNER_TEMP/Dockerfile.release"
+          docker build --pull --file "$RUNNER_TEMP/Dockerfile.release" --tag "$RELEASE_IMAGE" .
+      - name: Run TSan full suite
+        timeout-minutes: 30
         run: |
           docker run --rm \
             --user "$(id -u):$(id -g)" \
             --env HOME=/tmp \
-            --env TSAN_OPTIONS=halt_on_error=1 \
+            --env LANG=C \
+            --env LC_ALL=C \
+            --env TSAN_OPTIONS=halt_on_error=1:second_deadlock_stack=1 \
+            --env TZ=UTC \
             --volume "$GITHUB_WORKSPACE:/src:ro" \
             "$RELEASE_IMAGE" \
             bash -euc '
               cmake -S /src -B /tmp/tsan-build -G Ninja \
-                -DCMAKE_BUILD_TYPE=Debug \
-                -DENABLE_THREAD_SANITIZER=ON
-              cmake --build /tmp/tsan-build --parallel
-              ctest --test-dir /tmp/tsan-build --output-on-failure
+                -DCMAKE_BUILD_TYPE=Debug -DENABLE_THREAD_SANITIZER=ON
+              cmake --build /tmp/tsan-build --parallel 4
+              CTEST_PARALLEL_LEVEL=1 ctest --test-dir /tmp/tsan-build \
+                --no-tests=error --output-on-failure
             '
+      - name: Record thread sanitizer attestation
+        run: |
+          mkdir -p "$RUNNER_TEMP/tsan-attestation"
+          SUITE=gcc16-tsan-full-suite python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          evidence = {
+              "schema_version": 1, "source_revision": os.environ["GITHUB_SHA"],
+              "status": "passed", "suite": os.environ["SUITE"],
+              "toolchain_container_digest": os.environ["RELEASE_BASE_DIGEST"],
+              "workflow_run_id": os.environ["GITHUB_RUN_ID"],
+          }
+          Path(os.environ["RUNNER_TEMP"], "tsan-attestation", "attestation.json").write_text(
+              json.dumps(evidence, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8"
+          )
+          PY
+      - name: Upload thread sanitizer attestation
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: tsan-attestation
+          path: ${{ runner.temp }}/tsan-attestation/attestation.json
+          if-no-files-found: error
+          retention-days: 7
 
   reproducibility:
-    name: Byte-for-byte reproducibility
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
+    name: Independent clean byte reproducibility
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
     steps:
-      - uses: actions/checkout@v4
+      - name: Check out exact source revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
       - name: Build pinned GCC 16 toolchain image
-        run: docker build --pull --tag "$RELEASE_IMAGE" - < Dockerfile.release
-      - name: Build twice and compare SHA-256
+        timeout-minutes: 15
         run: |
-          mkdir -p "$RUNNER_TEMP/reproducible-artifacts"
+          sed '1{/^# syntax=/d;}' Dockerfile.release > "$RUNNER_TEMP/Dockerfile.release"
+          docker build --pull --file "$RUNNER_TEMP/Dockerfile.release" --tag "$RELEASE_IMAGE" .
+      - name: Compare clean independent builds
+        timeout-minutes: 30
+        run: |
+          mkdir -p "$RUNNER_TEMP/reproducibility-evidence"
           docker run --rm \
             --user "$(id -u):$(id -g)" \
-            --env HOME=/tmp \
             --env SOURCE_DATE_EPOCH \
             --volume "$GITHUB_WORKSPACE:/src:ro" \
-            --volume "$RUNNER_TEMP/reproducible-artifacts:/out" \
+            --volume "$RUNNER_TEMP/reproducibility-evidence:/out" \
             "$RELEASE_IMAGE" \
             python3 /src/scripts/verify_reproducible_build.py \
-              --source /src \
-              --artifact-dir /out
-      - name: Upload verified binary and checksum
-        uses: actions/upload-artifact@v4
+              --source /src --artifact-dir /out --jobs "$BUILD_JOBS"
+      - name: Record reproducibility attestation
+        run: |
+          cd "$RUNNER_TEMP/reproducibility-evidence"
+          sha256sum --check central-engine.sha256
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          root = Path(os.environ["RUNNER_TEMP"], "reproducibility-evidence")
+          report = json.loads((root / "reproducibility-report.json").read_text(encoding="utf-8"))
+          if report.get("byte_for_byte_identical") is not True or report.get("path_variation_checked") is not True:
+              raise SystemExit("reproducibility report is incomplete")
+          evidence = {
+              "executable_sha256": report["executable_sha256"],
+              "schema_version": 1,
+              "source_manifest_sha256": report["source_manifest_sha256"],
+              "source_revision": os.environ["GITHUB_SHA"],
+              "status": "passed",
+              "suite": "independent-clean-byte-reproducibility",
+              "toolchain_container_digest": os.environ["RELEASE_BASE_DIGEST"],
+              "workflow_run_id": os.environ["GITHUB_RUN_ID"],
+          }
+          (root / "attestation.json").write_text(
+              json.dumps(evidence, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8"
+          )
+          PY
+      - name: Upload reproducibility evidence
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: central-engine-reproducible
-          path: |
-            ${{ runner.temp }}/reproducible-artifacts/central-engine
-            ${{ runner.temp }}/reproducible-artifacts/central-engine.sha256
+          name: reproducibility-evidence
+          path: ${{ runner.temp }}/reproducibility-evidence
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 7
+
+  provenance:
+    name: Protected signed immutable release evidence
+    if: github.event_name != 'pull_request'
+    needs: [static-validation, release-contract, asan-ubsan, tsan, reproducibility]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: production-release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Check out exact source revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Download release candidate
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-candidate
+          path: ${{ runner.temp }}/evidence/release
+      - name: Download ASan and UBSan attestation
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: asan-ubsan-attestation
+          path: ${{ runner.temp }}/evidence/asan-ubsan
+      - name: Download TSan attestation
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: tsan-attestation
+          path: ${{ runner.temp }}/evidence/tsan
+      - name: Download reproducibility evidence
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: reproducibility-evidence
+          path: ${{ runner.temp }}/evidence/reproducibility
+      - name: Download static validation attestation
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: static-validation-attestation
+          path: ${{ runner.temp }}/evidence/static
+      - name: Verify build drift, manifests, and required attestations
+        run: |
+          cd "$RUNNER_TEMP/evidence/release"
+          sha256sum --check central-engine.sha256
+          sha256sum --check source-test-manifest.sha256.sha256
+          cmp central-engine "$RUNNER_TEMP/evidence/reproducibility/central-engine"
+          cmp central-engine.sha256 "$RUNNER_TEMP/evidence/reproducibility/central-engine.sha256"
+          python3 - <<'PY'
+          import hashlib, json, os, subprocess
+          from pathlib import Path
+
+          evidence_root = Path(os.environ["RUNNER_TEMP"], "evidence")
+          release = evidence_root / "release"
+          roots = ["CMakeLists.txt", "Dockerfile.release", "benchmarks", "include", "src", "tests"]
+          raw = subprocess.check_output(["git", "ls-files", "-z", "--", *roots])
+          names = sorted(name for name in raw.split(b"\0") if name)
+          final_lines = "".join(
+              f"{hashlib.sha256(Path(name.decode('utf-8')).read_bytes()).hexdigest()}  {name.decode('utf-8')}\n"
+              for name in names
+          ).encode("utf-8")
+          if final_lines != (release / "source-test-manifest.sha256").read_bytes():
+              raise SystemExit("final source/test manifest drifted after the release build")
+
+          expected_suites = {
+              "release": "gcc16-cxx26-release-full-contract",
+              "asan-ubsan": "gcc16-asan-ubsan-full-suite",
+              "tsan": "gcc16-tsan-full-suite",
+              "reproducibility": "independent-clean-byte-reproducibility",
+              "static": "deployment-script-static-contract",
+          }
+          attestations = []
+          for directory, suite in expected_suites.items():
+              path = evidence_root / directory / "attestation.json"
+              document = json.loads(path.read_text(encoding="utf-8"))
+              required = {
+                  "schema_version", "source_revision", "status", "suite",
+                  "toolchain_container_digest", "workflow_run_id",
+              }
+              if not required.issubset(document):
+                  raise SystemExit(f"incomplete attestation: {suite}")
+              if (
+                  document["schema_version"] != 1
+                  or document["source_revision"] != os.environ["GITHUB_SHA"]
+                  or document["workflow_run_id"] != os.environ["GITHUB_RUN_ID"]
+                  or document["status"] != "passed"
+                  or document["suite"] != suite
+                  or document["toolchain_container_digest"] != os.environ["RELEASE_BASE_DIGEST"]
+              ):
+                  raise SystemExit(f"invalid attestation: {suite}")
+              attestations.append({
+                  "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                  "suite": suite,
+              })
+
+          release_attestation = json.loads((release / "attestation.json").read_text(encoding="utf-8"))
+          executable_hash = hashlib.sha256((release / "central-engine").read_bytes()).hexdigest()
+          manifest_hash = hashlib.sha256((release / "source-test-manifest.sha256").read_bytes()).hexdigest()
+          if release_attestation.get("executable_sha256") != executable_hash:
+              raise SystemExit("release executable checksum is not attested")
+          if release_attestation.get("source_manifest_sha256") != manifest_hash:
+              raise SystemExit("release source/test manifest is not attested")
+
+          reproducibility = json.loads(
+              (evidence_root / "reproducibility" / "reproducibility-report.json").read_text(encoding="utf-8")
+          )
+          if (
+              reproducibility.get("executable_sha256") != executable_hash
+              or reproducibility.get("byte_for_byte_identical") is not True
+              or reproducibility.get("path_variation_checked") is not True
+              or reproducibility.get("fixed_source_date_epoch") != int(os.environ["SOURCE_DATE_EPOCH"])
+          ):
+              raise SystemExit("reproducibility evidence does not bind the release executable")
+
+          provenance = {
+              "claims": {
+                  "build_drift_absent": True,
+                  "deterministic_full_contract_suite": True,
+                  "independent_clean_reproducibility": True,
+                  "source_test_manifest_consistent": True,
+              },
+              "database": {"schema_migration_version": int(os.environ["SCHEMA_MIGRATION_VERSION"])},
+              "redacted": True,
+              "release_storage": {"immutable_artifact": True, "retention_days": 400},
+              "schema_version": 1,
+              "source": {
+                  "manifest_sha256": manifest_hash,
+                  "repository": os.environ["GITHUB_REPOSITORY"],
+                  "revision": os.environ["GITHUB_SHA"],
+              },
+              "subject": {"name": "central-engine", "sha256": executable_hash},
+              "test_attestations": sorted(attestations, key=lambda item: item["suite"]),
+              "toolchain": {
+                  "compiler": "GCC 16.1.0 C++26",
+                  "container_digest": os.environ["RELEASE_BASE_DIGEST"],
+                  "container_image": os.environ["RELEASE_BASE_IMAGE"],
+                  "source_date_epoch": int(os.environ["SOURCE_DATE_EPOCH"]),
+              },
+              "workflow": {
+                  "run_attempt": int(os.environ["GITHUB_RUN_ATTEMPT"]),
+                  "run_id": os.environ["GITHUB_RUN_ID"],
+                  "workflow_ref": os.environ["GITHUB_WORKFLOW_REF"],
+              },
+          }
+          output = evidence_root / "final"
+          output.mkdir(mode=0o700)
+          (output / "release-provenance.json").write_text(
+              json.dumps(provenance, indent=2, sort_keys=True, separators=(",", ": ")) + "\n",
+              encoding="utf-8",
+          )
+          for name in ("central-engine", "central-engine.sha256", "source-test-manifest.sha256"):
+              __import__("shutil").copyfile(release / name, output / name)
+          PY
+      - name: Install pinned Sigstore signing client
+        uses: sigstore/cosign-installer@d7543c93d881b35a8faa02e8e3605f69b7a1ce62
+      - name: Sign and verify protected keyless provenance
+        env:
+          COSIGN_YES: "true"
+        run: |
+          cd "$RUNNER_TEMP/evidence/final"
+          cosign sign-blob \
+            --output-signature release-provenance.json.sig \
+            --output-certificate release-provenance.json.pem \
+            release-provenance.json
+          test -s release-provenance.json.sig
+          test -s release-provenance.json.pem
+          cosign verify-blob \
+            --certificate release-provenance.json.pem \
+            --signature release-provenance.json.sig \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            --certificate-identity-regexp "^https://github.com/${GITHUB_REPOSITORY}/.github/workflows/release-gates.yml@refs/(heads|tags)/.+$" \
+            release-provenance.json
+          sha256sum release-provenance.json central-engine > release-subjects.sha256
+      - name: Upload immutable signed release evidence for 400 days
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: central-engine-release-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/evidence/final
+          if-no-files-found: error
+          retention-days: 400
+          compression-level: 0

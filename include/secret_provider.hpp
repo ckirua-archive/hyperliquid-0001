@@ -176,6 +176,19 @@ class SecretProvider {
   [[nodiscard]] virtual std::expected<SecretMetadata, SecretError> metadata(
       const SecretRef& reference) = 0;
 };
+struct WorkloadSecretProviderConfig final {
+  // A local workload-identity agent authenticates this process from its Unix
+  // peer credentials and exchanges only version-pinned secret-manager data.
+  // Arbitrary files, inline values, and bearer bootstrap tokens are forbidden.
+  std::string unix_endpoint;
+  std::string audience;
+  std::chrono::milliseconds request_timeout{std::chrono::seconds{5}};
+  std::size_t max_response_bytes{96U * 1024U};
+};
+
+[[nodiscard]] std::expected<std::shared_ptr<SecretProvider>, SecretError>
+make_workload_identity_secret_provider(WorkloadSecretProviderConfig config);
+
 
 class SignerAddress {
  public:

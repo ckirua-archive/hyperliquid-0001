@@ -1,124 +1,32 @@
-#ifndef HYPERLIQUID_RUNTIME_STARTUP_RECOVERY_CPP_INCLUDED
-#define HYPERLIQUID_RUNTIME_STARTUP_RECOVERY_CPP_INCLUDED
-
-#include "account_state.hpp"
-#include "audit.hpp"
-#include "order_state.hpp"
-#include "reconciliation.hpp"
-#include "startup_lifecycle.hpp"
+#include "startup_recovery.hpp"
 
 #include <algorithm>
-#include <chrono>
-#include <cstddef>
-#include <cstdint>
-#include <expected>
-#include <functional>
 #include <limits>
+#include <map>
+#include <memory>
+#include <mutex>
 #include <iterator>
 #include <optional>
-#include <span>
-#include <string>
 #include <tuple>
+#include <string>
 #include <utility>
+#include <nlohmann/json.hpp>
+#include <openssl/sha.h>
+
 #include <vector>
 
 namespace hyperliquid::runtime::startup_recovery {
+bool RunResult::succeeded() const noexcept {
+  return classification == FailureClass::none && complete_scan &&
+         checkpoint_committed && !unresolved_blocking;
+}
 
-enum class FailureClass : std::uint8_t {
-  none,
-  transient,
-  permanent,
-  blocking_uncertainty,
-  canceled,
-};
+bool RunResult::retryable() const noexcept {
+  return classification == FailureClass::transient ||
+         classification == FailureClass::blocking_uncertainty;
+}
 
-enum class FailureCode : std::uint8_t {
-  none,
-  invalid_configuration,
-  account_binding_mismatch,
-  writer_not_current,
-  stale_lifecycle_generation,
-  stale_transport_generation,
-  pagination_contract,
-  page_cap_exceeded,
-  attempt_cap_exceeded,
-  store_list_failed,
-  store_claim_failed,
-  recovery_unowned,
-  query_failed,
-  reconciliation_failed,
-  audit_failed,
-  outcome_commit_failed,
-  checkpoint_failed,
-  projection_failed,
-  unresolved_evidence,
-  canceled,
-  dependency_exception,
-};
 
-struct RunResult final {
-  FailureClass classification{FailureClass::none};
-  FailureCode code{FailureCode::none};
-  std::size_t pages_scanned{};
-  std::size_t records_scanned{};
-  std::size_t records_claimed{};
-  std::size_t outcomes_committed{};
-  std::size_t projections_applied{};
-  bool complete_scan{};
-  bool checkpoint_committed{};
-  bool unresolved_blocking{};
-
-  [[nodiscard]] bool succeeded() const noexcept {
-    return classification == FailureClass::none && complete_scan &&
-           checkpoint_committed && !unresolved_blocking;
-  }
-  [[nodiscard]] bool retryable() const noexcept {
-    return classification == FailureClass::transient ||
-           classification == FailureClass::blocking_uncertainty;
-  }
-};
-
-using SnapshotQuery = std::function<std::expected<SnapshotBundle, ReconciliationError>(
-    std::string_view, const AccountBinding&, std::span<const RecoveryRecord>,
-    std::uint64_t, std::size_t, std::size_t)>;
-using Reconcile = std::function<std::expected<InitialReconciliation,
-                                              ReconciliationError>(
-    const SnapshotBundle&, std::span<const RecoveryRecord>,
-    const ReconciliationBinding&)>;
-using LifecycleSnapshotRead = std::function<central::LifecycleSnapshot()>;
-using LifecyclePublish =
-    std::function<central::EventDisposition(const central::DependencyEvent&)>;
-
-struct Config final {
-  std::string account;
-  AccountBinding account_binding;
-  central::FenceToken fence_token;
-  std::uint64_t lifecycle_generation{};
-  std::uint64_t recovery_generation{};
-  std::uint64_t transport_generation{};
-  std::uint64_t snapshot_generation{};
-  std::size_t page_limit{64U};
-  std::size_t maximum_pages{16U};
-  std::uint32_t maximum_reconcile_attempts{8U};
-  std::chrono::milliseconds claim_duration{30'000};
-  Sha256Digest service_version;
-  std::string deployment_id;
-};
-
-struct Dependencies final {
-  DurableOrderStore& store;
-  AuditAppender& audit;
-  CommittedOrderProjection& order_projection;
-  AccountStateProjection& account_projection;
-  SnapshotQuery query;
-  Reconcile reconcile;
-  LifecycleSnapshotRead lifecycle_snapshot;
-  LifecyclePublish publish_lifecycle;
-  std::function<std::chrono::steady_clock::time_point()> steady_now;
-  std::function<std::int64_t()> unix_now_ms;
-  std::function<AuditId()> next_audit_id;
-  std::function<bool()> canceled;
-};
 
 namespace detail {
 
@@ -714,6 +622,672 @@ class Coordinator final {
   central::FenceToken current_fence_;
 };
 
+
+namespace {
+
+using Json = nlohmann::json;
+
+ReconciliationError snapshot_failure(ReconciliationErrorCode code,
+                                     std::string_view message) {
+  return ReconciliationError{code, std::nullopt, std::string{message}};
+}
+
+std::optional<std::string> exact_string(const Json& object,
+                                        std::string_view key) {
+  const auto found = object.find(key);
+  if (found == object.end() || !found->is_string()) return std::nullopt;
+  return found->get<std::string>();
+}
+
+std::optional<std::uint64_t> exact_u64(const Json& object,
+                                       std::string_view key) {
+  const auto found = object.find(key);
+  if (found == object.end() || !found->is_number_unsigned()) return std::nullopt;
+  const auto value = found->get<std::uint64_t>();
+  return value == 0U ? std::nullopt : std::optional{value};
+}
+
+std::optional<risk::SignedDecimal18> signed_decimal(std::string_view text) {
+  risk::DecimalSign sign = risk::DecimalSign::positive;
+  if (!text.empty() && text.front() == '-') {
+    sign = risk::DecimalSign::negative;
+    text.remove_prefix(1U);
+  }
+  auto magnitude = risk::parse_nonnegative_decimal18(text);
+  if (!magnitude) return std::nullopt;
+  if (magnitude->units == 0U) sign = risk::DecimalSign::zero;
+  auto result =
+      risk::SignedDecimal18::from_sign_and_magnitude(sign, *magnitude);
+  if (!result) return std::nullopt;
+  return *result;
+}
+
+std::string canonical_decimal(risk::Decimal18 value) {
+  std::string digits = value.units.convert_to<std::string>();
+  if (digits.size() <= 18U)
+    digits.insert(0U, 19U - digits.size(), '0');
+  digits.insert(digits.size() - 18U, 1U, '.');
+  while (digits.back() == '0') digits.pop_back();
+  if (digits.back() == '.') digits.pop_back();
+  const auto first = digits.find_first_not_of('0');
+  if (first == std::string::npos) return "0";
+  if (digits[first] == '.') return "0" + digits.substr(first);
+  return digits.substr(first);
+}
+
+std::optional<OutcomeQuantities> exact_quantities(const Json& order) {
+  const auto quantity_text = exact_string(order, "origSz");
+  const auto remaining_text = exact_string(order, "sz");
+  if (!quantity_text || !remaining_text) return std::nullopt;
+  const auto quantity = risk::parse_nonnegative_decimal18(*quantity_text);
+  const auto remaining = risk::parse_nonnegative_decimal18(*remaining_text);
+  if (!quantity || !remaining || *remaining > *quantity) return std::nullopt;
+  const auto filled = risk::checked_subtract(*quantity, *remaining);
+  if (!filled) return std::nullopt;
+  auto canonical_quantity = parse_decimal_quantity(canonical_decimal(*quantity));
+  auto canonical_filled = parse_decimal_quantity(canonical_decimal(*filled));
+  auto canonical_remaining =
+      parse_decimal_quantity(canonical_decimal(*remaining));
+  if (!canonical_quantity || !canonical_filled || !canonical_remaining)
+    return std::nullopt;
+  return OutcomeQuantities{std::move(*canonical_quantity),
+                           std::move(*canonical_filled),
+                           std::move(*canonical_remaining)};
+}
+
+Sha256Digest evidence_hash(std::string_view body) {
+  Sha256Digest::Bytes bytes{};
+  SHA256(reinterpret_cast<const unsigned char*>(body.data()), body.size(),
+         reinterpret_cast<unsigned char*>(bytes.data()));
+  return Sha256Digest{bytes};
+}
+
+std::optional<ExchangeOrderId> exchange_id(const Json& order) {
+  const auto found = order.find("oid");
+  if (found == order.end()) return std::nullopt;
+  std::string value;
+  if (found->is_number_unsigned())
+    value = std::to_string(found->get<std::uint64_t>());
+  else if (found->is_string())
+    value = found->get<std::string>();
+  else
+    return std::nullopt;
+  auto parsed = ExchangeOrderId::parse(value);
+  return parsed ? std::optional{std::move(*parsed)} : std::nullopt;
+}
+
+struct ParsedMarket {
+  std::map<std::string, std::int64_t, std::less<>> assets;
+  risk::MarketStateSnapshot snapshot;
+};
+
+std::optional<ParsedMarket> parse_market(
+    std::string_view body, std::uint64_t generation,
+    std::chrono::steady_clock::time_point fetched_at,
+    std::int64_t observed_at_ms) {
+  const Json root = Json::parse(body, nullptr, false);
+  if (root.is_discarded() || !root.is_array() || root.size() != 2U ||
+      !root[0].is_object() || !root[1].is_array())
+    return std::nullopt;
+  const auto universe = root[0].find("universe");
+  if (universe == root[0].end() || !universe->is_array() ||
+      universe->size() != root[1].size() ||
+      universe->size() > reconciliation_max_records)
+    return std::nullopt;
+
+  ParsedMarket result;
+  result.snapshot.generation = generation;
+  result.snapshot.prices.reserve(universe->size());
+  for (std::size_t index = 0; index < universe->size(); ++index) {
+    if (!(*universe)[index].is_object() || !root[1][index].is_object())
+      return std::nullopt;
+    const auto name = exact_string((*universe)[index], "name");
+    const auto mid = exact_string(root[1][index], "midPx");
+    if (!name || name->empty() || !mid || index >
+        static_cast<std::size_t>((std::numeric_limits<std::int64_t>::max)()))
+      return std::nullopt;
+    auto price = risk::parse_positive_decimal18(*mid);
+    if (!price) return std::nullopt;
+    const auto asset = static_cast<std::int64_t>(index);
+    if (!result.assets.emplace(*name, asset).second) return std::nullopt;
+    result.snapshot.prices.push_back(risk::MarketPrice{
+        asset, *price, fetched_at,
+        std::chrono::system_clock::time_point{
+            std::chrono::milliseconds{observed_at_ms}},
+        generation, true});
+  }
+  return result;
+}
+
+const RecoveryRecord* recovery_for(std::span<const RecoveryRecord> recovery,
+                                   const ClientOrderId& client_order_id) {
+  const RecoveryRecord* matched = nullptr;
+  for (const auto& record : recovery) {
+    if (record.client_order.client_order_id != client_order_id) continue;
+    if (matched != nullptr) return nullptr;
+    matched = &record;
+  }
+  return matched;
+}
+
+struct ParsedOpen {
+  std::vector<AccountOpenOrderState> account_orders;
+  std::vector<OpenOrderQuantityFact> quantities;
+  std::uint64_t watermark{};
+};
+
+std::optional<ParsedOpen> parse_exact_open_orders(
+    std::string_view body, std::span<const RecoveryRecord> recovery,
+    const ParsedMarket& market, bool require_owners = true) {
+  const Json root = Json::parse(body, nullptr, false);
+  if (root.is_discarded() || !root.is_array() ||
+      root.size() > reconciliation_max_records)
+    return std::nullopt;
+  ParsedOpen result;
+  for (const Json& row : root) {
+    if (!row.is_object()) return std::nullopt;
+    const auto cloid_text = exact_string(row, "cloid");
+    const auto coin = exact_string(row, "coin");
+    const auto side = exact_string(row, "side");
+    const auto reduce = row.find("reduceOnly");
+    const auto timestamp = exact_u64(row, "timestamp");
+    const auto quantities = exact_quantities(row);
+    const auto oid = exchange_id(row);
+    if (!cloid_text || !coin || !side)
+      return std::nullopt;
+    if (reduce == row.end() || !reduce->is_boolean() || !timestamp ||
+        !quantities || !oid)
+      return std::nullopt;
+    auto cloid = ClientOrderId::parse(*cloid_text);
+    if (!cloid) return std::nullopt;
+    const RecoveryRecord* owner = recovery_for(recovery, *cloid);
+    const auto asset = market.assets.find(*coin);
+    if (asset == market.assets.end() || (require_owners && owner == nullptr))
+      return std::nullopt;
+    const auto remaining_text = exact_string(row, "sz");
+    if (!remaining_text) return std::nullopt;
+    auto remaining = risk::parse_positive_decimal18(*remaining_text);
+    if (!remaining || (*side != "B" && *side != "A"))
+      return std::nullopt;
+    auto signed_remaining = risk::SignedDecimal18::from_sign_and_magnitude(
+        *side == "B" ? risk::DecimalSign::positive
+                      : risk::DecimalSign::negative,
+        *remaining);
+    if (!signed_remaining) return std::nullopt;
+    const auto& price =
+        market.snapshot.prices[static_cast<std::size_t>(asset->second)]
+            .reference_price;
+    if (owner != nullptr) {
+      result.account_orders.push_back(AccountOpenOrderState{
+          owner->client_order, *oid, asset->second, *signed_remaining,
+          risk::multiply(*remaining, price), reduce->get<bool>()});
+    }
+    result.quantities.push_back(
+        OpenOrderQuantityFact{*cloid, *oid, *quantities});
+    result.watermark = std::max(result.watermark, *timestamp);
+  }
+  std::sort(result.account_orders.begin(), result.account_orders.end(),
+            [](const auto& left, const auto& right) {
+              return left.client_order < right.client_order;
+            });
+  std::sort(result.quantities.begin(), result.quantities.end(),
+            [](const auto& left, const auto& right) {
+              return left.client_order_id < right.client_order_id;
+            });
+  return result;
+}
+
+std::optional<CanonicalOrderOutcome> status_outcome(std::string_view status) {
+  if (status == "open") return CanonicalOrderOutcome::open;
+  if (status == "filled") return CanonicalOrderOutcome::filled;
+  if (status == "canceled" || status == "cancelled")
+    return CanonicalOrderOutcome::canceled;
+  if (status == "rejected") return CanonicalOrderOutcome::rejected;
+  return std::nullopt;
+}
+
+std::optional<OrderEvidence> parse_order_status(
+    std::string_view body, std::string_view account,
+    const RecoveryRecord& recovery, std::int64_t observed_at_ms,
+    std::uint64_t& watermark) {
+  const Json root = Json::parse(body, nullptr, false);
+  if (root.is_discarded() || !root.is_object()) return std::nullopt;
+  const auto top_status = exact_string(root, "status");
+  if (!top_status) return std::nullopt;
+  const ReconciliationEvidence evidence{
+      EvidenceSource::startup_order_history, observed_at_ms,
+      evidence_hash(body)};
+  if (*top_status == "unknownOid") {
+    return OrderEvidence{std::string{account},
+                         recovery.client_order.client_order_id, std::nullopt,
+                         std::nullopt, {}, std::nullopt, true, evidence};
+  }
+  if (*top_status != "order") return std::nullopt;
+  const auto container = root.find("order");
+  if (container == root.end() || !container->is_object()) return std::nullopt;
+  const auto status = exact_string(*container, "status");
+  const auto timestamp = exact_u64(*container, "statusTimestamp");
+  const auto order_entry = container->find("order");
+  if (!status || !timestamp || order_entry == container->end() ||
+      !order_entry->is_object())
+    return std::nullopt;
+  const auto cloid_text = exact_string(*order_entry, "cloid");
+  const auto quantities = exact_quantities(*order_entry);
+  const auto oid = exchange_id(*order_entry);
+  const auto outcome = status_outcome(*status);
+  if (!cloid_text || !quantities || !oid || !outcome ||
+      *cloid_text != recovery.client_order.client_order_id.value())
+    return std::nullopt;
+  watermark = std::max(watermark, *timestamp);
+  return OrderEvidence{std::string{account},
+                       recovery.client_order.client_order_id, *oid, *outcome,
+                       *quantities, *timestamp, true, evidence};
+}
+
+std::optional<AccountStateSnapshot> parse_account(
+    std::string_view clearing_body, std::string_view spot_body,
+    std::string_view account, std::uint64_t generation,
+    std::uint64_t watermark,
+    std::chrono::steady_clock::time_point fetched_at,
+    const ParsedMarket& market, ParsedOpen open) {
+  const Json clearing = Json::parse(clearing_body, nullptr, false);
+  const Json spot = Json::parse(spot_body, nullptr, false);
+  if (clearing.is_discarded() || spot.is_discarded() ||
+      !clearing.is_object() || !spot.is_object())
+    return std::nullopt;
+  const auto margin_summary = clearing.find("marginSummary");
+  const auto positions = clearing.find("assetPositions");
+  const auto balances = spot.find("balances");
+  const auto withdrawable_text = exact_string(clearing, "withdrawable");
+  if (margin_summary == clearing.end() || !margin_summary->is_object() ||
+      positions == clearing.end() || !positions->is_array() ||
+      balances == spot.end() || !balances->is_array() ||
+      !withdrawable_text)
+    return std::nullopt;
+  const auto account_value_text =
+      exact_string(*margin_summary, "accountValue");
+  const auto margin_used_text =
+      exact_string(*margin_summary, "totalMarginUsed");
+  if (!account_value_text || !margin_used_text) return std::nullopt;
+  const auto account_value = signed_decimal(*account_value_text);
+  const auto withdrawable =
+      risk::parse_nonnegative_decimal18(*withdrawable_text);
+  const auto margin_used =
+      risk::parse_nonnegative_decimal18(*margin_used_text);
+  if (!account_value || !withdrawable || !margin_used) return std::nullopt;
+
+  std::map<std::int64_t, AccountAssetExposure> exposure;
+  std::vector<AccountPositionState> position_rows;
+  for (const Json& wrapper : *positions) {
+    if (!wrapper.is_object()) return std::nullopt;
+    const auto position = wrapper.find("position");
+    if (position == wrapper.end() || !position->is_object())
+      return std::nullopt;
+    const auto coin = exact_string(*position, "coin");
+    const auto size_text = exact_string(*position, "szi");
+    const auto value_text = exact_string(*position, "positionValue");
+    if (!coin || !size_text || !value_text) return std::nullopt;
+    const auto asset = market.assets.find(*coin);
+    const auto size = signed_decimal(*size_text);
+    const auto value = signed_decimal(*value_text);
+    if (asset == market.assets.end() || !size || !value ||
+        exposure.contains(asset->second))
+      return std::nullopt;
+    const risk::NotionalUnits position_notional =
+        risk::as_notional(value->magnitude());
+    exposure.emplace(asset->second,
+                     AccountAssetExposure{asset->second, position_notional,
+                                          {}, {}, position_notional});
+    position_rows.push_back(AccountPositionState{asset->second, *size});
+  }
+
+  for (const auto& order : open.account_orders) {
+    auto [entry, inserted] = exposure.try_emplace(
+        order.asset, AccountAssetExposure{order.asset, {}, {}, {}, {}});
+    auto& row = entry->second;
+    const auto added =
+        risk::checked_add_notional(row.open_order_reference_notional,
+                                   order.reserved_reference_notional);
+    const auto total =
+        risk::checked_add_notional(row.total_reference_notional,
+                                   order.reserved_reference_notional);
+    if (!added || !total) return std::nullopt;
+    row.open_order_reference_notional = *added;
+    row.total_reference_notional = *total;
+    (void)inserted;
+  }
+
+  std::vector<AccountBalanceState> balance_rows;
+  for (const Json& balance : *balances) {
+    if (!balance.is_object()) return std::nullopt;
+    const auto coin = exact_string(balance, "coin");
+    const auto total_text = exact_string(balance, "total");
+    const auto hold_text = exact_string(balance, "hold");
+    if (!coin || coin->empty() || !total_text || !hold_text)
+      return std::nullopt;
+    const auto total = risk::parse_nonnegative_decimal18(*total_text);
+    const auto hold = risk::parse_nonnegative_decimal18(*hold_text);
+    if (!total || !hold || *hold > *total) return std::nullopt;
+    const auto available = risk::checked_subtract(*total, *hold);
+    if (!available) return std::nullopt;
+    balance_rows.push_back(AccountBalanceState{*coin, *total, *hold,
+                                               *available});
+  }
+  std::sort(position_rows.begin(), position_rows.end(),
+            [](const auto& left, const auto& right) {
+              return left.asset < right.asset;
+            });
+  std::sort(balance_rows.begin(), balance_rows.end(),
+            [](const auto& left, const auto& right) {
+              return left.asset < right.asset;
+            });
+
+  std::vector<AccountAssetExposure> exposure_rows;
+  risk::NotionalUnits total_exposure{};
+  for (auto& [asset, row] : exposure) {
+    (void)asset;
+    auto next = risk::checked_add_notional(total_exposure,
+                                           row.total_reference_notional);
+    if (!next) return std::nullopt;
+    total_exposure = *next;
+    exposure_rows.push_back(std::move(row));
+  }
+  return AccountStateSnapshot{
+      std::string{account}, generation, watermark, fetched_at,
+      AccountSnapshotCoverage{true, true, true, true, true, true},
+      std::move(position_rows), std::move(balance_rows),
+      AccountMarginState{*account_value, *withdrawable, *margin_used,
+                         total_exposure},
+      std::move(exposure_rows), std::move(open.account_orders), {}};
+}
+
+}  // namespace
+
+struct RecoverySnapshotSource::State final {
+  State(AccountBinding account_binding, std::string configured_account,
+        InfoPost post,
+        std::function<std::chrono::steady_clock::time_point()> steady_clock,
+        std::function<std::int64_t()> unix_clock)
+      : binding(std::move(account_binding)),
+        account(std::move(configured_account)),
+        info_post(std::move(post)),
+        steady_now(std::move(steady_clock)),
+        unix_now_ms(std::move(unix_clock)) {}
+
+  AccountBinding binding;
+  std::string account;
+  InfoPost info_post;
+  std::function<std::chrono::steady_clock::time_point()> steady_now;
+  std::function<std::int64_t()> unix_now_ms;
+  mutable std::mutex mutex;
+  std::uint64_t generation{};
+  std::shared_ptr<const AccountStateSnapshot> account_snapshot;
+  std::shared_ptr<const risk::MarketStateSnapshot> market_snapshot;
+};
+
+RecoverySnapshotSource::RecoverySnapshotSource(std::shared_ptr<State> state)
+    : state_(std::move(state)) {}
+
+SnapshotQuery RecoverySnapshotSource::query() {
+  const std::shared_ptr<State> state = state_;
+  return [state](std::string_view account, const AccountBinding& binding,
+                 std::span<const RecoveryRecord> recovery,
+                 std::uint64_t transport_generation, std::size_t page_limit,
+                 std::size_t maximum_pages)
+             -> std::expected<SnapshotBundle, ReconciliationError> {
+    if (account != state->account || binding != state->binding ||
+        transport_generation == 0U)
+      return std::unexpected(snapshot_failure(
+          ReconciliationErrorCode::invalid_binding,
+          "snapshot account binding is invalid"));
+    if (page_limit == 0U || page_limit > reconciliation_max_page_limit ||
+        maximum_pages == 0U || maximum_pages > reconciliation_max_pages)
+      return std::unexpected(snapshot_failure(
+          ReconciliationErrorCode::pagination_limit_exceeded,
+          "snapshot pagination bounds are invalid"));
+    if (recovery.size() > page_limit * maximum_pages)
+      return std::unexpected(snapshot_failure(
+          ReconciliationErrorCode::oversized_bundle,
+          "recovery evidence request exceeds bounds"));
+    try {
+      const auto fetched_at = state->steady_now();
+      const auto observed_at_ms = state->unix_now_ms();
+      if (observed_at_ms <= 0)
+        return std::unexpected(snapshot_failure(
+            ReconciliationErrorCode::invalid_sequence,
+            "snapshot clock is invalid"));
+      std::uint64_t generation;
+      {
+        std::lock_guard lock{state->mutex};
+        if (state->generation == (std::numeric_limits<std::uint64_t>::max)())
+          return std::unexpected(snapshot_failure(
+              ReconciliationErrorCode::invalid_snapshot_generation,
+              "snapshot generation exhausted"));
+        generation = state->generation + 1U;
+      }
+
+      const std::string market_body =
+          state->info_post(Json{{"type", "metaAndAssetCtxs"}}.dump());
+      auto market =
+          parse_market(market_body, generation, fetched_at, observed_at_ms);
+      if (!market)
+        return std::unexpected(snapshot_failure(
+            ReconciliationErrorCode::incomplete_snapshot,
+            "authoritative market response is invalid"));
+
+      const std::string open_body = state->info_post(
+          Json{{"type", "frontendOpenOrders"}, {"user", account}}.dump());
+      auto legacy_open = parse_open_orders_snapshot(open_body, account);
+      auto exact_open = parse_exact_open_orders(open_body, recovery, *market);
+      if (!legacy_open || !exact_open ||
+          legacy_open->size() > page_limit * maximum_pages)
+        return std::unexpected(snapshot_failure(
+            ReconciliationErrorCode::incomplete_snapshot,
+            "authoritative open-orders response is invalid"));
+      auto open_quantity_facts = exact_open->quantities;
+
+      std::vector<OrderEvidence> evidence;
+      evidence.reserve(recovery.size());
+      std::uint64_t watermark =
+          std::max<std::uint64_t>(exact_open->watermark,
+                                 static_cast<std::uint64_t>(observed_at_ms));
+      for (const RecoveryRecord& record : recovery) {
+        const std::string status_body = state->info_post(
+            Json{{"type", "orderStatus"},
+                 {"user", account},
+                 {"oid", record.client_order.client_order_id.value()}}
+                .dump());
+        auto parsed = parse_order_status(status_body, account, record,
+                                         observed_at_ms, watermark);
+        if (!parsed)
+          return std::unexpected(snapshot_failure(
+              ReconciliationErrorCode::incomplete_snapshot,
+              "authoritative order-status response is invalid"));
+        evidence.push_back(std::move(*parsed));
+      }
+
+      const std::string clearing_body = state->info_post(
+          Json{{"type", "clearinghouseState"}, {"user", account}}.dump());
+      const std::string spot_body = state->info_post(
+          Json{{"type", "spotClearinghouseState"}, {"user", account}}.dump());
+      auto account_snapshot =
+          parse_account(clearing_body, spot_body, account, generation,
+                        watermark, fetched_at, *market, std::move(*exact_open));
+      if (!account_snapshot)
+        return std::unexpected(snapshot_failure(
+            ReconciliationErrorCode::incomplete_snapshot,
+            "authoritative account response is invalid"));
+
+      const auto open_pages = std::max<std::size_t>(
+          1U, (legacy_open->size() + page_limit - 1U) / page_limit);
+      const auto history_pages = std::max<std::size_t>(
+          1U, (evidence.size() + page_limit - 1U) / page_limit);
+      auto account_shared =
+          std::make_shared<const AccountStateSnapshot>(*account_snapshot);
+      auto market_shared =
+          std::make_shared<const risk::MarketStateSnapshot>(
+              std::move(market->snapshot));
+      {
+        std::lock_guard lock{state->mutex};
+        if (generation <= state->generation)
+          return std::unexpected(snapshot_failure(
+              ReconciliationErrorCode::invalid_snapshot_generation,
+              "snapshot publication raced a newer generation"));
+        state->generation = generation;
+        state->account_snapshot = account_shared;
+        state->market_snapshot = market_shared;
+      }
+      return SnapshotBundle{
+          std::string{account},
+          binding,
+          transport_generation,
+          watermark,
+          fetched_at,
+          std::move(*legacy_open),
+          std::move(evidence),
+          std::move(*account_snapshot),
+          SnapshotQueryCoverage{page_limit, open_pages, true},
+          SnapshotQueryCoverage{page_limit, history_pages, true},
+          ReconciliationEvidence{EvidenceSource::startup_open_orders,
+                                 observed_at_ms, evidence_hash(open_body)},
+          std::move(open_quantity_facts)};
+    } catch (...) {
+      return std::unexpected(snapshot_failure(
+          ReconciliationErrorCode::incomplete_snapshot,
+          "authoritative snapshot dependency failed"));
+    }
+  };
+}
+std::expected<void, risk::SnapshotError>
+RecoverySnapshotSource::refresh() {
+  try {
+    const auto fetched_at = state_->steady_now();
+    const auto observed_at_ms = state_->unix_now_ms();
+    if (observed_at_ms <= 0)
+      return std::unexpected(risk::SnapshotError::internal);
+    std::uint64_t generation;
+    {
+      std::lock_guard lock{state_->mutex};
+      if (state_->generation ==
+          (std::numeric_limits<std::uint64_t>::max)())
+        return std::unexpected(risk::SnapshotError::internal);
+      generation = state_->generation + 1U;
+    }
+
+    const std::string market_body =
+        state_->info_post(Json{{"type", "metaAndAssetCtxs"}}.dump());
+    auto market =
+        parse_market(market_body, generation, fetched_at, observed_at_ms);
+    if (!market)
+      return std::unexpected(risk::SnapshotError::market_unavailable);
+
+    const std::string open_body = state_->info_post(
+        Json{{"type", "frontendOpenOrders"}, {"user", state_->account}}
+            .dump());
+    auto legacy_open =
+        parse_open_orders_snapshot(open_body, state_->account);
+    auto exact_open = parse_exact_open_orders(
+        open_body, std::span<const RecoveryRecord>{}, *market, false);
+    if (!legacy_open || !exact_open ||
+        legacy_open->size() > reconciliation_max_records)
+      return std::unexpected(risk::SnapshotError::account_unavailable);
+    const auto watermark = std::max<std::uint64_t>(
+        exact_open->watermark, static_cast<std::uint64_t>(observed_at_ms));
+
+    const std::string clearing_body = state_->info_post(
+        Json{{"type", "clearinghouseState"}, {"user", state_->account}}
+            .dump());
+    const std::string spot_body = state_->info_post(
+        Json{{"type", "spotClearinghouseState"}, {"user", state_->account}}
+            .dump());
+    auto account =
+        parse_account(clearing_body, spot_body, state_->account, generation,
+                      watermark, fetched_at, *market, std::move(*exact_open));
+    if (!account)
+      return std::unexpected(risk::SnapshotError::account_unavailable);
+
+    auto account_shared =
+        std::make_shared<const AccountStateSnapshot>(std::move(*account));
+    auto market_shared =
+        std::make_shared<const risk::MarketStateSnapshot>(
+            std::move(market->snapshot));
+    {
+      std::lock_guard lock{state_->mutex};
+      if (generation <= state_->generation)
+        return std::unexpected(risk::SnapshotError::internal);
+      state_->generation = generation;
+      state_->account_snapshot = std::move(account_shared);
+      state_->market_snapshot = std::move(market_shared);
+    }
+    return {};
+  } catch (...) {
+    return std::unexpected(risk::SnapshotError::unavailable);
+  }
+}
+
+
+std::expected<std::shared_ptr<const AccountStateSnapshot>,
+              risk::SnapshotError>
+RecoverySnapshotSource::account_risk_snapshot(
+    std::string_view account) const {
+  if (account != state_->account)
+    return std::unexpected(risk::SnapshotError::account_unavailable);
+  std::lock_guard lock{state_->mutex};
+  if (!state_->account_snapshot)
+    return std::unexpected(risk::SnapshotError::account_unavailable);
+  return state_->account_snapshot;
+}
+
+std::expected<std::shared_ptr<const risk::MarketStateSnapshot>,
+              risk::SnapshotError>
+RecoverySnapshotSource::market_risk_snapshot(
+    std::span<const std::int64_t> assets) const {
+  std::lock_guard lock{state_->mutex};
+  if (!state_->market_snapshot)
+    return std::unexpected(risk::SnapshotError::market_unavailable);
+  risk::MarketStateSnapshot filtered{state_->market_snapshot->generation, {}};
+  filtered.prices.reserve(assets.size());
+  for (const std::int64_t asset : assets) {
+    const auto found = std::lower_bound(
+        state_->market_snapshot->prices.begin(),
+        state_->market_snapshot->prices.end(), asset,
+        [](const risk::MarketPrice& price, std::int64_t wanted) {
+          return price.asset < wanted;
+        });
+    if (found == state_->market_snapshot->prices.end() ||
+        found->asset != asset)
+      return std::unexpected(risk::SnapshotError::market_unavailable);
+    if (!filtered.prices.empty() &&
+        filtered.prices.back().asset >= found->asset)
+      return std::unexpected(risk::SnapshotError::internal);
+    filtered.prices.push_back(*found);
+  }
+  return std::make_shared<const risk::MarketStateSnapshot>(
+      std::move(filtered));
+}
+
+std::expected<std::shared_ptr<RecoverySnapshotSource>, FailureCode>
+make_authoritative_recovery_snapshot_source(
+    AccountBinding account_binding, std::string configured_account,
+    InfoPost info_post,
+    std::function<std::chrono::steady_clock::time_point()> steady_now,
+    std::function<std::int64_t()> unix_now_ms) {
+  if (configured_account.empty() || account_binding.network.value().empty() ||
+      !info_post || !steady_now || !unix_now_ms)
+    return std::unexpected(FailureCode::invalid_configuration);
+  auto state = std::make_shared<RecoverySnapshotSource::State>(
+      std::move(account_binding), std::move(configured_account),
+      std::move(info_post), std::move(steady_now), std::move(unix_now_ms));
+  return std::shared_ptr<RecoverySnapshotSource>(
+      new RecoverySnapshotSource{std::move(state)});
+}
+Invocation make_startup_recovery_invocation(Config config,
+                                            Dependencies dependencies) {
+  return [coordinator = Coordinator{std::move(config),
+                                    std::move(dependencies)}]() mutable {
+    return coordinator.run();
+  };
+}
+
 }  // namespace hyperliquid::runtime::startup_recovery
 
-#endif

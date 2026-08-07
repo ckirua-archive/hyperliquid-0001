@@ -1,23 +1,28 @@
+#include "account_lease.hpp"
 #include "backpressure.hpp"
 #include "command_router.hpp"
 #include "engine.hpp"
 #include "evm_signer.hpp"
 #include "hyperliquid.hpp"
 #include "hyperliquid_ws.hpp"
+#include "startup_lifecycle.hpp"
 #include "signed_action.hpp"
 
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/post.hpp>
 
+#include <openssl/sha.h>
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <charconv>
 #include <chrono>
+#include <expected>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <new>
@@ -26,6 +31,7 @@
 #include <string_view>
 #include <system_error>
 #include <utility>
+#include <span>
 #include <vector>
 
 namespace {
@@ -139,16 +145,9 @@ using Clock = std::chrono::steady_clock;
 using Nanoseconds = std::chrono::nanoseconds;
 
 constexpr central::ClientId kClientId = 1U;
-constexpr std::string_view kToken = "engine-benchmark-token";
-constexpr std::string_view kAuthRequest =
-    R"({"op":"auth","token":"engine-benchmark-token"})";
 constexpr std::string_view kPingRequest = R"({"op":"ping"})";
 constexpr std::string_view kPrivateRequest = R"({"op":"private"})";
-constexpr std::string_view kAuthResponse =
-    R"({"ok":true,"event":"authenticated"})";
 constexpr std::string_view kPingResponse = R"({"ok":true,"event":"pong"})";
-constexpr std::string_view kPrivateResponse =
-    R"({"ok":true,"event":"private-complete"})";
 constexpr std::string_view kOrderCommand =
     R"({"op":"place_order","asset":3,"is_buy":true,"price":"100.5","size":"2","reduce_only":false,"time_in_force":"Gtc"})";
 constexpr std::string_view kDummyAction =
@@ -159,6 +158,377 @@ constexpr std::string_view kFixturePrivateKey =
     "0x0123456789012345678901234567890123456789012345678901234567890123";
 constexpr std::size_t kDefaultMessages = 100'000U;
 constexpr std::size_t kMaximumMessages = 1'000'000U;
+
+[[nodiscard]] central::AuthenticatedConnection authentication() {
+  auto principal = central::PrincipalId::parse("benchmark/client");
+  if (!principal.has_value()) std::abort();
+  const auto authenticated_at =
+      std::chrono::system_clock::time_point{std::chrono::seconds{100}};
+  return {kClientId, std::move(*principal), central::AuthMethod::bearer,
+          "benchmark-credential", authenticated_at,
+          authenticated_at + std::chrono::hours{1}, true};
+}
+
+[[nodiscard]] hyperliquid::PersistedOrderOutcome accepted_outcome() {
+  auto principal = central::PrincipalId::parse("benchmark/client");
+  if (!principal.has_value()) std::abort();
+  return {
+      {
+          hyperliquid::CanonicalOrderOutcome::accepted,
+          hyperliquid::OutcomeSource::exchange_response,
+          hyperliquid::OutcomeFailureCategory::none,
+          hyperliquid::OutcomeReason::acknowledged,
+          {std::move(*principal), "benchmark-request", "benchmark-order", {},
+           1U},
+          {},
+          {},
+          hyperliquid::SubmissionPhase::awaiting_reply,
+          false,
+          false,
+          false,
+      },
+      1U,
+      {},
+  };
+}
+
+class BenchmarkLeaseClock final : public hyperliquid::runtime::LeaseClock {
+ public:
+  [[nodiscard]] hyperliquid::runtime::LeaseTime now() const noexcept override {
+    return {};
+  }
+};
+
+class BenchmarkEpochLedger final : public hyperliquid::DurableEpochLedger {
+ public:
+  explicit BenchmarkEpochLedger(hyperliquid::AccountBinding binding)
+      : binding_(std::move(binding)) {}
+
+  hyperliquid::StoreResult<std::uint64_t> advance_epoch(
+      const hyperliquid::AccountBinding& binding,
+      std::optional<std::uint64_t> observed) override {
+    if (binding != binding_) {
+      return std::unexpected(hyperliquid::StoreError{
+          hyperliquid::StoreErrorCode::account_mismatch,
+          hyperliquid::TransactionBoundary::epoch_install});
+    }
+    highest_ = std::max(highest_, observed.value_or(0U)) + 1U;
+    return highest_;
+  }
+
+ private:
+  hyperliquid::AccountBinding binding_;
+  std::uint64_t highest_{};
+};
+
+class BenchmarkLeaseDurability final
+    : public hyperliquid::runtime::AccountLeaseDurability {
+ public:
+  explicit BenchmarkLeaseDurability(hyperliquid::AccountBinding binding)
+      : binding_(std::move(binding)) {}
+
+  [[nodiscard]] const hyperliquid::AccountBinding& account_binding()
+      const noexcept override {
+    return binding_;
+  }
+
+  std::expected<central::FenceToken, hyperliquid::runtime::LeaseError>
+  install_epoch(const hyperliquid::AccountBinding& binding,
+                std::uint64_t epoch,
+                hyperliquid::runtime::LeaseTime) override {
+    if (binding != binding_) {
+      return std::unexpected(
+          hyperliquid::runtime::LeaseError::account_mismatch);
+    }
+    current_ = {.fence_epoch = epoch, .fence_counter = 0U};
+    grant_.reset();
+    return current_;
+  }
+
+  std::expected<hyperliquid::runtime::LeaseGrant,
+                hyperliquid::runtime::LeaseError>
+  acquire(const hyperliquid::AccountBinding& binding,
+          hyperliquid::runtime::LeaseHolderId holder,
+          hyperliquid::runtime::HostBootId boot, std::uint64_t epoch,
+          hyperliquid::runtime::LeaseTime now, std::chrono::milliseconds ttl,
+          std::chrono::milliseconds quarantine) override {
+    if (binding != binding_) {
+      return std::unexpected(
+          hyperliquid::runtime::LeaseError::account_mismatch);
+    }
+    if (epoch != current_.fence_epoch) {
+      return std::unexpected(hyperliquid::runtime::LeaseError::stale_epoch);
+    }
+    ++current_.fence_counter;
+    grant_ = hyperliquid::runtime::LeaseGrant{
+        .account = binding_,
+        .holder = holder,
+        .host_boot = boot,
+        .token = current_,
+        .lease_generation = 1U,
+        .acquired_at = now,
+        .renewed_at = now,
+        .expires_at = now + ttl,
+        .takeover_not_before = now + ttl + quarantine};
+    return *grant_;
+  }
+
+  std::expected<hyperliquid::runtime::LeaseGrant,
+                hyperliquid::runtime::LeaseError>
+  renew(const hyperliquid::runtime::LeaseGrant& expected,
+        hyperliquid::runtime::LeaseTime now,
+        std::chrono::milliseconds ttl) override {
+    if (!grant_ || expected.token != grant_->token) {
+      return std::unexpected(hyperliquid::runtime::LeaseError::stale_fence);
+    }
+    grant_->renewed_at = now;
+    grant_->expires_at = now + ttl;
+    return *grant_;
+  }
+
+  std::expected<void, hyperliquid::runtime::LeaseError> release(
+      const hyperliquid::runtime::LeaseGrant& expected,
+      hyperliquid::runtime::LeaseTime,
+      hyperliquid::runtime::LeaseReleaseReason reason) override {
+    if (!grant_ || expected.token != grant_->token) {
+      return std::unexpected(hyperliquid::runtime::LeaseError::stale_fence);
+    }
+    released_ = reason;
+    return {};
+  }
+
+  std::expected<hyperliquid::runtime::LeaseStatus,
+                hyperliquid::runtime::LeaseError>
+  inspect(const hyperliquid::AccountBinding& binding) const override {
+    if (binding != binding_) {
+      return std::unexpected(
+          hyperliquid::runtime::LeaseError::account_mismatch);
+    }
+    return hyperliquid::runtime::LeaseStatus{
+        .grant = grant_,
+        .release_reason = released_,
+        .current_fence = current_};
+  }
+
+ private:
+  hyperliquid::AccountBinding binding_;
+  central::FenceToken current_{};
+  std::optional<hyperliquid::runtime::LeaseGrant> grant_;
+  std::optional<hyperliquid::runtime::LeaseReleaseReason> released_;
+};
+
+class BenchmarkLifecycleClock final : public central::LifecycleClock {
+ public:
+  [[nodiscard]] std::chrono::steady_clock::time_point now()
+      const noexcept override {
+    return {};
+  }
+};
+
+class BenchmarkScheduler final : public central::RetryScheduler {
+ public:
+  central::ScheduledTaskId schedule_at(
+      std::chrono::steady_clock::time_point,
+      std::function<void()>) override {
+    return next_++;
+  }
+  void cancel(central::ScheduledTaskId) noexcept override {}
+
+ private:
+  central::ScheduledTaskId next_{1U};
+};
+
+class BenchmarkJitter final : public central::JitterSource {
+ public:
+  [[nodiscard]] double next() override { return 0.0; }
+};
+
+class BenchmarkServingLifecycle final {
+ public:
+  BenchmarkServingLifecycle(std::uint64_t generation,
+                            central::FenceToken fence)
+      : generation_(generation),
+        coordinator_("benchmark-account", generation, clock_, scheduler_,
+                     jitter_) {
+    coordinator_.start();
+    apply(central::DependencyEvent::Kind::configuration_validated);
+    apply(central::DependencyEvent::Kind::signer_validated);
+    apply(central::DependencyEvent::Kind::authentication_validated);
+    apply(central::DependencyEvent::Kind::secret_validated);
+    apply(central::DependencyEvent::Kind::store_opened);
+    apply(central::DependencyEvent::Kind::audit_validated);
+    apply(central::DependencyEvent::Kind::writer_lock_acquired);
+    apply(central::DependencyEvent::Kind::writer_lease_acquired, 1U, fence);
+    apply(central::DependencyEvent::Kind::private_egress_enabled);
+    apply(central::DependencyEvent::Kind::upstream_connected, 1U, std::nullopt,
+          1U);
+    apply(central::DependencyEvent::Kind::recovery_scan_completed, 1U);
+    apply(central::DependencyEvent::Kind::projection_current, 1U);
+    apply(central::DependencyEvent::Kind::risk_validated, 1U);
+    apply(central::DependencyEvent::Kind::kill_switch_disengaged, 1U);
+    apply(central::DependencyEvent::Kind::snapshot_committed, 1U, std::nullopt,
+          std::nullopt, 1U);
+    if (!coordinator_.snapshot().ready) std::abort();
+  }
+
+  central::LifecycleWriteGate& gate() noexcept {
+    return coordinator_.write_gate();
+  }
+
+ private:
+  void apply(
+      central::DependencyEvent::Kind kind,
+      std::uint64_t dependency_generation = 0U,
+      std::optional<central::FenceToken> fence = std::nullopt,
+      std::optional<std::uint64_t> transport = std::nullopt,
+      std::optional<std::uint64_t> snapshot = std::nullopt) {
+    const auto current = coordinator_.snapshot();
+    central::DependencyEvent event{
+        .kind = kind,
+        .lifecycle_generation = generation_,
+        .dependency_generation = dependency_generation};
+    event.fence_token =
+        fence ? fence
+              : (current.guards.fence_token == central::FenceToken{}
+                     ? std::nullopt
+                     : std::optional{current.guards.fence_token});
+    event.transport_generation =
+        transport ? transport
+                  : (current.guards.transport_generation == 0U
+                         ? std::nullopt
+                         : std::optional{current.guards.transport_generation});
+    event.snapshot_generation =
+        snapshot ? snapshot
+                 : (current.guards.snapshot_generation == 0U
+                        ? std::nullopt
+                        : std::optional{current.guards.snapshot_generation});
+    if (coordinator_.on_event(event) != central::EventDisposition::applied) {
+      std::abort();
+    }
+  }
+
+  std::uint64_t generation_;
+  BenchmarkLifecycleClock clock_;
+  BenchmarkScheduler scheduler_;
+  BenchmarkJitter jitter_;
+  central::StartupCoordinator coordinator_;
+};
+
+class BenchmarkTokenFactory : public hyperliquid::DurableOrderStore {
+ public:
+  static hyperliquid::SubmissionToken make(
+      hyperliquid::AccountBinding account, hyperliquid::RequestKey request,
+      central::FenceToken fence) {
+    return mint_submission_token(std::move(account), std::move(request), 1U,
+                                 fence);
+  }
+};
+
+struct BenchmarkSubmissionProofs {
+  central::LifecycleWritePermit lifecycle;
+  hyperliquid::runtime::FencedSubmissionPermit fenced;
+  hyperliquid::SubmissionToken token;
+};
+
+class BenchmarkProofFixture final {
+ public:
+  static constexpr std::uint64_t lifecycle_generation = 7U;
+
+  BenchmarkProofFixture()
+      : binding_(account_binding()),
+        durability_(binding_),
+        ledger_(binding_),
+        leases_(durability_, ledger_, lease_clock_),
+        fence_(leases_) {
+    const auto installed = leases_.prepare_epoch(std::nullopt);
+    if (!installed.has_value()) std::abort();
+    hyperliquid::runtime::LeaseHolderId holder;
+    holder.bytes.fill(std::byte{0x11});
+    hyperliquid::runtime::HostBootId boot;
+    boot.bytes.fill(std::byte{0x22});
+    auto acquired =
+        leases_.acquire(holder, boot, std::chrono::seconds{60},
+                        std::chrono::milliseconds{0});
+    if (!acquired.has_value()) std::abort();
+    grant_.emplace(std::move(*acquired));
+    lifecycle_.emplace(lifecycle_generation, grant_->token);
+  }
+
+  central::LifecycleWriteGate& lifecycle_gate() noexcept {
+    return lifecycle_->gate();
+  }
+  hyperliquid::runtime::SubmissionFence& submission_fence() noexcept {
+    return fence_;
+  }
+
+  BenchmarkSubmissionProofs issue(
+      const hyperliquid::SubmissionContext& context) {
+    auto request_id =
+        hyperliquid::RequestId::parse(context.correlation.request_id);
+    auto reservation = hyperliquid::RiskReservationId::parse(
+        "risk-" + context.correlation.request_id);
+    if (!request_id.has_value() || !reservation.has_value()) std::abort();
+    hyperliquid::RequestKey request{
+        .principal_id = context.correlation.principal_id,
+        .request_id = std::move(*request_id)};
+    auto lifecycle = lifecycle_->gate().try_acquire();
+    auto fenced =
+        fence_.issue(*grant_, lifecycle_generation, request,
+                     std::move(*reservation), std::chrono::milliseconds{1});
+    if (!lifecycle.has_value() || !fenced.has_value()) std::abort();
+    auto token = BenchmarkTokenFactory::make(binding_, std::move(request),
+                                             grant_->token);
+    return {std::move(*lifecycle), std::move(*fenced), std::move(token)};
+  }
+
+ private:
+  static hyperliquid::AccountBinding account_binding() {
+    auto network = hyperliquid::NetworkId::parse("testnet");
+    if (!network.has_value()) std::abort();
+    constexpr std::string_view account = "benchmark-account";
+    std::array<unsigned char, SHA256_DIGEST_LENGTH> digest{};
+    SHA256(reinterpret_cast<const unsigned char*>(account.data()),
+           account.size(), digest.data());
+    hyperliquid::Sha256Digest::Bytes fingerprint{};
+    std::ranges::transform(digest, fingerprint.begin(),
+                           [](unsigned char value) {
+                             return static_cast<std::byte>(value);
+                           });
+    return {std::move(*network),
+            hyperliquid::Sha256Digest{std::move(fingerprint)}};
+  }
+
+  hyperliquid::AccountBinding binding_;
+  BenchmarkLeaseClock lease_clock_;
+  BenchmarkLeaseDurability durability_;
+  BenchmarkEpochLedger ledger_;
+  hyperliquid::runtime::AccountLeaseStore leases_;
+  hyperliquid::runtime::SubmissionFence fence_;
+  std::optional<hyperliquid::runtime::LeaseGrant> grant_;
+  std::optional<BenchmarkServingLifecycle> lifecycle_;
+};
+
+hyperliquid::SubmissionContext benchmark_submission_context(
+    std::uint64_t request_number) {
+  auto principal = central::PrincipalId::parse("benchmark/client");
+  auto quantity = hyperliquid::parse_decimal_quantity("1");
+  if (!principal.has_value() || !quantity.has_value()) std::abort();
+  return {
+      .correlation =
+          {
+              .principal_id = std::move(*principal),
+              .request_id = "request-" + std::to_string(request_number),
+              .client_order_id = "order-" + std::to_string(request_number),
+              .exchange_order_id = std::nullopt,
+              .transport_id = 0U,
+          },
+      .kind = hyperliquid::OrderGatewayEventKind::placement,
+      .phase = hyperliquid::SubmissionPhase::reserved,
+      .requested_quantities = {.quantity = std::move(*quantity)},
+      .last_exchange_sequence = std::nullopt,
+      .last_committed_outcome = std::nullopt,
+  };
+}
 
 struct Measurement {
   std::size_t messages{};
@@ -251,18 +621,18 @@ template <typename Operation>
   central::EngineConfig config;
   config.messages_per_second = 1.0e12;
   config.burst = static_cast<double>(messages + 1U);
-  config.shared_token = kToken;
   return config;
 }
 
-[[nodiscard]] Measurement benchmark_authentication(std::size_t messages) {
-  SinkState state{kAuthResponse};
+[[nodiscard]] Measurement benchmark_authenticated_control_delivery(
+    std::size_t messages) {
+  SinkState state{kPingResponse};
   central::Engine<ResponseSink> engine(engine_config(messages));
-  engine.attach(kClientId, ResponseSink{&state});
+  engine.attach(authentication(), ResponseSink{&state});
 
   auto measurement = measure(messages, [&](std::size_t) {
     const auto before = state.responses;
-    engine.receive(kClientId, kAuthRequest);
+    engine.receive(kClientId, kPingRequest);
     return state.valid && state.responses == before + 1U;
   });
   measurement.valid = measurement.valid && state.responses == messages;
@@ -318,25 +688,27 @@ template <typename Operation>
 [[nodiscard]] Measurement benchmark_async_callback_delivery(
     std::size_t messages) {
   boost::asio::io_context io;
-  SinkState state{kAuthResponse};
+  const std::string private_response =
+      serialize_client_outcome(accepted_outcome());
+  SinkState state{private_response};
   std::size_t handler_calls = 0U;
   auto config = engine_config(messages + 1U);
   config.private_async_handler =
-      [&](central::ClientId id, std::string_view request,
+      [&](const central::AuthenticatedConnection& authenticated,
+          std::string_view request,
           central::EngineConfig::PrivateCompletion completion) {
         ++handler_calls;
-        if (id != kClientId || request != kPrivateRequest) state.valid = false;
+        if (authenticated.connection_id != kClientId ||
+            request != kPrivateRequest) {
+          state.valid = false;
+        }
         boost::asio::post(
             io, [completion = std::move(completion)]() mutable {
-              completion(std::string(kPrivateResponse));
+              completion(accepted_outcome());
             });
       };
   central::Engine<ResponseSink> engine(std::move(config));
-  engine.attach(kClientId, ResponseSink{&state});
-  engine.receive(kClientId, kAuthRequest);
-  if (state.responses != 1U || !state.valid) state.valid = false;
-  state.expected = kPrivateResponse;
-  state.responses = 0U;
+  engine.attach(authentication(), ResponseSink{&state});
 
   auto measurement = measure(messages, [&](std::size_t) {
     const auto responses_before = state.responses;
@@ -396,6 +768,7 @@ struct WebSocketFixtureState {
     std::size_t messages) {
   boost::asio::io_context io;
   WebSocketFixtureState state;
+  BenchmarkProofFixture proofs;
   constexpr std::size_t kGatewayBatchSize = 1'024U;
   const auto make_gateway = [&](std::uint64_t first_request_id) {
     hyperliquid::WebSocketConfig config;
@@ -414,12 +787,16 @@ struct WebSocketFixtureState {
       }
     };
     return std::make_unique<hyperliquid::HyperliquidWebSocketGateway>(
-        io, std::move(config));
+        io, proofs.lifecycle_gate(), proofs.submission_fence(),
+        std::move(config));
   };
   auto gateway = make_gateway(700U);
-  const auto callback = [&state](hyperliquid::SubmitResult result) {
+  const auto callback = [&state](hyperliquid::NormalizedOrderOutcome outcome) {
     ++state.callbacks;
-    if (!result.ok()) state.valid = false;
+    if (outcome.outcome !=
+        hyperliquid::CanonicalOrderOutcome::accepted) {
+      state.valid = false;
+    }
   };
 
   auto measurement = measure(messages, [&](std::size_t index) {
@@ -431,7 +808,14 @@ struct WebSocketFixtureState {
     const auto writes_before = state.writes;
     const auto callbacks_before = state.callbacks;
     io.restart();
-    gateway->submit(std::string(kDummyAction), "benchmark-signature", callback);
+    auto context = benchmark_submission_context(
+        static_cast<std::uint64_t>(index) + 1U);
+    auto submission_proofs = proofs.issue(context);
+    gateway->submit(
+        std::string(kDummyAction), "benchmark-signature", std::move(context),
+        std::move(submission_proofs.lifecycle),
+        std::move(submission_proofs.fenced),
+        std::move(submission_proofs.token), callback);
     const bool queued =
         state.writes == writes_before && state.callbacks == callbacks_before;
     const auto dispatched = io.run_one();
@@ -441,11 +825,14 @@ struct WebSocketFixtureState {
 
     std::array<char, 64U> response{};
     const auto handled =
-        gateway->handle_response(response_for_id(state.expected_id, response));
+        hyperliquid::WebSocketResponseParserTestHarness::ingest(
+            *gateway, response_for_id(state.expected_id, response));
     const auto drained = io.poll();
     return queued && written && state.valid && drained == 1U &&
            handled.status == hyperliquid::WebSocketResponseStatus::delivered &&
-           handled.id == state.expected_id && handled.result.ok() &&
+           handled.id == state.expected_id && handled.normalized.has_value() &&
+           handled.normalized->outcome ==
+               hyperliquid::CanonicalOrderOutcome::accepted &&
            state.callbacks == callbacks_before + 1U &&
            gateway->pending_size() == 0U &&
            gateway->pending_write_size() == 0U;
@@ -460,13 +847,9 @@ struct WebSocketFixtureState {
 
 [[nodiscard]] Measurement benchmark_control_message_allocations(
     std::size_t messages) {
-  SinkState state{kAuthResponse};
+  SinkState state{kPingResponse};
   central::Engine<ResponseSink> engine(engine_config(messages + 1U));
-  engine.attach(kClientId, ResponseSink{&state});
-  engine.receive(kClientId, kAuthRequest);
-  if (state.responses != 1U || !state.valid) state.valid = false;
-  state.expected = kPingResponse;
-  state.responses = 0U;
+  engine.attach(authentication(), ResponseSink{&state});
 
   auto measurement = measure(messages, [&](std::size_t) {
     const auto before = state.responses;
@@ -539,7 +922,8 @@ int main(int argc, char** argv) {
     valid = measurement.valid && valid;
   };
 
-  run("authentication", benchmark_authentication);
+  run("authenticated_control_delivery",
+      benchmark_authenticated_control_delivery);
   run("strict_command_parsing", benchmark_strict_command_parsing);
   run("secp256k1_signing_action_construction",
       benchmark_signing_and_construction);

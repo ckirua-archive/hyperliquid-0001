@@ -2,26 +2,10 @@
 
 #include <array>
 #include <initializer_list>
-#include <limits>
 #include <string_view>
 #include <utility>
 
 namespace central {
-
-std::string_view to_string(HealthLifecycle state) noexcept {
-  switch (state) {
-    case HealthLifecycle::starting:
-      return "starting";
-    case HealthLifecycle::ready:
-      return "ready";
-    case HealthLifecycle::draining:
-      return "draining";
-    case HealthLifecycle::stopped:
-      return "stopped";
-  }
-  return "starting";
-}
-
 namespace {
 
 bool nonzero(FenceToken token) noexcept {
@@ -52,18 +36,6 @@ bool all_serving_guards(const LifecycleGuards& guards) noexcept {
          guards.snapshot_generation != 0U;
 }
 
-HealthLifecycle compatibility_state(LifecycleState state) noexcept {
-  switch (state) {
-    case LifecycleState::serving:
-      return HealthLifecycle::ready;
-    case LifecycleState::draining:
-      return HealthLifecycle::draining;
-    case LifecycleState::stopped:
-      return HealthLifecycle::stopped;
-    default:
-      return HealthLifecycle::starting;
-  }
-}
 
 constexpr std::size_t readiness_reason_count =
     static_cast<std::size_t>(ReadinessReason::count);
@@ -156,6 +128,11 @@ DependencyCondition dependency_condition(
   return DependencyCondition::unknown;
 }
 
+DependencyCondition generation_condition(bool current) noexcept {
+  return current ? DependencyCondition::healthy
+                 : DependencyCondition::unhealthy;
+}
+
 std::string_view condition_name(DependencyCondition condition) noexcept {
   switch (condition) {
     case DependencyCondition::unknown:
@@ -174,112 +151,6 @@ HealthState::HealthState(ImmutableLifecycleSnapshot snapshot) noexcept {
   static_cast<void>(publish_lifecycle_snapshot(std::move(snapshot)));
 }
 
-bool HealthState::transition(Lifecycle target) noexcept {
-  if (lifecycle_managed()) return false;
-  auto current = state_.load(std::memory_order_acquire);
-  for (;;) {
-    if (current == target) return true;
-    if (static_cast<std::uint8_t>(target) <
-        static_cast<std::uint8_t>(current)) {
-      return false;
-    }
-    if (state_.compare_exchange_weak(current, target,
-                                      std::memory_order_acq_rel,
-                                      std::memory_order_acquire)) {
-      return true;
-    }
-  }
-}
-
-HealthState::Lifecycle HealthState::state() const noexcept {
-  if (const auto current = lifecycle_snapshot()) {
-    return compatibility_state(current->state);
-  }
-  return state_.load(std::memory_order_acquire);
-}
-
-bool HealthState::is_ready() const noexcept {
-  if (const auto current = lifecycle_snapshot()) {
-    const auto reasons = normalized_reasons(*current);
-    return lifecycle_ready(*current, reasons);
-  }
-  return state() == Lifecycle::ready;
-}
-
-bool HealthState::is_live() const noexcept {
-  if (const auto current = lifecycle_snapshot()) {
-    const auto reasons = normalized_reasons(*current);
-    return lifecycle_live(*current, reasons);
-  }
-  return state() != Lifecycle::stopped;
-}
-
-void HealthState::increment(std::atomic<std::uint64_t>& value,
-                            std::uint64_t count) noexcept {
-  if (count == 0) return;
-  auto current = value.load(std::memory_order_relaxed);
-  for (;;) {
-    const auto maximum = (std::numeric_limits<std::uint64_t>::max)();
-    const auto next = count > maximum - current ? maximum : current + count;
-    if (value.compare_exchange_weak(current, next, std::memory_order_relaxed,
-                                     std::memory_order_relaxed)) {
-      return;
-    }
-  }
-}
-
-void HealthState::decrement(std::atomic<std::uint64_t>& value,
-                            std::uint64_t count) noexcept {
-  if (count == 0) return;
-  auto current = value.load(std::memory_order_relaxed);
-  for (;;) {
-    const auto next = current < count ? 0 : current - count;
-    if (value.compare_exchange_weak(current, next, std::memory_order_relaxed,
-                                     std::memory_order_relaxed)) {
-      return;
-    }
-  }
-}
-
-void HealthState::client_connected(std::uint64_t count) noexcept {
-  increment(active_clients_, count);
-}
-
-void HealthState::client_disconnected(std::uint64_t count) noexcept {
-  decrement(active_clients_, count);
-}
-
-void HealthState::request_started(std::uint64_t count) noexcept {
-  increment(pending_requests_, count);
-}
-
-void HealthState::request_completed(std::uint64_t count) noexcept {
-  decrement(pending_requests_, count);
-}
-
-std::uint64_t HealthState::active_clients() const noexcept {
-  if (const auto current = lifecycle_snapshot()) {
-    return current->active_clients;
-  }
-  return active_clients_.load(std::memory_order_relaxed);
-}
-
-std::uint64_t HealthState::pending_requests() const noexcept {
-  if (const auto current = lifecycle_snapshot()) {
-    return current->pending_requests;
-  }
-  return pending_requests_.load(std::memory_order_relaxed);
-}
-
-HealthState::Snapshot HealthState::snapshot() const noexcept {
-  if (const auto current = lifecycle_snapshot()) {
-    return Snapshot{compatibility_state(current->state),
-                    current->active_clients, current->pending_requests};
-  }
-  return Snapshot{state_.load(std::memory_order_acquire),
-                  active_clients_.load(std::memory_order_relaxed),
-                  pending_requests_.load(std::memory_order_relaxed)};
-}
 
 bool HealthState::publish_lifecycle_snapshot(
     ImmutableLifecycleSnapshot candidate) noexcept {
@@ -321,34 +192,9 @@ HealthState::ImmutableLifecycleSnapshot HealthState::lifecycle_snapshot()
   return lifecycle_snapshot_.load(std::memory_order_acquire);
 }
 
-bool HealthState::lifecycle_managed() const noexcept {
-  return static_cast<bool>(lifecycle_snapshot());
-}
-
-void HealthState::reset() noexcept {
-  active_clients_.store(0, std::memory_order_relaxed);
-  pending_requests_.store(0, std::memory_order_relaxed);
-  state_.store(Lifecycle::starting, std::memory_order_release);
-  lifecycle_snapshot_.store(ImmutableLifecycleSnapshot{},
-                            std::memory_order_release);
-}
 
 namespace {
 
-void append_snapshot(std::string& output, const HealthSnapshot& snapshot,
-                     std::string_view predicate_name, bool predicate) {
-  output += R"({")";
-  output += predicate_name;
-  output += R"(":)";
-  output += predicate ? "true" : "false";
-  output += R"(,"state":")";
-  output += to_string(snapshot.state);
-  output += R"(","active_clients":)";
-  output += std::to_string(snapshot.active_clients);
-  output += R"(,"pending_requests":)";
-  output += std::to_string(snapshot.pending_requests);
-  output.push_back('}');
-}
 
 void append_dependency(std::string& output, bool& first,
                        std::string_view name,
@@ -498,43 +344,51 @@ void append_lifecycle_snapshot(
       output, first, "kill_switch",
       dependency_condition(guards.kill_switch_disengaged, reasons,
                            {ReadinessReason::kill_switch_engaged}));
+  output += R"(},"generations":{)";
+  first = true;
+  append_dependency(output, first, "signer",
+                    generation_condition(guards.lifecycle_generation != 0U));
+  append_dependency(output, first, "store",
+                    generation_condition(guards.lifecycle_generation != 0U));
+  append_dependency(output, first, "lease",
+                    generation_condition(nonzero(guards.fence_token)));
+  append_dependency(output, first, "feed",
+                    generation_condition(guards.snapshot_generation != 0U));
+  append_dependency(output, first, "recovery",
+                    generation_condition(guards.snapshot_generation != 0U));
+  append_dependency(output, first, "audit",
+                    generation_condition(guards.lifecycle_generation != 0U));
+  append_dependency(output, first, "gateway",
+                    generation_condition(guards.transport_generation != 0U));
+  append_dependency(output, first, "projection",
+                    generation_condition(guards.snapshot_generation != 0U));
   output += "}}";
 }
 
 }  // namespace
 
-std::string HealthState::live_json() const {
-  if (const auto current = lifecycle_snapshot()) {
-    const auto reasons = normalized_reasons(*current);
-    std::string output;
-    output.reserve(max_json_size);
-    append_lifecycle_snapshot(output, *current, reasons, "live",
-                              lifecycle_live(*current, reasons));
-    return output;
+HealthResponse HealthState::response(HealthRoute route) const {
+  const auto current = lifecycle_snapshot();
+  const std::string_view predicate_name =
+      route == HealthRoute::ready ? "ready" : "live";
+  if (!current) {
+    std::string body;
+    body.reserve(192U);
+    body += R"({")";
+    body += predicate_name;
+    body +=
+        R"(":false,"state":"stopped","reason":"internal_failure","reasons":["internal_failure"],"generation":0,"active_clients":0,"pending_requests":0,"dependencies":{},"generations":{}})";
+    return HealthResponse{503, std::move(body)};
   }
-  const auto current = snapshot();
-  std::string output;
-  output.reserve(96);
-  append_snapshot(output, current, "live", current.live());
-  return output;
-}
 
-std::string HealthState::health_json() const { return live_json(); }
-
-std::string HealthState::readiness_json() const {
-  if (const auto current = lifecycle_snapshot()) {
-    const auto reasons = normalized_reasons(*current);
-    std::string output;
-    output.reserve(max_json_size);
-    append_lifecycle_snapshot(output, *current, reasons, "ready",
-                              lifecycle_ready(*current, reasons));
-    return output;
-  }
-  const auto current = snapshot();
-  std::string output;
-  output.reserve(96);
-  append_snapshot(output, current, "ready", current.ready());
-  return output;
+  const auto reasons = normalized_reasons(*current);
+  const bool predicate =
+      route == HealthRoute::ready ? lifecycle_ready(*current, reasons)
+                                  : lifecycle_live(*current, reasons);
+  std::string body;
+  body.reserve(max_json_size);
+  append_lifecycle_snapshot(body, *current, reasons, predicate_name, predicate);
+  return HealthResponse{predicate ? 200 : 503, std::move(body)};
 }
 
 }  // namespace central

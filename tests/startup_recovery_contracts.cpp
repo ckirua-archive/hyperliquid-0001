@@ -799,6 +799,7 @@ void nonempty_run_uses_authoritative_lifecycle_dispatcher() {
   }
   assert(lifecycle.snapshot().state ==
          central::LifecycleState::recovering_requests);
+  assert(!lifecycle.snapshot().ready);
 
   Harness harness;
   harness.state.records = {record("request-real", "client-real")};
@@ -819,6 +820,15 @@ void nonempty_run_uses_authoritative_lifecycle_dispatcher() {
   const auto completed = lifecycle.snapshot();
   assert((completed.guards.fence_token == central::FenceToken{7U, 2U}));
   assert(completed.guards.initial_checkpoint_committed);
+  assert(!completed.ready);
+  assert(completed.state == central::LifecycleState::reconciling_snapshot);
+  apply(central::DependencyEvent::Kind::projection_current, 1U);
+  assert(!lifecycle.snapshot().ready);
+  apply(central::DependencyEvent::Kind::risk_validated, 1U);
+  assert(!lifecycle.snapshot().ready);
+  apply(central::DependencyEvent::Kind::kill_switch_disengaged, 1U);
+  assert(lifecycle.snapshot().ready);
+  assert(lifecycle.snapshot().state == central::LifecycleState::serving);
 }
 }  // namespace
 

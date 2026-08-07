@@ -15,10 +15,8 @@
 #include <functional>
 #include <memory>
 #include <optional>
-#include <span>
 #include <string>
 #include <string_view>
-#include <vector>
 
 namespace hyperliquid {
 
@@ -34,16 +32,6 @@ struct WebSocketEndpoint {
 
 [[nodiscard]] WebSocketEndpoint websocket_endpoint(HyperliquidNetwork network);
 
-struct ReconnectPendingRequest {
-  std::uint64_t id{0};
-  std::string account;
-  std::string client_order_id;
-  std::string exchange_order_id;
-};
-
-using ReconnectReconciler =
-    std::function<std::vector<std::uint64_t>(
-        std::span<const ReconnectPendingRequest>)>;
 
 using WebSocketWriteObserver =
     std::function<void(std::uint64_t, std::string_view)>;
@@ -61,7 +49,6 @@ struct WebSocketConfig {
   std::size_t max_reconnect_attempts{3};
   std::chrono::milliseconds reconnect_initial_backoff{100};
   std::chrono::milliseconds reconnect_max_backoff{5000};
-  ReconnectReconciler reconnect_reconciler{};
   // Each accepted request receives an independent deadline.
   std::chrono::milliseconds request_timeout{std::chrono::seconds{30}};
   // DNS, TCP, TLS, and WebSocket upgrade phases are bounded independently.
@@ -97,7 +84,6 @@ enum class WebSocketResponseStatus {
 struct WebSocketResponseHandling {
   WebSocketResponseStatus status{WebSocketResponseStatus::malformed};
   std::uint64_t id{0};
-  SubmitResult result{};
   std::optional<NormalizedOrderOutcome> normalized;
 };
 
@@ -121,18 +107,22 @@ struct WebSocketLifecycleSnapshot {
   bool retry_scheduled{false};
 };
 
-// SSL websocket gateway for asynchronous Hyperliquid post requests.  The
-// io_context must outlive this object.  The default constructor owns a TLS
-// context; the overload taking a context lets an application inject trust and
-// certificate policy.  submit() only queues a request: acceptance is reported
-// through its callback after a correlated response is received.
-class HyperliquidWebSocketGateway final : public ExchangeGateway {
+class HyperliquidWebSocketGateway;
+
+// Explicit inbound-parser contract seam. It can only inject an exchange frame
+// into an already-constructed gateway; it cannot construct or submit requests.
+class WebSocketResponseParserTestHarness final {
  public:
-  explicit HyperliquidWebSocketGateway(boost::asio::io_context& io,
-                                       WebSocketConfig config = {});
-  HyperliquidWebSocketGateway(boost::asio::io_context& io,
-                              boost::asio::ssl::context& tls_context,
-                              WebSocketConfig config = {});
+  [[nodiscard]] static WebSocketResponseHandling ingest(
+      HyperliquidWebSocketGateway& gateway, std::string_view text);
+};
+
+// SSL websocket gateway for asynchronous canonical Hyperliquid submissions.
+// The io_context must outlive this object. Every enqueue requires independent
+// lifecycle, fenced-submission, and durable submission proofs; completion
+// reports only a normalized outcome after correlated bounded parsing.
+class HyperliquidWebSocketGateway final {
+ public:
   HyperliquidWebSocketGateway(boost::asio::io_context& io,
                               central::LifecycleWriteGate& lifecycle_gate,
                               runtime::SubmissionFence& submission_fence,
@@ -142,15 +132,11 @@ class HyperliquidWebSocketGateway final : public ExchangeGateway {
                               central::LifecycleWriteGate& lifecycle_gate,
                               runtime::SubmissionFence& submission_fence,
                               WebSocketConfig config = {});
-  ~HyperliquidWebSocketGateway() override;
+  ~HyperliquidWebSocketGateway();
 
   HyperliquidWebSocketGateway(const HyperliquidWebSocketGateway&) = delete;
   HyperliquidWebSocketGateway& operator=(const HyperliquidWebSocketGateway&) = delete;
 
-  void submit(std::string payload, std::string signature,
-              SubmitCallback callback) override;
-  void submit(std::string payload, std::string signature,
-              ReconnectPendingRequest metadata, SubmitCallback callback);
   // Consolidated production entry point. Proofs are bound and validated before
   // transport-id allocation or payload queueing. Capacity rejection leaves all
   // proofs unconsumed; any attempted proof validation consumes the one-use
@@ -166,11 +152,8 @@ class HyperliquidWebSocketGateway final : public ExchangeGateway {
   void connect();
   void close();
 
-  // Exposed for deterministic tests and adapters that own their read loop.
-  // A response is definitive only when its id is pending; unknown and repeated
-  // ids are returned explicitly and never invoke an unrelated callback.
-  // Returns a coarse transport lifecycle suitable for health and deterministic
-  // tests without exposing resolver, TCP, or TLS implementation states.
+  // Coarse transport lifecycle suitable for health without exposing resolver,
+  // TCP, TLS, or raw response state.
   [[nodiscard]] WebSocketLifecycleSnapshot lifecycle_snapshot() const noexcept;
   [[nodiscard]] std::size_t reconnect_attempts() const noexcept;
 
@@ -178,7 +161,6 @@ class HyperliquidWebSocketGateway final : public ExchangeGateway {
   // timer.  Returns true only when a retry was scheduled and is now started.
   [[nodiscard]] bool process_scheduled_retry();
 
-  [[nodiscard]] WebSocketResponseHandling handle_response(std::string_view text);
   [[nodiscard]] std::size_t pending_size() const noexcept;
   // Includes an in-flight write as well as envelopes waiting to be dispatched.
   [[nodiscard]] std::size_t pending_write_size() const noexcept;
@@ -192,6 +174,11 @@ class HyperliquidWebSocketGateway final : public ExchangeGateway {
   void simulate_transport_failure(FailureCategory category);
 
  private:
+  friend class WebSocketResponseParserTestHarness;
+  // Synthetic response ingestion is restricted to the inbound-only parser
+  // harness; production callers cannot bypass proof-bound submission.
+  [[nodiscard]] WebSocketResponseHandling handle_response(
+      std::string_view text);
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };

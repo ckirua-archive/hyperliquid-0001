@@ -136,7 +136,6 @@ add_library(hyperliquid STATIC
   src/protocol/client_queries.cpp
   src/protocol/client_outcome_serializer.cpp
   src/protocol/command_router.cpp
-  src/protocol/request_deduplicator.cpp
 
   # Risk policy and evaluation.
   src/risk/risk.cpp
@@ -146,7 +145,6 @@ add_library(hyperliquid STATIC
 
   # Account and order lifecycle.
   src/orders/account_state.cpp
-  src/orders/client_order_registry.cpp
   src/orders/order_gateway_adapter.cpp
   src/orders/order_state.cpp
   src/orders/reconciliation.cpp
@@ -162,6 +160,7 @@ add_library(hyperliquid STATIC
   src/runtime/health_http.cpp
   src/runtime/observability.cpp
   src/runtime/runtime.cpp
+  src/runtime/runtime_listener.cpp
   src/runtime/runtime_wiring.cpp
   src/runtime/secret_provider.cpp
   src/runtime/startup_lifecycle.cpp
@@ -170,8 +169,9 @@ add_library(hyperliquid STATIC
 target_include_directories(hyperliquid PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_compile_options(hyperliquid PRIVATE -Wall -Wextra -Wpedantic -Wconversion)
 target_link_libraries(hyperliquid PUBLIC
-  Boost::system Threads::Threads OpenSSL::SSL OpenSSL::Crypto SQLite::SQLite3
-  nlohmann_json::nlohmann_json msgpack-cxx ${HYPERLIQUID_SECP256K1_TARGET})
+  engine Boost::system Threads::Threads OpenSSL::SSL OpenSSL::Crypto
+  SQLite::SQLite3 nlohmann_json::nlohmann_json msgpack-cxx
+  ${HYPERLIQUID_SECP256K1_TARGET})
 add_executable(central-engine src/app/main.cpp)
 target_link_libraries(central-engine PRIVATE engine hyperliquid)
 add_executable(engine-benchmark benchmarks/engine_benchmark.cpp)
@@ -197,7 +197,7 @@ if(BUILD_TESTING)
   target_link_libraries(production-contracts PRIVATE engine hyperliquid)
   add_test(NAME production-contracts COMMAND production-contracts)
   add_executable(engine-smoke tests/smoke.cpp)
-  target_link_libraries(engine-smoke PRIVATE engine)
+  target_link_libraries(engine-smoke PRIVATE engine hyperliquid)
   add_test(NAME engine-smoke COMMAND engine-smoke)
   add_executable(command-contracts tests/command_contracts.cpp)
   target_link_libraries(command-contracts PRIVATE engine hyperliquid)
@@ -231,9 +231,6 @@ if(BUILD_TESTING)
   add_executable(exchange-response-contracts tests/exchange_response_contracts.cpp)
   target_link_libraries(exchange-response-contracts PRIVATE engine hyperliquid)
   add_test(NAME exchange-response-contracts COMMAND exchange-response-contracts)
-  add_executable(request-deduplicator-contracts tests/request_deduplicator_contracts.cpp)
-  target_link_libraries(request-deduplicator-contracts PRIVATE engine hyperliquid)
-  add_test(NAME request-deduplicator-contracts COMMAND request-deduplicator-contracts)
   add_executable(websocket-lifecycle-contracts tests/websocket_lifecycle_contracts.cpp)
   add_executable(order-state-contracts tests/order_state_contracts.cpp)
   target_link_libraries(order-state-contracts PRIVATE engine hyperliquid)

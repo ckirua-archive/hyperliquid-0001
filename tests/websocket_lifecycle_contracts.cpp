@@ -23,7 +23,6 @@ namespace {
 
 using hyperliquid::HyperliquidNetwork;
 using hyperliquid::HyperliquidWebSocketGateway;
-using hyperliquid::SubmitResult;
 using hyperliquid::WebSocketConfig;
 using hyperliquid::WebSocketResponseStatus;
 
@@ -333,6 +332,15 @@ struct ProofFixture {
         .last_committed_outcome = std::nullopt,
     };
   }
+  void submit(
+      HyperliquidWebSocketGateway& gateway, std::string_view suffix,
+      std::function<void(hyperliquid::NormalizedOrderOutcome)> callback) {
+    const auto request = request_key(suffix);
+    const auto reservation = reservation_id(suffix);
+    gateway.submit("{}", "signature", context(request), lifecycle_permit(),
+                   fenced_permit(request, reservation),
+                   submission_token(request), std::move(callback));
+  }
 
   hyperliquid::AccountBinding account;
   LeaseClock lease_clock;
@@ -368,9 +376,12 @@ void test_endpoint_selection() {
 }
 
 void test_config_defaults_and_zero_bounds_are_normalized() {
+  ProofFixture proofs;
   boost::asio::io_context io;
   WebSocketConfig default_options = no_network_config();
-  HyperliquidWebSocketGateway defaults(io, std::move(default_options));
+  HyperliquidWebSocketGateway defaults(
+      io, proofs.lifecycle.coordinator.write_gate(), proofs.submission_fence,
+      std::move(default_options));
   const auto& default_config = defaults.config();
   assert(default_config.max_pending_requests == 128U);
   assert(default_config.first_request_id == 1U);
@@ -392,7 +403,9 @@ void test_config_defaults_and_zero_bounds_are_normalized() {
   zero.max_response_bytes = 0U;
   zero.max_tombstones = 0U;
   zero.tombstone_retention = 0ms;
-  HyperliquidWebSocketGateway normalized(io, std::move(zero));
+  HyperliquidWebSocketGateway normalized(
+      io, proofs.lifecycle.coordinator.write_gate(), proofs.submission_fence,
+      std::move(zero));
   const auto& config = normalized.config();
   assert(config.max_pending_requests >= 1U);
   assert(config.max_reconnect_attempts == 0U);
@@ -406,7 +419,9 @@ void test_config_defaults_and_zero_bounds_are_normalized() {
   boost::asio::io_context capped_io;
   WebSocketConfig oversized = no_network_config();
   oversized.max_tombstones = 65'537U;
-  HyperliquidWebSocketGateway capped(capped_io, std::move(oversized));
+  HyperliquidWebSocketGateway capped(
+      capped_io, proofs.lifecycle.coordinator.write_gate(),
+      proofs.submission_fence, std::move(oversized));
   assert(capped.config().max_tombstones == 65'536U);
 }
 
@@ -421,96 +436,129 @@ void test_post_envelope_keeps_payload_raw_and_escapes_signature() {
 }
 
 void test_pending_outbox_is_bounded_without_running_io() {
+  ProofFixture proofs;
   boost::asio::io_context io;
   auto config = no_network_config();
   config.max_pending_requests = 2U;
   config.first_request_id = 700U;
 
-  std::vector<SubmitResult> results;
-  HyperliquidWebSocketGateway gateway(io, std::move(config));
-  const auto callback = [&results](SubmitResult result) {
-    results.push_back(std::move(result));
-  };
-  gateway.submit("{}", "sig-1", callback);
-  gateway.submit("{}", "sig-2", callback);
+  std::vector<hyperliquid::NormalizedOrderOutcome> results;
+  HyperliquidWebSocketGateway gateway(
+      io, proofs.lifecycle.coordinator.write_gate(), proofs.submission_fence,
+      std::move(config));
+  const auto callback =
+      [&results](hyperliquid::NormalizedOrderOutcome result) {
+        results.push_back(std::move(result));
+      };
+  proofs.submit(gateway, "capacity-1", callback);
+  proofs.submit(gateway, "capacity-2", callback);
   assert(gateway.pending_size() == 2U);
 
-  gateway.submit("{}", "sig-overflow", callback);
+  proofs.submit(gateway, "capacity-overflow", callback);
   assert(gateway.pending_size() == 2U);
   assert(results.size() == 1U);
-  assert(!results.front().accepted);
-  assert(results.front().error.has_value());
-  assert(results.front().error->message == "pending websocket request limit reached");
+  assert(results.front().outcome ==
+         hyperliquid::CanonicalOrderOutcome::rejected);
+  assert(results.front().failure_category ==
+         hyperliquid::OutcomeFailureCategory::capacity);
+  assert(results.front().reason == hyperliquid::OutcomeReason::gateway_capacity);
 }
 
 void test_unknown_and_duplicate_response_ids_are_explicit() {
+  ProofFixture proofs;
   boost::asio::io_context io;
   auto config = no_network_config();
   config.max_pending_requests = 4U;
   config.first_request_id = 17U;
-  HyperliquidWebSocketGateway gateway(io, std::move(config));
+  HyperliquidWebSocketGateway gateway(
+      io, proofs.lifecycle.coordinator.write_gate(), proofs.submission_fence,
+      std::move(config));
 
-  std::vector<SubmitResult> results;
-  gateway.submit("{}", "sig", [&results](SubmitResult result) {
-    results.push_back(std::move(result));
-  });
+  std::vector<hyperliquid::NormalizedOrderOutcome> results;
+  proofs.submit(
+      gateway, "correlation",
+      [&results](hyperliquid::NormalizedOrderOutcome result) {
+        results.push_back(std::move(result));
+      });
   assert(gateway.pending_size() == 1U);
 
-  const auto unknown = gateway.handle_response(R"({"id":999,"status":"ok"})");
+  const auto unknown =
+      hyperliquid::WebSocketResponseParserTestHarness::ingest(
+          gateway, R"({"id":999,"status":"ok"})");
   assert(unknown.status == WebSocketResponseStatus::unknown_id);
   assert(unknown.id == 999U);
   assert(gateway.pending_size() == 1U);
   assert(results.empty());
 
-  const auto delivered = gateway.handle_response(R"({"id":17,"status":"ok"})");
+  const auto delivered =
+      hyperliquid::WebSocketResponseParserTestHarness::ingest(
+          gateway, R"({"id":17,"status":"ok"})");
   assert(delivered.status == WebSocketResponseStatus::delivered);
   assert(delivered.id == 17U);
-  assert(delivered.result.ok());
+  assert(delivered.normalized.has_value());
+  assert(delivered.normalized->outcome ==
+         hyperliquid::CanonicalOrderOutcome::accepted);
   assert(gateway.pending_size() == 0U);
   assert(results.size() == 1U);
-  assert(results.front().ok());
+  assert(results.front().outcome ==
+         hyperliquid::CanonicalOrderOutcome::accepted);
 
-  const auto duplicate = gateway.handle_response(R"({"id":17,"status":"ok"})");
+  const auto duplicate =
+      hyperliquid::WebSocketResponseParserTestHarness::ingest(
+          gateway, R"({"id":17,"status":"ok"})");
   assert(duplicate.status == WebSocketResponseStatus::duplicate_id);
   assert(duplicate.id == 17U);
   assert(results.size() == 1U);
 }
 
 void test_malformed_responses_never_invoke_unrelated_callbacks() {
+  ProofFixture proofs;
   boost::asio::io_context io;
   auto config = no_network_config();
   config.first_request_id = 31U;
-  HyperliquidWebSocketGateway gateway(io, std::move(config));
+  HyperliquidWebSocketGateway gateway(
+      io, proofs.lifecycle.coordinator.write_gate(), proofs.submission_fence,
+      std::move(config));
 
-  std::vector<SubmitResult> results;
-  gateway.submit("{}", "sig", [&results](SubmitResult result) {
-    results.push_back(std::move(result));
-  });
+  std::vector<hyperliquid::NormalizedOrderOutcome> results;
+  proofs.submit(
+      gateway, "malformed",
+      [&results](hyperliquid::NormalizedOrderOutcome result) {
+        results.push_back(std::move(result));
+      });
 
-  const auto missing_id = gateway.handle_response("not-json");
+  const auto missing_id =
+      hyperliquid::WebSocketResponseParserTestHarness::ingest(gateway,
+                                                               "not-json");
   assert(missing_id.status == WebSocketResponseStatus::malformed);
   assert(missing_id.id == 0U);
   assert(gateway.pending_size() == 1U);
   assert(results.empty());
 
   const auto malformed_known =
-      gateway.handle_response(R"({"id":31,"status":{"unexpected":true}})");
+      hyperliquid::WebSocketResponseParserTestHarness::ingest(
+          gateway, R"({"id":31,"status":{"unexpected":true}})");
   assert(malformed_known.status == WebSocketResponseStatus::delivered);
   assert(malformed_known.id == 31U);
-  assert(!malformed_known.result.ok());
-  assert(malformed_known.result.error.has_value());
-  assert(malformed_known.result.error->message ==
-         "unrecognized Hyperliquid post response");
+  assert(malformed_known.normalized.has_value());
+  assert(malformed_known.normalized->outcome ==
+         hyperliquid::CanonicalOrderOutcome::indeterminate);
+  assert(malformed_known.normalized->reason ==
+         hyperliquid::OutcomeReason::malformed_json);
   assert(gateway.pending_size() == 0U);
   assert(results.size() == 1U);
-  assert(!results.front().ok());
+  assert(results.front().outcome ==
+         hyperliquid::CanonicalOrderOutcome::indeterminate);
 }
 
 void test_websocket_tls_policy_matches_http_server_identity_policy() {
+  ProofFixture proofs;
   boost::asio::io_context io;
   auto config = no_network_config();
   config.endpoint.host = "expected.example";
-  HyperliquidWebSocketGateway gateway(io, std::move(config));
+  HyperliquidWebSocketGateway gateway(
+      io, proofs.lifecycle.coordinator.write_gate(), proofs.submission_fence,
+      std::move(config));
 
   const auto policy = gateway.tls_policy_snapshot();
   assert(policy.verify_peer);
@@ -670,7 +718,7 @@ void test_late_response_uses_tombstone_without_second_completion() {
   assert(gateway.tombstone_size() == 1U);
 
   const auto late =
-      gateway.handle_response(R"({"id":1100,"status":"ok"})");
+      hyperliquid::WebSocketResponseParserTestHarness::ingest(gateway, R"({"id":1100,"status":"ok"})");
   assert(late.status == WebSocketResponseStatus::late_reconciliation);
   assert(late.normalized.has_value());
   assert(reconciled.size() == 1U);
@@ -679,7 +727,7 @@ void test_late_response_uses_tombstone_without_second_completion() {
   assert(completions.size() == 1U);
 
   const auto duplicate =
-      gateway.handle_response(R"({"id":1100,"status":"ok"})");
+      hyperliquid::WebSocketResponseParserTestHarness::ingest(gateway, R"({"id":1100,"status":"ok"})");
   assert(duplicate.status == WebSocketResponseStatus::duplicate_id);
   assert(reconciled.size() == 1U);
   assert(completions.size() == 1U);

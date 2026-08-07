@@ -98,14 +98,15 @@ class AuthenticatedConnection {
       AuthMethod method_value, std::string credential_id_value,
       std::chrono::system_clock::time_point authenticated_at_value,
       std::chrono::system_clock::time_point reauthenticate_at_value,
-      bool can_submit_orders_value)
+      bool can_submit_orders_value, bool can_operate_value = false)
       : connection_id(connection_id_value),
         principal_id(std::move(principal_id_value)),
         method(method_value),
         credential_id(validate_credential_id(std::move(credential_id_value))),
         authenticated_at(authenticated_at_value),
         reauthenticate_at(reauthenticate_at_value),
-        can_submit_orders(can_submit_orders_value) {
+        can_submit_orders(can_submit_orders_value),
+        can_operate(can_operate_value) {
     if (reauthenticate_at < authenticated_at) {
       throw std::invalid_argument("reauthentication precedes authentication");
     }
@@ -123,6 +124,7 @@ class AuthenticatedConnection {
   const std::chrono::system_clock::time_point authenticated_at;
   const std::chrono::system_clock::time_point reauthenticate_at;
   const bool can_submit_orders;
+  const bool can_operate;
 
  private:
   [[nodiscard]] static std::string validate_credential_id(std::string value) {

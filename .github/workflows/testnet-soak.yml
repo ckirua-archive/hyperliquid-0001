@@ -1,0 +1,131 @@
+name: Testnet soak
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Protected GitHub environment restricted to the dedicated testnet account
+        required: true
+        type: environment
+      confirmation:
+        description: Type I_UNDERSTAND_THIS_RUNS_A_BOUNDED_TESTNET_SOAK exactly
+        required: true
+        type: string
+      asset:
+        description: Testnet asset index
+        required: true
+        type: string
+      side:
+        description: Order side
+        required: true
+        type: choice
+        options: [buy, sell]
+      price:
+        description: Positive testnet limit price
+        required: true
+        type: string
+      size:
+        description: Positive size (absolute ceiling 1)
+        required: true
+        type: string
+      max_size:
+        description: Per-order size limit (must be at most 1)
+        required: true
+        type: string
+      max_notional:
+        description: Per-order notional limit (must be at most 100)
+        required: true
+        type: string
+      max_orders:
+        description: Total order ceiling (must be at most 20)
+        required: true
+        type: string
+      max_duration_seconds:
+        description: Wall-clock ceiling (must be at most 900)
+        required: true
+        type: string
+      max_rate_per_minute:
+        description: Submission rate ceiling (must be at most 6)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: protected-testnet-live-orders
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash --noprofile --norc -euo pipefail {0}
+
+jobs:
+  soak:
+    name: Bounded cancel-and-reconcile soak
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment:
+      name: ${{ inputs.environment }}
+    env:
+      RESULT_PATH: ${{ runner.temp }}/testnet-soak-result.json
+
+    steps:
+      - name: Seed sanitized typed evidence
+        run: |
+          printf '%s\n' '{"schema_version":1,"kind":"testnet_soak","timestamp":"1970-01-01T00:00:00Z","network":"testnet","success":false,"category":"workflow_not_executed","dedicated_account":null,"limits":{"max_size":null,"max_notional":null,"max_orders":null,"max_duration_seconds":null,"max_rate_per_minute":null},"counts":{"attempted":0,"submitted":0,"canceled":0,"reconciled":0},"invariants":{"network_attested_each_cycle":false,"all_identifiers_unique":false,"all_submitted_orders_canceled":false,"all_orders_reconciled_absent":false,"duration_within_limit":false,"rate_within_limit":false},"cycles":[]}' > "$RESULT_PATH"
+          chmod 600 "$RESULT_PATH"
+
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install Python client
+        run: python -m pip install .
+
+      - name: Run bounded testnet soak
+        env:
+          HL_NETWORK: testnet
+          HL_TESTNET_PROTECTED_ENVIRONMENT: ${{ vars.HL_TESTNET_PROTECTED_ENVIRONMENT }}
+          HL_TESTNET_DEDICATED_ACCOUNT: ${{ vars.HL_TESTNET_DEDICATED_ACCOUNT }}
+          HL_TESTNET_ENGINE_URL: ${{ secrets.HL_TESTNET_ENGINE_URL }}
+          HL_TESTNET_ENGINE_TOKEN: ${{ secrets.HL_TESTNET_ENGINE_TOKEN }}
+          HL_TESTNET_SOAK_LIVE_OPT_IN: ${{ secrets.HL_TESTNET_SOAK_LIVE_OPT_IN }}
+          INPUT_CONFIRMATION: ${{ inputs.confirmation }}
+          INPUT_ASSET: ${{ inputs.asset }}
+          INPUT_SIDE: ${{ inputs.side }}
+          INPUT_PRICE: ${{ inputs.price }}
+          INPUT_SIZE: ${{ inputs.size }}
+          INPUT_MAX_SIZE: ${{ inputs.max_size }}
+          INPUT_MAX_NOTIONAL: ${{ inputs.max_notional }}
+          INPUT_MAX_ORDERS: ${{ inputs.max_orders }}
+          INPUT_MAX_DURATION: ${{ inputs.max_duration_seconds }}
+          INPUT_MAX_RATE: ${{ inputs.max_rate_per_minute }}
+        run: |
+          python scripts/testnet_soak.py \
+            --network testnet \
+            --live-confirmation "$INPUT_CONFIRMATION" \
+            --asset "$INPUT_ASSET" \
+            --side "$INPUT_SIDE" \
+            --price "$INPUT_PRICE" \
+            --size "$INPUT_SIZE" \
+            --max-size "$INPUT_MAX_SIZE" \
+            --max-notional "$INPUT_MAX_NOTIONAL" \
+            --max-orders "$INPUT_MAX_ORDERS" \
+            --max-duration-seconds "$INPUT_MAX_DURATION" \
+            --max-rate-per-minute "$INPUT_MAX_RATE" \
+            --result "$RESULT_PATH"
+
+      - name: Upload sanitized typed evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: testnet-soak-result-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.RESULT_PATH }}
+          if-no-files-found: error
+          retention-days: 14

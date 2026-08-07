@@ -63,6 +63,32 @@ AuthenticatedConnection authenticated_connection(
       can_submit_orders);
 }
 
+hyperliquid::PersistedOrderOutcome accepted_outcome() {
+  auto principal = PrincipalId::parse("desk/alice");
+  assert(principal.has_value());
+  return {
+      {
+          hyperliquid::CanonicalOrderOutcome::accepted,
+          hyperliquid::OutcomeSource::exchange_response,
+          hyperliquid::OutcomeFailureCategory::none,
+          hyperliquid::OutcomeReason::acknowledged,
+          {std::move(*principal), "request-1", "client-order-1", {}, 1U},
+          {},
+          {},
+          hyperliquid::SubmissionPhase::awaiting_reply,
+          false,
+          false,
+          false,
+      },
+      1U,
+      {},
+  };
+}
+
+std::string accepted_response() {
+  return serialize_client_outcome(accepted_outcome());
+}
+
 EngineConfig principal_config(
     std::vector<std::string>* observed_principals,
     std::vector<ClientId>* observed_connection_ids,
@@ -79,7 +105,7 @@ EngineConfig principal_config(
         observed_principals->emplace_back(
             authentication.principal_id.value());
         observed_connection_ids->push_back(authentication.connection_id);
-        complete(R"({"ok":true})");
+        complete(accepted_outcome());
       };
   return config;
 }
@@ -116,14 +142,14 @@ void test_reconnect_keeps_principal_ownership_not_connection_identity() {
       authenticated_connection(101U, "desk/alice"),
       Send{[&routed_connection_ids](ClientId connection_id,
                                       std::string_view response) {
-        assert(response == R"({"ok":true})");
+        assert(response == accepted_response());
         routed_connection_ids.push_back(connection_id);
       }});
   engine.attach(
       authenticated_connection(202U, "desk/alice"),
       Send{[&routed_connection_ids](ClientId connection_id,
                                       std::string_view response) {
-        assert(response == R"({"ok":true})");
+        assert(response == accepted_response());
         routed_connection_ids.push_back(connection_id);
       }});
 
@@ -142,7 +168,6 @@ void test_attach_and_auth_message_cannot_take_over_principal() {
   std::vector<ClientId> observed_connection_ids;
   auto config =
       principal_config(&observed_principals, &observed_connection_ids);
-  config.shared_token = "legacy-super-secret";
   Engine<Send> engine(std::move(config));
   std::vector<std::string> original_responses;
   std::vector<std::string> replacement_responses;
@@ -161,8 +186,7 @@ void test_attach_and_auth_message_cannot_take_over_principal() {
   engine.receive(
       7U, R"({"op":"auth","token":"legacy-super-secret"})");
   assert(original_responses.size() == 1U);
-  assert(original_responses.back() ==
-         R"({"error":"authentication_at_upgrade_required"})");
+  assert(original_responses.back() == R"({"error":"unknown_operation"})");
   assert(original_responses.back().find("legacy-super-secret") ==
          std::string::npos);
   assert(replacement_responses.empty());
@@ -170,31 +194,27 @@ void test_attach_and_auth_message_cannot_take_over_principal() {
   engine.receive(7U, R"({"op":"private"})");
   assert(observed_principals == std::vector<std::string>({"desk/alice"}));
   assert(observed_connection_ids == std::vector<ClientId>({7U}));
-  assert(original_responses.back() == R"({"ok":true})");
+  assert(original_responses.back() == accepted_response());
   assert(replacement_responses.empty());
 }
 
-void test_legacy_global_token_session_is_read_only() {
+void test_legacy_authenticated_session_is_read_only() {
   std::vector<std::string> observed_principals;
   std::vector<ClientId> observed_connection_ids;
   std::size_t handler_calls = 0U;
   auto config = principal_config(
       &observed_principals, &observed_connection_ids, &handler_calls);
-  config.shared_token = "global-transition-secret";
   Engine<Send> engine(std::move(config));
   std::vector<std::string> responses;
 
-  engine.attach(55U, Send{[&responses](ClientId, std::string_view response) {
-                  responses.emplace_back(response);
-                }});
-  engine.receive(
-      55U, R"({"op":"auth","token":"global-transition-secret"})");
-  assert(responses.back() == R"({"ok":true,"event":"authenticated"})");
-
+  engine.attach(
+      authenticated_connection(
+          55U, "legacy/principal", false, AuthMethod::legacy_read_only),
+      Send{[&responses](ClientId, std::string_view response) {
+        responses.emplace_back(response);
+      }});
   engine.receive(55U, R"({"op":"private"})");
   assert(responses.back() == R"({"error":"forbidden"})");
-  assert(responses.back().find("global-transition-secret") ==
-         std::string::npos);
   assert(handler_calls == 0U);
   assert(observed_principals.empty());
   assert(observed_connection_ids.empty());
@@ -230,6 +250,6 @@ int main() {
   test_configured_address_comparison_is_case_insensitive();
   test_reconnect_keeps_principal_ownership_not_connection_identity();
   test_attach_and_auth_message_cannot_take_over_principal();
-  test_legacy_global_token_session_is_read_only();
+  test_legacy_authenticated_session_is_read_only();
   test_legacy_authenticated_context_cannot_submit_even_with_flag();
 }

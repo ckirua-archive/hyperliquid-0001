@@ -1,277 +1,253 @@
-#include "hyperliquid_ws.hpp"
+#include "runtime_wiring.hpp"
 
-#include <boost/asio/io_context.hpp>
-#include <boost/asio/ip/tcp.hpp>
-
+#include <algorithm>
 #include <cassert>
-#include <chrono>
-#include <cstdint>
-#include <memory>
+#include <expected>
 #include <optional>
 #include <string>
-#include <string_view>
 #include <utility>
+#include <thread>
 #include <vector>
 
 namespace {
 
-using boost::asio::ip::tcp;
-using hyperliquid::FailureCategory;
-using hyperliquid::HyperliquidWebSocketGateway;
-using hyperliquid::SubmitResult;
-using hyperliquid::WebSocketConfig;
-using hyperliquid::WebSocketResponseStatus;
+namespace rw = hyperliquid::runtime_wiring;
 
-void assert_failure(const SubmitResult& result, FailureCategory category,
-                    std::string_view message) {
-  assert(!result.ok());
-  assert(result.category == category);
-  assert(result.error.has_value());
-  assert(result.error->category == category);
-  assert(result.error->message == message);
-}
-
-WebSocketConfig no_network_config() {
-  WebSocketConfig config;
-  config.endpoint.host = "localhost";
-  config.endpoint.port = "wave5-resolver-failure";
-  config.endpoint.target = "/failure-contract";
-  config.request_timeout = std::chrono::seconds{1};
+hyperliquid::runtime::Config valid_config() {
+  hyperliquid::runtime::Config config;
+  config.user = "0x1111111111111111111111111111111111111111";
+  config.agent_address = "0x2222222222222222222222222222222222222222";
+  config.signer_secret_ref =
+      "secret://workload-vault/trading/agent-key@contract-test";
+  config.durable_database_path = "/tmp/hyperliquid-contract/orders.sqlite";
+  config.epoch_ledger_path = "/tmp/hyperliquid-contract/epoch.ledger";
+  config.risk_config_path = "/tmp/hyperliquid-contract/risk.json";
+  config.network = hyperliquid::runtime::Network::testnet;
+  config.endpoints =
+      hyperliquid::runtime::endpoints_for(config.network);
+  config.endpoint_host = "api.hyperliquid-testnet.xyz";
+  config.endpoint_port = "443";
+  config.trusted_proxy_uid = 1000U;
+  config.endpoint_target = "/ws";
   return config;
 }
 
-void test_failure_category_names_are_stable() {
-  const std::vector<std::pair<FailureCategory, std::string_view>> names{
-      {FailureCategory::validation, "validation"},
-      {FailureCategory::signing, "signing"},
-      {FailureCategory::timeout, "timeout"},
-      {FailureCategory::dns, "dns"},
-      {FailureCategory::tcp, "tcp"},
-      {FailureCategory::tls, "tls"},
-      {FailureCategory::websocket, "websocket"},
-      {FailureCategory::exchange_rejection, "exchange_rejection"},
-      {FailureCategory::malformed_response, "malformed_response"},
-      {FailureCategory::shutdown, "shutdown"},
-      {FailureCategory::capacity, "capacity"},
-      {FailureCategory::unknown, "unknown"},
+hyperliquid::AccountBinding account_binding() {
+  auto network = hyperliquid::NetworkId::parse("testnet");
+  assert(network.has_value());
+  hyperliquid::Sha256Digest::Bytes fingerprint{};
+  fingerprint.fill(std::byte{0x42});
+  return {std::move(*network),
+          hyperliquid::Sha256Digest{std::move(fingerprint)}};
+}
+
+struct LifecycleHarness {
+  std::vector<std::string> calls;
+  std::optional<rw::RuntimeStartError> fail_at;
+  bool drain_succeeds{true};
+  bool flush_succeeds{true};
+  bool release_succeeds{true};
+  rw::ProductionRuntime* runtime{};
+  std::size_t reentrant_snapshots{};
+
+  void observe_runtime() {
+    if (runtime == nullptr) return;
+    (void)runtime->shutdown_snapshot();
+    ++reentrant_snapshots;
+  }
+
+  rw::StartupStep step(std::string name, rw::RuntimeStartError code) {
+    return [this, name = std::move(name), code] {
+      calls.push_back(name);
+      if (fail_at == code) {
+        return std::expected<void, rw::RuntimeStartError>{
+            std::unexpected(code)};
+      }
+      return std::expected<void, rw::RuntimeStartError>{};
+    };
+  }
+
+  rw::CanonicalRuntimeDependencies dependencies() {
+    rw::CanonicalPrivateOrderOperations private_orders{
+        .account = account_binding()};
+    return {
+        .validate_secret_and_signer =
+            step("secret_signer", rw::RuntimeStartError::secret_unavailable),
+        .validate_account_binding =
+            step("account_binding",
+                 rw::RuntimeStartError::signer_or_account_mismatch),
+        .open_store_install_epoch =
+            step("store_epoch",
+                 rw::RuntimeStartError::durable_store_unavailable),
+        .acquire_writer_lease =
+            step("writer_lease",
+                 rw::RuntimeStartError::epoch_or_lease_unavailable),
+        .connect_required_feeds =
+            step("feeds", rw::RuntimeStartError::upstream_unavailable),
+        .run_full_startup_recovery =
+            step("recovery", rw::RuntimeStartError::recovery_incomplete),
+        .publish_readiness =
+            step("readiness",
+                 rw::RuntimeStartError::readiness_publish_failed),
+        .open_private_admission =
+            step("admission", rw::RuntimeStartError::admission_open_failed),
+        .bind_private_submit = {},
+        .close_private_admission =
+            [this] {
+              observe_runtime();
+              calls.emplace_back("close_admission");
+            },
+        .drain_and_classify =
+            [this] {
+              observe_runtime();
+              calls.emplace_back("drain_classify");
+              return drain_succeeds;
+            },
+        .close_upstream =
+            [this] {
+              observe_runtime();
+              calls.emplace_back("close_upstream");
+            },
+        .flush_durable_store =
+            [this] {
+              observe_runtime();
+              calls.emplace_back("flush_store");
+              return flush_succeeds;
+            },
+        .release_writer_lease =
+            [this] {
+              observe_runtime();
+              calls.emplace_back("release_lease");
+              return release_succeeds;
+            },
+        .publish_stopped =
+            [this] {
+              observe_runtime();
+              calls.emplace_back("stopped");
+            },
+        .private_orders = std::move(private_orders),
+        .trace = {},
+    };
+  }
+};
+
+std::unique_ptr<rw::ProductionRuntime> build(
+    LifecycleHarness& harness,
+    hyperliquid::runtime::Config config = valid_config()) {
+  auto runtime = rw::build_production_runtime(
+      std::move(config), harness.dependencies());
+  assert(runtime.has_value());
+  harness.runtime = runtime->get();
+  return std::move(*runtime);
+}
+
+void test_recovery_failure_never_publishes_readiness_or_admission() {
+  LifecycleHarness harness;
+  harness.fail_at = rw::RuntimeStartError::recovery_incomplete;
+  auto runtime = build(harness);
+
+  const auto started = runtime->start();
+  assert(!started.has_value());
+  assert(started.error() == rw::RuntimeStartError::recovery_incomplete);
+  assert(!runtime->serving());
+  assert((harness.calls ==
+          std::vector<std::string>{"secret_signer", "account_binding",
+                                   "store_epoch", "writer_lease", "feeds",
+                                   "recovery"}));
+}
+
+void test_every_startup_failure_stops_the_remaining_sequence() {
+  const std::vector<std::pair<rw::RuntimeStartError, std::size_t>> failures{
+      {rw::RuntimeStartError::secret_unavailable, 1U},
+      {rw::RuntimeStartError::signer_or_account_mismatch, 2U},
+      {rw::RuntimeStartError::durable_store_unavailable, 3U},
+      {rw::RuntimeStartError::epoch_or_lease_unavailable, 4U},
+      {rw::RuntimeStartError::upstream_unavailable, 5U},
+      {rw::RuntimeStartError::recovery_incomplete, 6U},
+      {rw::RuntimeStartError::readiness_publish_failed, 7U},
+      {rw::RuntimeStartError::admission_open_failed, 8U},
   };
-  for (const auto [category, name] : names) {
-    assert(hyperliquid::to_string(category) == name);
-  }
-
-  const hyperliquid::Error legacy_error{hyperliquid::ErrorCode::invalid_asset,
-                                        "legacy"};
-  assert(legacy_error.category == FailureCategory::unknown);
-  const SubmitResult legacy_result{false, std::nullopt};
-  assert(legacy_result.category == FailureCategory::unknown);
-}
-
-void test_timeout_completes_once_cleans_pending_and_allows_retry() {
-  boost::asio::io_context io;
-  tcp::acceptor acceptor(io, tcp::endpoint(tcp::v4(), 0));
-  const auto port = acceptor.local_endpoint().port();
-  auto peer = std::make_shared<tcp::socket>(io);
-  acceptor.async_accept(*peer, [peer](const boost::system::error_code&) {});
-
-  WebSocketConfig config;
-  config.endpoint.host = "127.0.0.1";
-  config.endpoint.port = std::to_string(port);
-  config.endpoint.target = "/timeout-contract";
-  config.max_pending_requests = 1U;
-  config.first_request_id = 901U;
-  config.request_timeout = std::chrono::milliseconds{1};
-
-  HyperliquidWebSocketGateway gateway(io, config);
-  std::vector<SubmitResult> results;
-  gateway.submit("{}", "signature", [&results](SubmitResult result) {
-    results.push_back(std::move(result));
-  });
-  assert(gateway.pending_size() == 1U);
-
-  io.run_for(std::chrono::milliseconds{100});
-  assert(results.size() == 1U);
-  assert_failure(results.front(), FailureCategory::timeout,
-                 "websocket request timeout");
-  assert(gateway.pending_size() == 0U);
-
-  // A late response cannot replay a timed-out callback.
-  const auto late = gateway.handle_response(R"({"id":901,"status":"ok"})");
-  assert(late.status == WebSocketResponseStatus::unknown_id ||
-         late.status == WebSocketResponseStatus::duplicate_id);
-  assert(results.size() == 1U);
-
-  // Timeout releases capacity; the next request is admitted rather than
-  // synchronously rejected as a full queue.
-  io.restart();
-  gateway.submit("{}", "retry-signature", [&results](SubmitResult result) {
-    results.push_back(std::move(result));
-  });
-  assert(gateway.pending_size() == 1U);
-  assert(results.size() == 1U);
-  gateway.close();
-  assert(results.size() == 2U);
-  assert_failure(results.back(), FailureCategory::shutdown,
-                 "websocket gateway closed");
-}
-
-void test_close_completes_every_pending_once_and_rejects_retry() {
-  boost::asio::io_context io;
-  auto config = no_network_config();
-  config.max_pending_requests = 2U;
-  config.first_request_id = 120U;
-  HyperliquidWebSocketGateway gateway(io, config);
-  std::vector<SubmitResult> results;
-  const auto callback = [&results](SubmitResult result) {
-    results.push_back(std::move(result));
-  };
-
-  gateway.submit("{}", "signature-a", callback);
-  gateway.submit("{}", "signature-b", callback);
-  assert(gateway.pending_size() == 2U);
-
-  gateway.close();
-  assert(gateway.pending_size() == 0U);
-  assert(results.size() == 2U);
-  assert_failure(results[0], FailureCategory::shutdown,
-                 "websocket gateway closed");
-  assert_failure(results[1], FailureCategory::shutdown,
-                 "websocket gateway closed");
-
-  // close() is idempotent and cannot duplicate callbacks.  A post-close
-  // submission is rejected immediately with the same shutdown category.
-  gateway.close();
-  assert(results.size() == 2U);
-  gateway.submit("{}", "after-close", callback);
-  assert(gateway.pending_size() == 0U);
-  assert(results.size() == 3U);
-  assert_failure(results.back(), FailureCategory::shutdown,
-                 "websocket gateway closed");
-
-  const auto late = gateway.handle_response(R"({"id":120,"status":"ok"})");
-  assert(late.status == WebSocketResponseStatus::unknown_id ||
-         late.status == WebSocketResponseStatus::duplicate_id);
-  assert(results.size() == 3U);
-}
-
-void test_capacity_failure_has_capacity_category_and_keeps_pending() {
-  boost::asio::io_context io;
-  auto config = no_network_config();
-  config.max_pending_requests = 1U;
-  config.first_request_id = 77U;
-  HyperliquidWebSocketGateway gateway(io, config);
-  std::vector<SubmitResult> results;
-  const auto callback = [&results](SubmitResult result) {
-    results.push_back(std::move(result));
-  };
-
-  gateway.submit("{}", "first", callback);
-  gateway.submit("{}", "overflow", callback);
-  assert(gateway.pending_size() == 1U);
-  assert(results.size() == 1U);
-  assert_failure(results.front(), FailureCategory::capacity,
-                 "pending websocket request limit reached");
-  gateway.close();
-  assert(results.size() == 2U);
-  assert_failure(results.back(), FailureCategory::shutdown,
-                 "websocket gateway closed");
-}
-
-void test_malformed_response_and_exchange_rejection_categories() {
-  {
-    boost::asio::io_context io;
-    auto config = no_network_config();
-    config.first_request_id = 311U;
-    HyperliquidWebSocketGateway gateway(io, config);
-    std::vector<SubmitResult> results;
-    gateway.submit("{}", "signature", [&results](SubmitResult result) {
-      results.push_back(std::move(result));
-    });
-
-    const auto handling =
-        gateway.handle_response(R"({"id":311,"status":{"bad":true}})");
-    assert(handling.status == WebSocketResponseStatus::delivered);
-    assert_failure(handling.result, FailureCategory::malformed_response,
-                   "unrecognized Hyperliquid post response");
-    assert(results.size() == 1U);
-    assert_failure(results.front(), FailureCategory::malformed_response,
-                   "unrecognized Hyperliquid post response");
-    assert(gateway.pending_size() == 0U);
-  }
-
-  {
-    boost::asio::io_context io;
-    auto config = no_network_config();
-    config.first_request_id = 312U;
-    HyperliquidWebSocketGateway gateway(io, config);
-    std::optional<SubmitResult> result;
-    gateway.submit("{}", "signature", [&result](SubmitResult value) {
-      result = std::move(value);
-    });
-
-    const auto handling =
-        gateway.handle_response(R"({"id":312,"status":"err"})");
-    assert(handling.status == WebSocketResponseStatus::delivered);
-    assert_failure(handling.result, FailureCategory::exchange_rejection,
-                   "Hyperliquid rejected post request");
-    assert(result.has_value());
-    assert_failure(*result, FailureCategory::exchange_rejection,
-                   "Hyperliquid rejected post request");
-    assert(gateway.pending_size() == 0U);
+  for (const auto [failure, expected_calls] : failures) {
+    LifecycleHarness harness;
+    harness.fail_at = failure;
+    auto runtime = build(harness);
+    const auto started = runtime->start();
+    assert(!started.has_value());
+    assert(started.error() == failure);
+    assert(!runtime->serving());
+    assert(harness.calls.size() == expected_calls);
+    assert(std::ranges::find(harness.calls,
+                             std::string{"close_admission"}) ==
+           harness.calls.end());
   }
 }
 
-void test_resolver_and_tcp_failures_are_classified_without_external_network() {
-  {
-    boost::asio::io_context io;
-    auto config = no_network_config();
-    config.first_request_id = 401U;
-    HyperliquidWebSocketGateway gateway(io, config);
-    std::optional<SubmitResult> result;
-    gateway.submit("{}", "signature", [&result](SubmitResult value) {
-      result = std::move(value);
-    });
-    io.run_for(std::chrono::milliseconds{100});
-    assert(result.has_value());
-    assert(result->category == FailureCategory::dns);
-    assert(result->error.has_value());
-    assert(result->error->category == FailureCategory::dns);
-    assert(result->error->message.starts_with("websocket resolve failed: "));
-    assert(gateway.pending_size() == 0U);
-  }
+void test_shutdown_closes_admission_before_classification_and_release() {
+  LifecycleHarness harness;
+  auto runtime = build(harness);
+  assert(runtime->start().has_value());
+  assert(runtime->serving());
+  assert((harness.calls ==
+          std::vector<std::string>{"secret_signer", "account_binding",
+                                   "store_epoch", "writer_lease", "feeds",
+                                   "recovery", "readiness", "admission"}));
 
-  boost::asio::io_context io;
-  tcp::acceptor closed(io, tcp::endpoint(tcp::v4(), 0));
-  const auto port = closed.local_endpoint().port();
-  boost::system::error_code close_error;
-  closed.close(close_error);
+  runtime->begin_shutdown();
+  assert(!runtime->serving());
+  assert(harness.calls.back() == "close_admission");
+  assert(runtime->finish_shutdown());
+  assert((harness.calls ==
+          std::vector<std::string>{
+              "secret_signer", "account_binding", "store_epoch",
+              "writer_lease", "feeds", "recovery", "readiness", "admission",
+              "close_admission", "drain_classify", "close_upstream",
+              "flush_store", "release_lease", "stopped"}));
+  assert(runtime->shutdown_snapshot().clean());
+  assert(harness.reentrant_snapshots == 6U);
 
-  WebSocketConfig config;
-  config.endpoint.host = "127.0.0.1";
-  config.endpoint.port = std::to_string(port);
-  config.endpoint.target = "/tcp-contract";
-  config.first_request_id = 402U;
-  config.request_timeout = std::chrono::seconds{1};
-  HyperliquidWebSocketGateway gateway(io, config);
-  std::optional<SubmitResult> result;
-  gateway.submit("{}", "signature", [&result](SubmitResult value) {
-    result = std::move(value);
-  });
-  io.run_for(std::chrono::milliseconds{100});
-  assert(result.has_value());
-  assert(result->category == FailureCategory::tcp);
-  assert(result->error.has_value());
-  assert(result->error->category == FailureCategory::tcp);
-  assert(result->error->message.starts_with("websocket connect failed: "));
-  assert(gateway.pending_size() == 0U);
+  runtime->begin_shutdown();
+  assert(runtime->finish_shutdown());
+  assert(harness.calls.back() == "stopped");
+  assert(std::ranges::count(harness.calls,
+                            std::string{"close_admission"}) == 1);
+  assert(std::ranges::count(harness.calls,
+                            std::string{"drain_classify"}) == 1);
+}
+
+void test_shutdown_forces_upstream_closed_at_unclassified_deadline() {
+  LifecycleHarness harness;
+  harness.drain_succeeds = false;
+  auto config = valid_config();
+  config.drain_grace = std::chrono::milliseconds{1};
+  auto runtime = build(harness, std::move(config));
+  assert(runtime->start().has_value());
+  runtime->begin_shutdown();
+  assert(!runtime->finish_shutdown());
+  auto snapshot = runtime->shutdown_snapshot();
+  assert(snapshot.admission_closed);
+  assert(!snapshot.all_accepted_classified);
+  assert(!snapshot.upstream_closed);
+
+  std::this_thread::sleep_for(std::chrono::milliseconds{2});
+  assert(!runtime->finish_shutdown());
+  snapshot = runtime->shutdown_snapshot();
+  assert(snapshot.admission_closed);
+  assert(!snapshot.all_accepted_classified);
+  assert(snapshot.upstream_closed);
+  assert(!snapshot.store_flushed);
+  assert(!snapshot.writer_lease_released);
+  assert(!snapshot.stopped);
+  assert(!snapshot.clean());
+  assert(std::ranges::count(harness.calls,
+                            std::string{"close_upstream"}) == 1);
+  assert(harness.reentrant_snapshots >= 4U);
 }
 
 }  // namespace
 
 int main() {
-  test_failure_category_names_are_stable();
-  test_timeout_completes_once_cleans_pending_and_allows_retry();
-  test_close_completes_every_pending_once_and_rejects_retry();
-  test_capacity_failure_has_capacity_category_and_keeps_pending();
-  test_malformed_response_and_exchange_rejection_categories();
-  test_resolver_and_tcp_failures_are_classified_without_external_network();
+  test_recovery_failure_never_publishes_readiness_or_admission();
+  test_every_startup_failure_stops_the_remaining_sequence();
+  test_shutdown_closes_admission_before_classification_and_release();
+  test_shutdown_forces_upstream_closed_at_unclassified_deadline();
 }

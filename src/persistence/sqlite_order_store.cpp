@@ -1,7 +1,5 @@
-#include "account_lease.hpp"
-#include "audit.hpp"
 #include "client_outcome_serializer.hpp"
-#include "durable_order_store.hpp"
+#include "sqlite_order_store.hpp"
 
 #include <sqlite3.h>
 
@@ -39,43 +37,6 @@
 
 namespace hyperliquid::persistence {
 
-// These implementation-facing symbols are deliberately namespace-qualified and
-// non-static. The frozen W3 interface contains no concrete-store declaration;
-// W6 tests and the later integration wave redeclare this exact contract.
-enum class SqliteStoreFailpoint : std::uint8_t {
-  none,
-  open_after_ledger_fsync,
-  migration_before_commit,
-  reserve_before_commit,
-  risk_before_commit,
-  arm_before_commit,
-  outcome_before_commit,
-  recovery_claim_before_commit,
-  recovery_commit_before_commit,
-  epoch_before_commit,
-  audit_before_commit,
-  lease_before_commit,
-};
-
-struct SqliteOrderStoreConfig {
-  std::string database_path;
-  std::string epoch_ledger_path;
-  AccountBinding account;
-  std::function<std::int64_t()> wall_clock;
-};
-
-struct SqlitePersistence {
-  std::shared_ptr<DurableOrderStore> order_store;
-  std::shared_ptr<DurableEpochLedger> epoch_ledger;
-  std::shared_ptr<runtime::AccountLeaseDurability> lease_durability;
-  std::shared_ptr<runtime::DurableAuditSink> audit_sink;
-};
-
-void set_sqlite_order_store_failpoint(SqliteStoreFailpoint point,
-                                      StoreErrorCode error) noexcept;
-void clear_sqlite_order_store_failpoint() noexcept;
-[[nodiscard]] StoreResult<SqlitePersistence> open_sqlite_order_store(
-    SqliteOrderStoreConfig config);
 
 int configure_sqlite_connection(sqlite3* database) noexcept;
 int migrate_sqlite_schema(sqlite3* database, std::string_view network,
@@ -134,6 +95,16 @@ StoreErrorCode map_sqlite_error(int code) noexcept {
       return StoreErrorCode::unavailable;
   }
 }
+risk::RiskStateTransactionError risk_transaction_store_error(
+    StoreErrorCode code, TransactionBoundary boundary) noexcept {
+  return {risk::ReservationError::unavailable, StoreError{code, boundary}};
+}
+
+risk::RiskStateTransactionError risk_transaction_sql_error(
+    int code, TransactionBoundary boundary) noexcept {
+  return risk_transaction_store_error(map_sqlite_error(code), boundary);
+}
+
 
 std::string digest_hex(const Sha256Digest& digest) {
   static constexpr char hex[] = "0123456789abcdef";
@@ -791,6 +762,8 @@ class SqliteOrderStore final : public DurableOrderStore,
                                public DurableEpochLedger,
                                public runtime::AccountLeaseDurability,
                                public runtime::DurableAuditSink,
+                               public risk::RiskStateAuthority,
+                               public risk::RiskAuditSink,
                                public std::enable_shared_from_this<SqliteOrderStore> {
  public:
   SqliteOrderStore(SqliteOrderStoreConfig config, sqlite3* database,
@@ -973,6 +946,30 @@ class SqliteOrderStore final : public DurableOrderStore,
   };
 
   const AccountBinding& account_binding() const noexcept override { return config_.account; }
+
+  std::expected<void, risk::AuditError> record(
+      const risk::RiskDecisionRecord& decision) override {
+    std::lock_guard lock{mutex_};
+    if (!writable_ || quarantined_ || database_ == nullptr)
+      return std::unexpected(risk::AuditError::unavailable);
+    if (decision.decision != risk::RiskDecision::rejected)
+      return std::unexpected(risk::AuditError::internal);
+    Transaction transaction{database_};
+    if (transaction.code() != SQLITE_OK)
+      return std::unexpected(risk::AuditError::unavailable);
+    if (auto appended = append_risk_audit_locked(decision); !appended)
+      return appended;
+    if (auto fault =
+            consume_failpoint(SqliteStoreFailpoint::audit_before_commit)) {
+      mark_failed(*fault);
+      return std::unexpected(risk::AuditError::unavailable);
+    }
+    if (transaction.commit() != SQLITE_OK) {
+      mark_failed(map_sqlite_error(sqlite3_errcode(database_)));
+      return std::unexpected(risk::AuditError::unavailable);
+    }
+    return {};
+  }
 
   StoreResult<std::uint64_t> advance_epoch(
       const AccountBinding& account,
@@ -2304,7 +2301,472 @@ class SqliteOrderStore final : public DurableOrderStore,
     return {};
   }
 
+  std::expected<risk::RiskStateView, risk::SnapshotError> read(
+      std::string_view account, const central::PrincipalId&,
+      std::span<const std::int64_t> assets) const override {
+    if (!config_.account_risk_snapshot || !config_.market_risk_snapshot)
+      return std::unexpected(risk::SnapshotError::unavailable);
+    auto account_snapshot = config_.account_risk_snapshot(account);
+    if (!account_snapshot) return std::unexpected(account_snapshot.error());
+    auto market_snapshot = config_.market_risk_snapshot(assets);
+    if (!market_snapshot) return std::unexpected(market_snapshot.error());
+    if ((*account_snapshot)->account != account ||
+        !(*account_snapshot)->coverage.complete())
+      return std::unexpected(risk::SnapshotError::account_unavailable);
+
+    try {
+      std::lock_guard lock{mutex_};
+      Statement meta{database_,
+                     "SELECT generation,policy_epoch FROM risk_ledger_meta "
+                     "WHERE singleton=1;"};
+      if (meta.code() != SQLITE_OK || meta.step() != SQLITE_ROW)
+        return std::unexpected(risk::SnapshotError::unavailable);
+      auto ledger = std::make_shared<risk::DurableRiskLedgerSnapshot>();
+      ledger->generation =
+          static_cast<risk::Revision>(sqlite3_column_int64(meta.get(), 0));
+      ledger->policy_epoch =
+          static_cast<risk::PolicyEpoch>(sqlite3_column_int64(meta.get(), 1));
+      ledger->fence = current_fence_;
+      ledger->initial_reconciliation_complete = true;
+
+      Statement rows{database_,
+          "SELECT r.reservation_id,r.principal_id,c.client_order_id,"
+          "r.disposition,d.asset,d.worst_case_sign,d.worst_case_magnitude,"
+          "d.reserved_reference_notional,d.open_order_count,"
+          "d.released_reference_notional,d.released_open_order_count,"
+          "d.reduce_only FROM risk_reservations r "
+          "JOIN requests q ON (q.principal_id,q.request_id)="
+          "(r.principal_id,r.request_id) "
+          "JOIN client_orders c ON (c.last_request_principal_id,"
+          "c.last_request_id)=(r.principal_id,r.request_id) "
+          "LEFT JOIN risk_reservation_deltas d "
+          "ON d.reservation_id=r.reservation_id "
+          "ORDER BY r.reservation_id,d.asset;"};
+      if (rows.code() != SQLITE_OK)
+        return std::unexpected(risk::SnapshotError::unavailable);
+      std::string prior;
+      risk::DurableRiskReservationState* current = nullptr;
+      int code = SQLITE_OK;
+      while ((code = rows.step()) == SQLITE_ROW) {
+        const std::string reservation_text{text_column(rows.get(), 0)};
+        if (reservation_text != prior) {
+          auto reservation = RiskReservationId::parse(reservation_text);
+          auto principal =
+              central::PrincipalId::parse(text_column(rows.get(), 1));
+          auto client = ClientOrderId::parse(text_column(rows.get(), 2));
+          const auto disposition =
+              parse_risk_disposition(text_column(rows.get(), 3));
+          if (!reservation || !principal || !client || !disposition)
+            return std::unexpected(risk::SnapshotError::internal);
+          ledger->reservations.push_back(
+              {std::move(*reservation), std::move(*principal),
+               std::move(*client), *disposition,
+               (*account_snapshot)->exchange_watermark, {}});
+          current = &ledger->reservations.back();
+          prior = reservation_text;
+        }
+        if (sqlite3_column_type(rows.get(), 4) == SQLITE_NULL) {
+          if (current && risk::retains_risk_exposure(current->disposition))
+            return std::unexpected(risk::SnapshotError::internal);
+          continue;
+        }
+        risk::Decimal18 magnitude;
+        magnitude.units =
+            risk::DecimalUnits{text_column(rows.get(), 6)};
+        auto quantity = risk::SignedDecimal18::from_sign_and_magnitude(
+            static_cast<risk::DecimalSign>(
+                sqlite3_column_int(rows.get(), 5)),
+            magnitude);
+        if (!quantity)
+          return std::unexpected(risk::SnapshotError::internal);
+        risk::RiskDelta delta{
+            .asset = sqlite3_column_int64(rows.get(), 4),
+            .worst_case_quantity = *quantity,
+            .reserved_reference_notional =
+                risk::NotionalUnits{text_column(rows.get(), 7)},
+            .open_order_count = static_cast<std::uint32_t>(
+                sqlite3_column_int64(rows.get(), 8)),
+            .released_reference_notional =
+                risk::NotionalUnits{text_column(rows.get(), 9)},
+            .released_open_order_count = static_cast<std::uint32_t>(
+                sqlite3_column_int64(rows.get(), 10))};
+        current->deltas.push_back(
+            {std::move(delta), sqlite3_column_int(rows.get(), 11) != 0});
+        if (risk::retains_risk_exposure(current->disposition)) {
+          ledger->global_total.open_order_count += delta.open_order_count;
+          ledger->global_total.reserved_reference_notional +=
+              delta.reserved_reference_notional;
+          ledger->global_total.gross_reference_exposure +=
+              delta.reserved_reference_notional;
+        }
+      }
+      if (code != SQLITE_DONE)
+        return std::unexpected(risk::SnapshotError::unavailable);
+      return risk::RiskStateView{std::move(*account_snapshot),
+                                 std::move(*market_snapshot),
+                                 std::move(ledger)};
+    } catch (...) {
+      return std::unexpected(risk::SnapshotError::internal);
+    }
+  }
+
+  std::expected<risk::RiskPermit, risk::RiskStateTransactionError>
+  compare_and_reserve(
+      const risk::RiskContext& context, risk::PolicyEpoch policy_epoch,
+      risk::Revision expected_account, risk::Revision expected_market,
+      risk::Revision expected_ledger, std::span<const risk::RiskDelta> deltas,
+      const risk::RiskDecisionRecord& allow_record,
+      risk::RiskAuditSink& audit) override {
+    if (&audit != static_cast<risk::RiskAuditSink*>(this)) {
+      return std::unexpected(risk::RiskStateTransactionError{
+          risk::ReservationError::audit_unavailable, std::nullopt});
+    }
+    const std::array<std::int64_t, 0> no_assets{};
+    auto view = read(context.account, context.principal_id, no_assets);
+    if (!view || view->account->snapshot_generation != expected_account ||
+        view->market->generation != expected_market ||
+        view->ledger->generation != expected_ledger ||
+        view->ledger->fence != current_fence_) {
+      return std::unexpected(risk::RiskStateTransactionError{
+          risk::ReservationError::state_conflict, std::nullopt});
+    }
+    if (deltas.empty() || allow_record.principal_id != context.principal_id ||
+        allow_record.request_id != context.request_id ||
+        allow_record.client_order_id != context.client_order_id ||
+        allow_record.account != context.account ||
+        allow_record.policy_epoch != policy_epoch) {
+      return std::unexpected(risk::RiskStateTransactionError{
+          risk::ReservationError::internal, std::nullopt});
+    }
+
+    const std::string reservation_text =
+        "risk-" + ledger_checksum(std::string{context.principal_id.value()} +
+                                  ":" +
+                                  std::string{context.request_id.value()});
+    auto reservation = RiskReservationId::parse(reservation_text);
+    if (!reservation)
+      return std::unexpected(risk::RiskStateTransactionError{
+          risk::ReservationError::internal, std::nullopt});
+    risk::RiskDecisionRecord audited = allow_record;
+    audited.reservation_id = *reservation;
+
+    std::lock_guard lock{mutex_};
+    if (!writable_ || quarantined_ || database_ == nullptr)
+      return std::unexpected(risk_transaction_store_error(
+          failure_.value_or(StoreErrorCode::unavailable),
+          TransactionBoundary::risk));
+    Transaction transaction{database_};
+    if (transaction.code() != SQLITE_OK)
+      return std::unexpected(risk_transaction_store_error(
+          StoreErrorCode::busy, TransactionBoundary::risk));
+    Statement meta{database_,
+        "SELECT generation FROM risk_ledger_meta WHERE singleton=1;"};
+    if (meta.code() != SQLITE_OK || meta.step() != SQLITE_ROW ||
+        static_cast<risk::Revision>(
+            sqlite3_column_int64(meta.get(), 0)) != expected_ledger) {
+      return std::unexpected(risk::RiskStateTransactionError{
+          risk::ReservationError::state_conflict,
+          StoreError{StoreErrorCode::stale_fence,
+                     TransactionBoundary::risk}});
+    }
+    Statement request{database_,
+        "SELECT fence_epoch,fence_counter,status FROM requests "
+        "WHERE principal_id=? AND request_id=?;"};
+    int code = request.code();
+    if (code == SQLITE_OK)
+      code = request.bind_text(1, context.principal_id.value());
+    if (code == SQLITE_OK)
+      code = request.bind_text(2, context.request_id.value());
+    if (code != SQLITE_OK || request.step() != SQLITE_ROW ||
+        static_cast<std::uint64_t>(
+            sqlite3_column_int64(request.get(), 0)) !=
+            current_fence_.fence_epoch ||
+        static_cast<std::uint64_t>(
+            sqlite3_column_int64(request.get(), 1)) !=
+            current_fence_.fence_counter ||
+        text_column(request.get(), 2) != "reserved") {
+      return std::unexpected(risk::RiskStateTransactionError{
+          risk::ReservationError::state_conflict,
+          StoreError{StoreErrorCode::stale_fence,
+                     TransactionBoundary::risk}});
+    }
+    if (auto recorded = append_risk_audit_locked(audited); !recorded)
+      return std::unexpected(risk::RiskStateTransactionError{
+          recorded.error() == risk::AuditError::unavailable
+              ? risk::ReservationError::audit_unavailable
+              : risk::ReservationError::internal,
+          std::nullopt});
+
+    Statement insert{database_,
+        "INSERT INTO risk_reservations(reservation_id,principal_id,"
+        "request_id,policy_epoch,snapshot_version,disposition,created_at_ms,"
+        "updated_at_ms) VALUES(?,?,?,?,?,'reserved',?,?);"};
+    code = insert.code();
+    if (code == SQLITE_OK) code = insert.bind_text(1, reservation_text);
+    if (code == SQLITE_OK)
+      code = insert.bind_text(2, context.principal_id.value());
+    if (code == SQLITE_OK)
+      code = insert.bind_text(3, context.request_id.value());
+    if (code == SQLITE_OK) code = insert.bind_u64(4, policy_epoch);
+    if (code == SQLITE_OK) code = insert.bind_u64(5, expected_ledger);
+    if (code == SQLITE_OK) code = insert.bind_i64(6, now_ms());
+    if (code == SQLITE_OK) code = insert.bind_i64(7, now_ms());
+    if (code != SQLITE_OK || insert.step() != SQLITE_DONE)
+      return std::unexpected(risk_transaction_sql_error(
+          sqlite3_errcode(database_), TransactionBoundary::risk));
+    for (const auto& delta : deltas) {
+      Statement insert_delta{database_,
+          "INSERT INTO risk_reservation_deltas(reservation_id,asset,"
+          "worst_case_sign,worst_case_magnitude,"
+          "reserved_reference_notional,open_order_count,"
+          "released_reference_notional,released_open_order_count,"
+          "reduce_only) VALUES(?,?,?,?,?,?,?,?,0);"};
+      code = insert_delta.code();
+      if (code == SQLITE_OK)
+        code = insert_delta.bind_text(1, reservation_text);
+      if (code == SQLITE_OK) code = insert_delta.bind_i64(2, delta.asset);
+      if (code == SQLITE_OK)
+        code = insert_delta.bind_i64(
+            3, static_cast<std::int64_t>(delta.worst_case_quantity.sign()));
+      if (code == SQLITE_OK)
+        code = insert_delta.bind_text(
+            4, delta.worst_case_quantity.magnitude().units.convert_to<std::string>());
+      if (code == SQLITE_OK)
+        code = insert_delta.bind_text(
+            5, delta.reserved_reference_notional.convert_to<std::string>());
+      if (code == SQLITE_OK)
+        code = insert_delta.bind_i64(6, delta.open_order_count);
+      if (code == SQLITE_OK)
+        code = insert_delta.bind_text(
+            7, delta.released_reference_notional.convert_to<std::string>());
+      if (code == SQLITE_OK)
+        code = insert_delta.bind_i64(8, delta.released_open_order_count);
+      if (code != SQLITE_OK || insert_delta.step() != SQLITE_DONE)
+        return std::unexpected(risk_transaction_sql_error(
+            sqlite3_errcode(database_), TransactionBoundary::risk));
+    }
+    Statement advance{database_,
+        "UPDATE risk_ledger_meta SET generation=generation+1,"
+        "policy_epoch=? WHERE singleton=1 AND generation=?;"};
+    code = advance.code();
+    if (code == SQLITE_OK) code = advance.bind_u64(1, policy_epoch);
+    if (code == SQLITE_OK) code = advance.bind_u64(2, expected_ledger);
+    if (code != SQLITE_OK || advance.step() != SQLITE_DONE ||
+        sqlite3_changes(database_) != 1)
+      return std::unexpected(risk_transaction_sql_error(
+          sqlite3_errcode(database_), TransactionBoundary::risk));
+    if (auto fault =
+            consume_failpoint(SqliteStoreFailpoint::audit_before_commit)) {
+      mark_failed(*fault);
+      return std::unexpected(risk_transaction_store_error(
+          *fault, TransactionBoundary::risk));
+    }
+    if (auto fault =
+            consume_failpoint(SqliteStoreFailpoint::risk_before_commit)) {
+      mark_failed(*fault);
+      return std::unexpected(risk_transaction_store_error(
+          *fault, TransactionBoundary::risk));
+    }
+    if (transaction.commit() != SQLITE_OK) {
+      mark_failed(map_sqlite_error(sqlite3_errcode(database_)));
+      return std::unexpected(risk_transaction_sql_error(
+          sqlite3_errcode(database_), TransactionBoundary::risk));
+    }
+    return risk::RiskPermit{std::move(*reservation), policy_epoch,
+                            expected_ledger + 1U,
+                            std::vector<risk::RiskDelta>{deltas.begin(),
+                                                         deltas.end()}};
+  }
+
+  std::expected<void, risk::RiskStateTransactionError> apply_outcome(
+      const RiskReservationId& reservation_id,
+      const central::FenceToken& expected_fence,
+      const NormalizedOrderOutcome& outcome) override {
+    std::lock_guard lock{mutex_};
+    if (expected_fence != current_fence_)
+      return std::unexpected(risk_transaction_store_error(
+          StoreErrorCode::stale_fence, TransactionBoundary::terminal_commit));
+    Transaction transaction{database_};
+    if (transaction.code() != SQLITE_OK)
+      return std::unexpected(risk_transaction_store_error(
+          StoreErrorCode::busy, TransactionBoundary::terminal_commit));
+    Statement update{database_,
+        "UPDATE risk_reservations SET disposition=?,updated_at_ms=? "
+        "WHERE reservation_id=?;"};
+    int code = update.code();
+    if (code == SQLITE_OK)
+      code = update.bind_text(
+          1, risk_disposition_name(risk::risk_disposition_after(outcome)));
+    if (code == SQLITE_OK) code = update.bind_i64(2, now_ms());
+    if (code == SQLITE_OK)
+      code = update.bind_text(3, reservation_id.value());
+    if (code != SQLITE_OK || update.step() != SQLITE_DONE ||
+        sqlite3_changes(database_) != 1)
+      return std::unexpected(risk_transaction_sql_error(
+          sqlite3_errcode(database_), TransactionBoundary::terminal_commit));
+    Statement advance{database_,
+        "UPDATE risk_ledger_meta SET generation=generation+1 "
+        "WHERE singleton=1;"};
+    if (advance.code() != SQLITE_OK || advance.step() != SQLITE_DONE ||
+        transaction.commit() != SQLITE_OK)
+      return std::unexpected(risk_transaction_sql_error(
+          sqlite3_errcode(database_), TransactionBoundary::terminal_commit));
+    return {};
+  }
+
+  std::expected<void, risk::RiskStateTransactionError> reconcile(
+      const RiskReservationId& reservation_id,
+      const central::FenceToken& expected_fence,
+      const ReconciledRecoveryRecord& result) override {
+    return apply_outcome(reservation_id, expected_fence, result.outcome);
+  }
+
  private:
+  static Sha256Digest sha256(std::string_view value) noexcept {
+    Sha256Digest::Bytes bytes{};
+    SHA256(reinterpret_cast<const unsigned char*>(value.data()), value.size(),
+           reinterpret_cast<unsigned char*>(bytes.data()));
+    return Sha256Digest{bytes};
+  }
+
+  static runtime::AuditAction risk_audit_action(
+      risk::IntentKind intent) noexcept {
+    switch (intent) {
+      case risk::IntentKind::place:
+      case risk::IntentKind::batch_place:
+        return runtime::AuditAction::place;
+      case risk::IntentKind::cancel:
+      case risk::IntentKind::batch_cancel:
+        return runtime::AuditAction::cancel;
+      case risk::IntentKind::amend:
+        return runtime::AuditAction::modify;
+    }
+    return runtime::AuditAction::admin;
+  }
+
+  bool risk_network_matches(risk::PolicyNetwork network) const noexcept {
+    return (network == risk::PolicyNetwork::mainnet &&
+            config_.account.network.value() == "mainnet") ||
+           (network == risk::PolicyNetwork::testnet &&
+            config_.account.network.value() == "testnet");
+  }
+
+  std::expected<void, risk::AuditError> append_risk_audit_locked(
+      const risk::RiskDecisionRecord& decision) {
+    const bool allowed =
+        decision.decision == risk::RiskDecision::allowed &&
+        decision.reservation_id.has_value() &&
+        !decision.rejection_code.has_value();
+    const bool rejected =
+        decision.decision == risk::RiskDecision::rejected &&
+        !decision.reservation_id.has_value() &&
+        decision.rejection_code.has_value();
+    if ((!allowed && !rejected) || decision.account.empty() ||
+        decision.account.size() > durable_identifier_max_size ||
+        !risk_network_matches(decision.network))
+      return std::unexpected(risk::AuditError::internal);
+
+    std::string identity_material;
+    identity_material.reserve(512);
+    identity_material.append(decision.principal_id.value());
+    identity_material.push_back('\0');
+    identity_material.append(decision.request_id.value());
+    identity_material.push_back('\0');
+    identity_material.append(decision.client_order_id.value());
+    identity_material.push_back('\0');
+    identity_material.append(decision.account);
+    identity_material.push_back('\0');
+    identity_material.append(std::to_string(decision.policy_epoch));
+    identity_material.push_back('\0');
+    identity_material.append(std::to_string(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            decision.evaluated_at.time_since_epoch())
+            .count()));
+    if (decision.reservation_id) {
+      identity_material.push_back('\0');
+      identity_material.append(decision.reservation_id->value());
+    }
+    if (decision.rejection_code) {
+      identity_material.push_back('\0');
+      identity_material.append(
+          std::to_string(static_cast<unsigned>(*decision.rejection_code)));
+    }
+    const auto identity_hash = sha256(identity_material);
+    runtime::AuditId audit_id{};
+    std::copy_n(identity_hash.bytes().begin(), audit_id.bytes.size(),
+                audit_id.bytes.begin());
+
+    const auto service_version =
+        sha256("sqlite-order-store-risk-audit-v1");
+    runtime::AuditEvent event{
+        .audit_id = audit_id,
+        .event_type = runtime::AuditEventType::risk_decision,
+        .account = config_.account,
+        .principal_id = decision.principal_id,
+        .request_id = decision.request_id,
+        .client_order_id = decision.client_order_id,
+        .reservation_id = decision.reservation_id,
+        .action = risk_audit_action(decision.intent_kind),
+        .decision = allowed ? runtime::AuditDecision::accepted
+                            : runtime::AuditDecision::risk_rejected,
+        .risk_code = decision.rejection_code,
+        .policy_generation =
+            std::max<risk::PolicyEpoch>(decision.policy_epoch, 1U),
+        .snapshot_generation =
+            std::max<risk::Revision>(decision.account_revision, 1U),
+        .service_version = service_version,
+        .deployment_id = "sqlite-order-store"};
+    const auto timestamp = now_ms();
+    auto encoded = runtime::encode_audit_event(event, timestamp);
+    if (!encoded)
+      return std::unexpected(risk::AuditError::internal);
+
+    Statement head{
+        database_,
+        "SELECT sequence,record_hash FROM audit_chain WHERE singleton=1;"};
+    if (head.code() != SQLITE_OK || head.step() != SQLITE_ROW ||
+        sqlite3_column_bytes(head.get(), 1) != 32)
+      return std::unexpected(risk::AuditError::unavailable);
+    const auto old_sequence =
+        static_cast<std::uint64_t>(sqlite3_column_int64(head.get(), 0));
+    if (old_sequence == std::numeric_limits<std::uint64_t>::max())
+      return std::unexpected(risk::AuditError::unavailable);
+    const auto sequence = old_sequence + 1U;
+    const auto previous =
+        digest_from_blob(sqlite3_column_blob(head.get(), 1), 32);
+    auto record_hash = runtime::compute_audit_record_hash(
+        sequence, timestamp, previous, event);
+    if (!record_hash)
+      return std::unexpected(risk::AuditError::internal);
+
+    Statement insert{
+        database_,
+        "INSERT INTO audit_records(audit_sequence,occurred_at_ms,"
+        "previous_record_hash,record_hash,encoded_event) VALUES(?,?,?,?,?);"};
+    int code = insert.code();
+    if (code == SQLITE_OK) code = insert.bind_u64(1, sequence);
+    if (code == SQLITE_OK) code = insert.bind_i64(2, timestamp);
+    if (code == SQLITE_OK) code = insert.bind_blob(3, previous.bytes());
+    if (code == SQLITE_OK) code = insert.bind_blob(4, record_hash->bytes());
+    if (code == SQLITE_OK) code = insert.bind_text(5, *encoded);
+    if (code != SQLITE_OK || insert.step() != SQLITE_DONE)
+      return std::unexpected(risk::AuditError::unavailable);
+
+    Statement update{
+        database_,
+        "UPDATE audit_chain SET sequence=?,record_hash=? WHERE singleton=1 "
+        "AND sequence=? AND record_hash=?;"};
+    code = update.code();
+    if (code == SQLITE_OK) code = update.bind_u64(1, sequence);
+    if (code == SQLITE_OK) code = update.bind_blob(2, record_hash->bytes());
+    if (code == SQLITE_OK) code = update.bind_u64(3, old_sequence);
+    if (code == SQLITE_OK) code = update.bind_blob(4, previous.bytes());
+    if (code != SQLITE_OK || update.step() != SQLITE_DONE ||
+        sqlite3_changes(database_) != 1)
+      return std::unexpected(risk::AuditError::unavailable);
+    return {};
+  }
+
   static runtime::LeaseError map_lease_error(StoreErrorCode error) noexcept {
     switch (error) {
       case StoreErrorCode::account_mismatch: return runtime::LeaseError::account_mismatch;
@@ -2574,7 +3036,7 @@ class SqliteOrderStore final : public DurableOrderStore,
   SqliteOrderStoreConfig config_;
   sqlite3* database_{};
   int lock_descriptor_{-1};
-  mutable std::recursive_mutex mutex_;
+  mutable std::mutex mutex_;
   mutable std::uint64_t installed_epoch_{};
   mutable central::FenceToken current_fence_{};
   mutable bool account_binding_valid_{true};
@@ -2771,7 +3233,9 @@ StoreResult<SqlitePersistence> open_sqlite_order_store(
       std::static_pointer_cast<DurableOrderStore>(store),
       std::static_pointer_cast<DurableEpochLedger>(store),
       std::static_pointer_cast<runtime::AccountLeaseDurability>(store),
-      std::static_pointer_cast<runtime::DurableAuditSink>(store)};
+      std::static_pointer_cast<runtime::DurableAuditSink>(store),
+      std::static_pointer_cast<risk::RiskStateAuthority>(store),
+      std::static_pointer_cast<risk::RiskAuditSink>(store)};
 }
 
 }  // namespace hyperliquid::persistence

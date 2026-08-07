@@ -49,10 +49,11 @@ BearerCredential credential(
     std::string id, std::string_view principal_value, std::string_view token,
     std::chrono::system_clock::time_point not_before = kNow - 1h,
     std::chrono::system_clock::time_point expires_at = kNow + 1h,
-    CredentialStatus status = CredentialStatus::active) {
+    CredentialStatus status = CredentialStatus::active,
+    bool can_operate = false) {
   return BearerCredential{std::move(id), principal(principal_value),
                           central::sha256_token(token), not_before, expires_at,
-                          status};
+                          status, can_operate};
 }
 
 struct MutableRegistry {
@@ -88,11 +89,13 @@ UpgradeRequest request(
 }
 
 std::string registry_document(std::string_view credential_id,
-                              std::string_view principal_id) {
+                              std::string_view principal_id,
+                              bool can_operate = false) {
   constexpr std::string_view digest =
       "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
   return std::string{credential_id} + " " + std::string{principal_id} + " " +
-         std::string{digest} + " 1799996400 1800003600 active\n";
+         std::string{digest} + " 1799996400 1800003600 active " +
+         (can_operate ? "true\n" : "false\n");
 }
 
 void write_registry_file(const std::filesystem::path& path,
@@ -161,6 +164,7 @@ void test_forwarder_uid_headers_and_conflicts_fail_closed() {
   ClientAuthConfig config;
   config.mode = AuthMode::transition;
   config.trusted_proxy_uid = 901U;
+  config.proxy_operator_principals.push_back(principal("desk.alpha"));
   auto fixture = make_authenticator(
       config, {credential("alpha-token", "desk.alpha", "token-alpha")});
 
@@ -172,6 +176,13 @@ void test_forwarder_uid_headers_and_conflicts_fail_closed() {
   assert(trusted->principal_id.value() == "desk.alpha");
   assert(trusted->method == AuthMethod::proxy_mtls);
   assert(trusted->can_submit_orders);
+  assert(trusted->can_operate);
+
+  const auto non_operator = fixture.authenticator->authenticate(
+      171U, request(std::nullopt, "desk.beta",
+                    PeerCredentials::unix_peer(901U)));
+  assert(non_operator.has_value());
+  assert(!non_operator->can_operate);
 
   expect_failure(fixture.authenticator->authenticate(
                      18U, request(std::nullopt, "desk.alpha")),
@@ -219,11 +230,11 @@ void test_bearer_status_time_and_identity_binding() {
   auto fixture = make_authenticator(
       config,
       {credential("active", "principal.active", "active-token", kNow - 1h,
-                  kNow + 20min),
+                  kNow + 20min, CredentialStatus::active, true),
        credential("expired", "principal.expired", "expired-token", kNow - 2h,
                   kNow - 1s),
        credential("revoked", "principal.revoked", "revoked-token", kNow - 1h,
-                  kNow + 1h, CredentialStatus::revoked),
+                  kNow + 1h, CredentialStatus::revoked, true),
        credential("disabled", "principal.disabled", "disabled-token", kNow - 1h,
                   kNow + 1h, CredentialStatus::disabled),
        credential("future", "principal.future", "future-token", kNow + 1s,
@@ -236,6 +247,7 @@ void test_bearer_status_time_and_identity_binding() {
   assert(accepted->credential_id == "active");
   assert(accepted->method == AuthMethod::bearer);
   assert(accepted->can_submit_orders);
+  assert(accepted->can_operate);
   assert(accepted->authenticated_at == kNow);
   assert(accepted->reauthenticate_at == kNow + 20min);
 
@@ -277,6 +289,7 @@ void test_legacy_credential_is_migration_only_and_read_only() {
   assert(legacy->principal_id.value() == "migration.legacy");
   assert(legacy->method == AuthMethod::legacy_read_only);
   assert(!legacy->can_submit_orders);
+  assert(!legacy->can_operate);
   assert(legacy->reauthenticate_at == kNow + 10min);
 
   auto strong = fixture.authenticator->authenticate(
@@ -285,6 +298,7 @@ void test_legacy_credential_is_migration_only_and_read_only() {
   assert(strong->principal_id.value() == "principal.strong");
   assert(strong->method == AuthMethod::bearer);
   assert(strong->can_submit_orders);
+  assert(!strong->can_operate);
 
   // Presence of an invalid stronger forwarded identity cannot downgrade to the
   // otherwise valid legacy token.
@@ -303,7 +317,8 @@ void test_reload_is_atomic_and_retains_last_known_good() {
   assert(fixture.authenticator->generation() == 1U);
 
   fixture.source->result = std::vector<BearerCredential>{
-      credential("generation-new", "principal.new", "rotating-token")};
+      credential("generation-new", "principal.new", "rotating-token",
+                 kNow - 1h, kNow + 1h, CredentialStatus::active, true)};
   auto reloaded = fixture.authenticator->reload();
   assert(reloaded.has_value());
   assert(*reloaded == 2U);
@@ -312,6 +327,7 @@ void test_reload_is_atomic_and_retains_last_known_good() {
   assert(current.has_value());
   assert(current->principal_id.value() == "principal.new");
   assert(current->credential_id == "generation-new");
+  assert(current->can_operate);
 
   fixture.source->result = std::vector<BearerCredential>{
       credential("duplicate", "principal.bad-one", "bad-token-one"),
@@ -325,6 +341,7 @@ void test_reload_is_atomic_and_retains_last_known_good() {
       52U, request("Bearer rotating-token"));
   assert(retained_after_malformed.has_value());
   assert(retained_after_malformed->principal_id.value() == "principal.new");
+  assert(retained_after_malformed->can_operate);
 
   fixture.source->result = std::unexpected(
       ReloadFailure{ReloadFailureCode::source_unavailable});
@@ -335,6 +352,7 @@ void test_reload_is_atomic_and_retains_last_known_good() {
       53U, request("Bearer rotating-token"));
   assert(retained_after_unavailable.has_value());
   assert(retained_after_unavailable->credential_id == "generation-new");
+  assert(retained_after_unavailable->can_operate);
 }
 
 void test_unusable_reload_generations_retain_last_known_good() {
@@ -440,7 +458,8 @@ void test_registry_file_validation_is_descriptor_bound() {
   const auto secure = directory / "secure.registry";
   const auto insecure = directory / "insecure.registry";
   const auto symlink = directory / "registry.link";
-  write_registry_file(secure, registry_document("safe-id", "safe.one"), 0600);
+  write_registry_file(secure,
+                      registry_document("safe-id", "safe.one", true), 0600);
   write_registry_file(insecure,
                       registry_document("evil-id", "evil.one"), 0666);
 
@@ -448,6 +467,7 @@ void test_registry_file_validation_is_descriptor_bound() {
   assert(secure_load.has_value());
   assert(secure_load->size() == 1U);
   assert(secure_load->front().credential_id == "safe-id");
+  assert(secure_load->front().can_operate);
   const auto insecure_load = central::load_credential_registry_file(insecure);
   assert(!insecure_load.has_value());
   assert(insecure_load.error().code ==
@@ -529,10 +549,12 @@ void test_concurrent_handshakes_observe_whole_generations() {
       }
       const bool old_generation =
           authenticated->principal_id.value() == "principal.old" &&
-          authenticated->credential_id == "old-id";
+          authenticated->credential_id == "old-id" &&
+          !authenticated->can_operate;
       const bool new_generation =
           authenticated->principal_id.value() == "principal.new" &&
-          authenticated->credential_id == "new-id";
+          authenticated->credential_id == "new-id" &&
+          authenticated->can_operate;
       if (!old_generation && !new_generation) {
         invalid_observation.store(true, std::memory_order_release);
         break;
@@ -545,7 +567,8 @@ void test_concurrent_handshakes_observe_whole_generations() {
     fixture.source->result = std::vector<BearerCredential>{credential(
         publish_new ? "new-id" : "old-id",
         publish_new ? "principal.new" : "principal.old",
-        "shared-rotation-token")};
+        "shared-rotation-token", kNow - 1h, kNow + 1h,
+        CredentialStatus::active, publish_new)};
     const auto result = fixture.authenticator->reload();
     assert(result.has_value());
   }

@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <cassert>
+#include <chrono>
 #include <cmath>
 #include <functional>
 #include <memory>
@@ -50,6 +51,17 @@ BackpressureConfig config(double global_rate, double global_burst,
                           std::size_t max_pending) {
   return BackpressureConfig{global_rate, global_burst, account_rate,
                             account_burst, max_pending};
+}
+
+central::AuthenticatedConnection authentication(ClientId connection_id) {
+  auto principal =
+      central::PrincipalId::parse("benchmark/client-" + std::to_string(connection_id));
+  assert(principal.has_value());
+  const auto authenticated_at =
+      std::chrono::system_clock::time_point{std::chrono::seconds{100}};
+  return {connection_id, std::move(*principal), central::AuthMethod::bearer,
+          "backpressure-credential", authenticated_at,
+          authenticated_at + std::chrono::hours{1}, true};
 }
 
 void release_all(BackpressureController& controller, std::size_t count) {
@@ -128,17 +140,17 @@ void test_engine_detach_bounds_distinct_client_buckets() {
   central::EngineConfig engine_config;
   engine_config.messages_per_second = 0.0;
   engine_config.burst = 1.0;
-  engine_config.shared_token = "secret";
   engine_config.backpressure = controller;
   central::Engine<Sender> engine(std::move(engine_config));
 
   for (ClientId id = 1U; id <= 512U; ++id) {
     std::string response;
-    engine.attach(id, Sender{[&response](ClientId, std::string_view value) {
+    engine.attach(authentication(id),
+                  Sender{[&response](ClientId, std::string_view value) {
                     response.assign(value);
                   }});
-    engine.receive(id, R"({"op":"auth","token":"secret"})");
-    assert(response == R"({"ok":true,"event":"authenticated"})");
+    engine.receive(id, R"({"op":"ping"})");
+    assert(response == R"({"ok":true,"event":"pong"})");
     engine.detach(id);
     assert(controller->bucket_size() == 0U);
     assert(controller->pending_size() == 0U);
@@ -151,30 +163,33 @@ void test_reentrant_detach_preserves_one_shot_release_and_fresh_reattach() {
   central::EngineConfig engine_config;
   engine_config.messages_per_second = 0.0;
   engine_config.burst = 2.0;
-  engine_config.shared_token = "secret";
   engine_config.backpressure = controller;
   central::Engine<Sender> engine(std::move(engine_config));
 
   std::size_t calls = 0U;
-  engine.attach(42U, Sender{[&](ClientId id, std::string_view response) {
-                  ++calls;
-                  assert(response == R"({"ok":true,"event":"authenticated"})");
-                  assert(controller->pending_size() == 1U);
-                  engine.detach(id);
-                  assert(controller->pending_size() == 1U);
-                  assert(controller->bucket_size() == 0U);
-                }});
-  engine.receive(42U, R"({"op":"auth","token":"secret"})");
+  engine.attach(
+      authentication(42U),
+      Sender{[&](ClientId id, std::string_view response) {
+        ++calls;
+        assert(response == R"({"ok":true,"event":"pong"})");
+        assert(controller->pending_size() == 1U);
+        engine.detach(id);
+        assert(controller->pending_size() == 1U);
+        assert(controller->bucket_size() == 0U);
+      }});
+  engine.receive(42U, R"({"op":"ping"})");
   assert(calls == 1U);
   assert(controller->pending_size() == 0U);
   assert(!controller->release());
 
   std::string response;
-  engine.attach(42U, Sender{[&response](ClientId, std::string_view value) {
-                  response.assign(value);
-                }});
-  engine.receive(42U, R"({"op":"auth","token":"secret"})");
-  assert(response == R"({"ok":true,"event":"authenticated"})");
+  engine.attach(
+      authentication(42U),
+      Sender{[&response](ClientId, std::string_view value) {
+        response.assign(value);
+      }});
+  engine.receive(42U, R"({"op":"ping"})");
+  assert(response == R"({"ok":true,"event":"pong"})");
   engine.detach(42U);
   assert(controller->bucket_size() == 0U);
   assert(controller->pending_size() == 0U);
@@ -189,7 +204,7 @@ void test_detach_destroys_user_sender_outside_engine_mutex() {
 
   std::size_t destructor_calls = 0U;
   engine.attach(
-      99U, ReentrantDestructionSender([&] {
+      authentication(99U), ReentrantDestructionSender([&] {
         ++destructor_calls;
         engine.detach(99U);
       }));

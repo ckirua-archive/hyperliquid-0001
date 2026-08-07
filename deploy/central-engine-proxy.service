@@ -1,0 +1,73 @@
+[Unit]
+Description=Hyperliquid central engine public mTLS proxy
+Documentation=man:systemd.service(5)
+Requires=central-engine.service
+After=central-engine.service network-online.target
+BindsTo=central-engine.service
+PartOf=central-engine.service
+
+[Service]
+Type=simple
+User=central-engine-proxy
+Group=central-engine-proxy
+SupplementaryGroups=central-engine
+UMask=0077
+
+# Envoy receives the server private key only as an encrypted systemd credential.
+# Public certificate, client CA and CRL remain root-owned files under /etc.
+LoadCredentialEncrypted=tls-private-key.pem
+
+# Validate before opening port 443, then poll readiness for the entire bounded
+# five-minute recovery window. A failed window restarts only the proxy; the live,
+# non-ready engine continues recovery and the next proxy attempt polls again.
+ExecStartPre=/usr/bin/envoy --mode validate -c /etc/central-engine/envoy/central-engine.yaml
+ExecStartPre=/bin/sh -ec 'attempt=0; while [ "$attempt" -lt 150 ]; do if /usr/bin/curl --fail --silent --show-error --max-time 1 http://127.0.0.1:8081/ready >/dev/null; then exit 0; fi; attempt=$((attempt + 1)); /usr/bin/sleep 2; done; exit 1'
+ExecStart=/usr/bin/envoy --disable-hot-restart -c /etc/central-engine/envoy/central-engine.yaml
+Restart=on-failure
+RestartSec=2s
+TimeoutStartSec=330s
+TimeoutStopSec=25s
+KillSignal=SIGTERM
+SendSIGKILL=yes
+
+ReadOnlyPaths=/etc/central-engine/envoy /etc/central-engine/pki
+ReadWritePaths=/run/central-engine
+LimitNOFILE=4096
+LimitNPROC=64
+LimitCORE=0
+TasksMax=64
+MemoryHigh=192M
+MemoryMax=256M
+MemorySwapMax=0
+OOMPolicy=stop
+CPUQuota=50%
+
+NoNewPrivileges=true
+PrivateDevices=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectClock=true
+ProtectHostname=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectProc=invisible
+ProcSubset=pid
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RemoveIPC=true
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+SystemCallArchitectures=native
+SystemCallFilter=@system-service @network-io
+SystemCallFilter=~@clock @cpu-emulation @debug @keyring @module @mount @obsolete @privileged @raw-io @reboot @resources @swap
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

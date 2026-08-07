@@ -286,6 +286,8 @@ enum class KillSwitchError : std::uint8_t {
 class RuntimeRiskControl final {
  public:
   RuntimeRiskControl() noexcept = default;
+  explicit RuntimeRiskControl(bool initially_engaged) noexcept
+      : state_{initially_engaged, 1U, KillReason::startup} {}
 
   [[nodiscard]] KillSwitchSnapshot snapshot() const noexcept;
   void engage(KillReason reason) noexcept;

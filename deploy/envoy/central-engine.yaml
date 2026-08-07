@@ -1,0 +1,284 @@
+static_resources:
+  listeners:
+    - name: public_mtls_orders
+      address:
+        socket_address:
+          address: 0.0.0.0
+          port_value: 443
+      per_connection_buffer_limit_bytes: 65536
+      listener_filters_timeout: 5s
+      continue_on_listener_filters_timeout: false
+      listener_filters:
+        - name: envoy.filters.listener.tls_inspector
+          typed_config:
+            "@type": type.googleapis.com/envoy.extensions.filters.listener.tls_inspector.v3.TlsInspector
+      filter_chains:
+        - filter_chain_match:
+            server_names:
+              # REQUIRED OPERATOR INPUT: replace together with the route domain
+              # and issue the server certificate for this exact public name.
+              - orders.trading.example
+          transport_socket:
+            name: envoy.transport_sockets.tls
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext
+              require_client_certificate: true
+              require_sni: true
+              common_tls_context:
+                alpn_protocols: ["http/1.1"]
+                tls_params:
+                  tls_minimum_protocol_version: TLSv1_2
+                  tls_maximum_protocol_version: TLSv1_3
+                  cipher_suites:
+                    - ECDHE-ECDSA-AES128-GCM-SHA256
+                    - ECDHE-RSA-AES128-GCM-SHA256
+                    - ECDHE-ECDSA-AES256-GCM-SHA384
+                    - ECDHE-RSA-AES256-GCM-SHA384
+                    - ECDHE-ECDSA-CHACHA20-POLY1305
+                    - ECDHE-RSA-CHACHA20-POLY1305
+                tls_certificates:
+                  - certificate_chain:
+                      filename: /etc/central-engine/pki/proxy-chain.pem
+                    private_key:
+                      filename: /run/credentials/central-engine-proxy.service/tls-private-key.pem
+                validation_context:
+                  trusted_ca:
+                    filename: /etc/central-engine/pki/client-ca.pem
+                  crl:
+                    filename: /etc/central-engine/pki/client-crl.pem
+                  match_typed_subject_alt_names:
+                    - san_type: URI
+                      matcher:
+                        prefix: "spiffe://trading.example/principal/"
+          filters:
+            - name: envoy.filters.network.connection_limit
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.connection_limit.v3.ConnectionLimit
+                stat_prefix: public_connection_limit
+                max_connections: 1024
+                delay: 1s
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                stat_prefix: public_orders
+                codec_type: HTTP1
+                use_remote_address: true
+                xff_num_trusted_hops: 0
+                normalize_path: true
+                merge_slashes: false
+                path_with_escaped_slashes_action: REJECT_REQUEST
+                strip_matching_host_port: true
+                server_name: central-engine-proxy
+                server_header_transformation: OVERWRITE
+                request_headers_timeout: 5s
+                stream_idle_timeout: 65s
+                request_timeout: 5s
+                max_request_headers_kb: 8
+                common_http_protocol_options:
+                  max_headers_count: 32
+                  headers_with_underscores_action: REJECT_REQUEST
+                request_headers_to_remove:
+                  - x-central-principal
+                  - x-forwarded-client-cert
+                  - x-forwarded-client-cert-chain
+                  - x-client-cert
+                  - x-client-dn
+                  - x-ssl-client-cert
+                  - x-envoy-authenticated-metadata
+                  - forwarded
+                  - authorization
+                  - proxy-authorization
+                  - x-original-authorization
+                  - x-forwarded-user
+                  - x-auth-request-user
+                  - x-spiffe-id
+                route_config:
+                  name: exact_orders_route
+                  virtual_hosts:
+                    - name: exact_orders_host
+                      # REQUIRED OPERATOR INPUT: must equal filter-chain SNI.
+                      domains: ["orders.trading.example"]
+                      routes:
+                        - match:
+                            path: /v1/orders
+                            headers:
+                              - name: :method
+                                string_match:
+                                  exact: GET
+                              - name: upgrade
+                                string_match:
+                                  safe_regex:
+                                    regex: "(?i:websocket)"
+                                treat_missing_header_as_empty: true
+                              - name: sec-websocket-version
+                                string_match:
+                                  exact: "13"
+                                treat_missing_header_as_empty: true
+                            runtime_fraction:
+                              default_value:
+                                numerator: 100
+                                denominator: HUNDRED
+                          route:
+                            cluster: private_engine_unix
+                            timeout: 5s
+                            idle_timeout: 65s
+                            max_stream_duration:
+                              max_stream_duration: 86400s
+                          response_headers_to_remove:
+                            - server
+                upgrade_configs:
+                  - upgrade_type: websocket
+                    enabled: true
+                access_log:
+                  - name: envoy.access_loggers.stdout
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog
+                      log_format:
+                        typed_json_format:
+                          event: proxy_request
+                          response_code: "%RESPONSE_CODE%"
+                          response_flags: "%RESPONSE_FLAGS%"
+                          duration_ms: "%DURATION%"
+                          bytes_received: "%BYTES_RECEIVED%"
+                          bytes_sent: "%BYTES_SENT%"
+                http_filters:
+                  - name: envoy.filters.http.local_ratelimit
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.local_ratelimit.v3.LocalRateLimit
+                      stat_prefix: public_request_rate
+                      token_bucket:
+                        max_tokens: 100
+                        tokens_per_fill: 100
+                        fill_interval: 1s
+                      filter_enabled:
+                        default_value:
+                          numerator: 100
+                          denominator: HUNDRED
+                      filter_enforced:
+                        default_value:
+                          numerator: 100
+                          denominator: HUNDRED
+                      response_headers_to_add:
+                        - append_action: OVERWRITE_IF_EXISTS_OR_ADD
+                          header:
+                            key: retry-after
+                            value: "1"
+                  - name: envoy.filters.http.lua
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.lua.v3.Lua
+                      default_source_code:
+                        inline_string: |
+                          local identity_headers = {
+                            "x-central-principal",
+                            "x-forwarded-client-cert",
+                            "x-forwarded-client-cert-chain",
+                            "x-client-cert",
+                            "x-client-dn",
+                            "x-ssl-client-cert",
+                            "x-envoy-authenticated-metadata",
+                            "forwarded",
+                            "authorization",
+                            "proxy-authorization",
+                            "x-original-authorization",
+                            "x-forwarded-user",
+                            "x-auth-request-user",
+                            "x-spiffe-id"
+                          }
+
+                          local function reject(handle, status)
+                            handle:respond({
+                              [":status"] = status,
+                              ["content-type"] = "application/json",
+                              ["cache-control"] = "no-store",
+                              ["content-length"] = "21"
+                            }, "{\"error\":\"forbidden\"}")
+                          end
+
+                          local function decode_principal(encoded)
+                            if encoded == "" then return nil end
+                            local without_escapes = encoded:gsub("%%[%x][%x]", "")
+                            if without_escapes:find("%", 1, true) then return nil end
+                            local principal = encoded:gsub("%%(%x%x)", function(hex)
+                              return string.char(tonumber(hex, 16))
+                            end)
+                            if #principal == 0 or #principal > 128 then return nil end
+                            if not principal:sub(1, 1):match("[A-Za-z0-9]") then return nil end
+                            if principal:sub(-1) == "/" then return nil end
+                            if principal:find("[^A-Za-z0-9._:@/-]") then return nil end
+                            for segment in (principal .. "/"):gmatch("([^/]*)/") do
+                              if segment == ".." then return nil end
+                            end
+                            return principal
+                          end
+
+                          function envoy_on_request(handle)
+                            local headers = handle:headers()
+                            for _, name in ipairs(identity_headers) do
+                              headers:remove(name)
+                            end
+
+                            if headers:get(":method") ~= "GET" or
+                               headers:get(":path") ~= "/v1/orders" or
+                               headers:get(":authority") ~= "orders.trading.example" or
+                               string.lower(headers:get("upgrade") or "") ~= "websocket" or
+                               headers:get("sec-websocket-version") ~= "13" or
+                               headers:get("content-length") ~= nil or
+                               headers:get("transfer-encoding") ~= nil then
+                              reject(handle, "403")
+                              return
+                            end
+
+                            local ok, principal = pcall(function()
+                              local tls = handle:streamInfo():downstreamSslConnection()
+                              if tls == nil then return nil end
+                              local sans = tls:uriSanPeerCertificate()
+                              if sans == nil or #sans ~= 1 then return nil end
+                              local prefix = "spiffe://trading.example/principal/"
+                              if sans[1]:sub(1, #prefix) ~= prefix then return nil end
+                              return decode_principal(sans[1]:sub(#prefix + 1))
+                            end)
+                            if not ok or principal == nil then
+                              reject(handle, "403")
+                              return
+                            end
+                            headers:add("x-central-principal", principal)
+                          end
+                  - name: envoy.filters.http.router
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+
+  clusters:
+    - name: private_engine_unix
+      type: STATIC
+      connect_timeout: 1s
+      per_connection_buffer_limit_bytes: 65536
+      circuit_breakers:
+        thresholds:
+          - priority: DEFAULT
+            max_connections: 256
+            max_pending_requests: 256
+            max_requests: 1024
+            max_retries: 0
+      load_assignment:
+        cluster_name: private_engine_unix
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    pipe:
+                      path: /run/central-engine/client.sock
+
+layered_runtime:
+  layers:
+    - name: static_limits
+      static_layer:
+        overload:
+          global_downstream_max_connections: 1024
+
+overload_manager:
+  refresh_interval: 0.25s
+  resource_monitors:
+    - name: envoy.resource_monitors.global_downstream_max_connections
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.resource_monitors.downstream_connections.v3.DownstreamConnectionsConfig
+        max_active_downstream_connections: 1024

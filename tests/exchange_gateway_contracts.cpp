@@ -523,7 +523,7 @@ void test_current_three_proofs_bind_and_enqueue_exactly_once() {
 
   const std::string accepted_frame =
       R"({"id":101,"status":"accepted","request_id":"request-1","client_order_id":"client-1"})";
-  const auto delivered = harness.gateway().handle_response(accepted_frame);
+  const auto delivered = hyperliquid::WebSocketResponseParserTestHarness::ingest(harness.gateway(), accepted_frame);
   assert(delivered.status == WebSocketResponseStatus::delivered);
   assert(delivered.normalized.has_value());
   assert(delivered.normalized->outcome == CanonicalOrderOutcome::accepted);
@@ -532,13 +532,12 @@ void test_current_three_proofs_bind_and_enqueue_exactly_once() {
   assert(harness.gateway().pending_size() == 0);
   assert(harness.gateway().tombstone_size() == 1);
 
-  const auto identical = harness.gateway().handle_response(accepted_frame);
+  const auto identical = hyperliquid::WebSocketResponseParserTestHarness::ingest(harness.gateway(), accepted_frame);
   assert(identical.status == WebSocketResponseStatus::duplicate_id);
   assert(harness.proofs().lifecycle_gate().is_open());
   assert(harness.reconciliations().empty());
 
-  const auto divergent = harness.gateway().handle_response(
-      R"({"id":101,"status":"canceled","request_id":"request-1","client_order_id":"client-1"})");
+  const auto divergent = hyperliquid::WebSocketResponseParserTestHarness::ingest(harness.gateway(), R"({"id":101,"status":"canceled","request_id":"request-1","client_order_id":"client-1"})");
   assert(divergent.status == WebSocketResponseStatus::duplicate_id);
   assert(!divergent.normalized.has_value());
   assert(harness.outcomes().size() == 1);
@@ -549,8 +548,7 @@ void test_current_three_proofs_bind_and_enqueue_exactly_once() {
   assert(harness.reconciliations().front().reason ==
          OutcomeReason::reconciliation_unresolved);
 
-  const auto repeated_conflict = harness.gateway().handle_response(
-      R"({"id":101,"status":"filled","request_id":"request-1","client_order_id":"client-1"})");
+  const auto repeated_conflict = hyperliquid::WebSocketResponseParserTestHarness::ingest(harness.gateway(), R"({"id":101,"status":"filled","request_id":"request-1","client_order_id":"client-1"})");
   assert(repeated_conflict.status == WebSocketResponseStatus::duplicate_id);
   assert(harness.reconciliations().size() == 1U);
 }
@@ -689,8 +687,7 @@ void test_timeout_then_late_response_completes_client_once() {
   assert(harness.outcomes().front().reason == OutcomeReason::response_timeout);
   assert(harness.outcomes().front().reconciliation_required);
 
-  const auto late = harness.gateway().handle_response(
-      R"({"id":101,"status":"filled","filled_quantity":"10","sequence":7})");
+  const auto late = hyperliquid::WebSocketResponseParserTestHarness::ingest(harness.gateway(), R"({"id":101,"status":"filled","filled_quantity":"10","sequence":7})");
   assert(late.status == WebSocketResponseStatus::late_reconciliation);
   assert(harness.outcomes().size() == 1);
   assert(harness.reconciliations().size() == 1);
@@ -705,8 +702,7 @@ void test_prewrite_tombstones_never_accept_late_reconciliation() {
   assert(harness.outcomes().front().outcome ==
          CanonicalOrderOutcome::rejected);
 
-  const auto unsolicited = harness.gateway().handle_response(
-      R"({"id":101,"status":"filled","filled_quantity":"10","sequence":7})");
+  const auto unsolicited = hyperliquid::WebSocketResponseParserTestHarness::ingest(harness.gateway(), R"({"id":101,"status":"filled","filled_quantity":"10","sequence":7})");
   assert(unsolicited.status == WebSocketResponseStatus::duplicate_id);
   assert(!unsolicited.normalized.has_value());
   assert(harness.reconciliations().empty());
@@ -731,8 +727,7 @@ void test_concurrent_submit_timeout_response_race_is_exactly_once_and_bounded() 
     });
     std::jthread response([&harness, &start] {
       start.arrive_and_wait();
-      (void)harness.gateway().handle_response(
-          R"({"id":101,"status":"accepted","request_id":"request-1","client_order_id":"client-1"})");
+      (void)hyperliquid::WebSocketResponseParserTestHarness::ingest(harness.gateway(), R"({"id":101,"status":"accepted","request_id":"request-1","client_order_id":"client-1"})");
     });
   }
   harness.gateway().close();
@@ -755,8 +750,7 @@ void test_shutdown_and_response_race_has_one_completion() {
          OutcomeFailureCategory::shutdown);
   assert(harness.outcomes().front().reason == OutcomeReason::gateway_shutdown);
 
-  const auto loser = harness.gateway().handle_response(
-      R"({"id":101,"status":"rejected","error_code":"margin"})");
+  const auto loser = hyperliquid::WebSocketResponseParserTestHarness::ingest(harness.gateway(), R"({"id":101,"status":"rejected","error_code":"margin"})");
   assert(loser.status != WebSocketResponseStatus::delivered);
   assert(harness.outcomes().size() == 1);
 }
@@ -766,8 +760,7 @@ void test_explicit_rejection_and_ambiguous_delivery_are_distinct() {
     GatewayHarness harness;
     harness.submit_current();
     harness.poll();
-    const auto response = harness.gateway().handle_response(
-        R"({"id":101,"status":"rejected","error_code":"margin"})");
+    const auto response = hyperliquid::WebSocketResponseParserTestHarness::ingest(harness.gateway(), R"({"id":101,"status":"rejected","error_code":"margin"})");
     assert(response.normalized.has_value());
     assert(response.normalized->outcome == CanonicalOrderOutcome::rejected);
     assert(response.normalized->failure_category ==
@@ -778,8 +771,7 @@ void test_explicit_rejection_and_ambiguous_delivery_are_distinct() {
     GatewayHarness harness;
     harness.submit_current();
     harness.poll();
-    const auto response = harness.gateway().handle_response(
-        R"({"id":101,"status":"open","type":"error","error_code":"margin"})");
+    const auto response = hyperliquid::WebSocketResponseParserTestHarness::ingest(harness.gateway(), R"({"id":101,"status":"open","type":"error","error_code":"margin"})");
     assert(response.normalized.has_value());
     assert(response.normalized->outcome ==
            CanonicalOrderOutcome::indeterminate);

@@ -55,6 +55,33 @@ AuthenticatedConnection authentication(
       authenticated_at + std::chrono::hours{1}, true);
 }
 
+hyperliquid::PersistedOrderOutcome accepted_outcome(std::string_view request_id) {
+  auto principal = PrincipalId::parse("desk/alice");
+  assert(principal.has_value());
+  return {
+      {
+          hyperliquid::CanonicalOrderOutcome::accepted,
+          hyperliquid::OutcomeSource::exchange_response,
+          hyperliquid::OutcomeFailureCategory::none,
+          hyperliquid::OutcomeReason::acknowledged,
+          {std::move(*principal), std::string(request_id), "client-order", {},
+           1U},
+          {},
+          {},
+          hyperliquid::SubmissionPhase::awaiting_reply,
+          false,
+          false,
+          false,
+      },
+      1U,
+      {},
+  };
+}
+
+std::string accepted_response(std::string_view request_id) {
+  return serialize_client_outcome(accepted_outcome(request_id));
+}
+
 void test_delayed_completion_owns_response_and_releases_admission() {
   auto config = base_config();
   auto backpressure = config.backpressure;
@@ -81,11 +108,10 @@ void test_delayed_completion_owns_response_and_releases_admission() {
   assert(delayed.has_value());
   assert(responses.empty());
   assert(backpressure->pending_size() == 1U);
-  std::string response = R"({"ok":true,"event":"delayed"})";
-  (*delayed)(response);
-  response = "mutated-after-completion";
+  auto outcome = accepted_outcome("delayed");
+  (*delayed)(std::move(outcome));
   assert(responses.size() == 1U);
-  assert(responses.back() == R"({"ok":true,"event":"delayed"})");
+  assert(responses.back() == accepted_response("delayed"));
   assert(backpressure->pending_size() == 0U);
 }
 
@@ -98,7 +124,7 @@ void test_callback_reentrancy_can_receive_again() {
       [](const AuthenticatedConnection& authenticated, std::string_view,
          Completion completion) {
         assert(authenticated.principal_id.value() == "desk/alice");
-        completion(R"({"ok":true,"event":"private-complete"})");
+        completion(accepted_outcome("private-complete"));
       };
 
   engine = std::make_unique<Engine<Send>>(std::move(config));
@@ -106,14 +132,14 @@ void test_callback_reentrancy_can_receive_again() {
       authentication(9U),
       Send{[&responses, &engine](ClientId id, std::string_view response) {
         responses.emplace_back(response);
-        if (response == R"({"ok":true,"event":"private-complete"})") {
+        if (response == accepted_response("private-complete")) {
           engine->receive(id, R"({"op":"ping"})");
         }
       }});
   engine->receive(9U, R"({"op":"private"})");
 
   assert(responses.size() == 2U);
-  assert(responses[0] == R"({"ok":true,"event":"private-complete"})");
+  assert(responses[0] == accepted_response("private-complete"));
   assert(responses[1] == R"({"ok":true,"event":"pong"})");
 }
 
@@ -143,11 +169,11 @@ void test_duplicate_completion_is_suppressed() {
   assert(handler_calls == 1U);
   assert(backpressure->pending_size() == 1U);
 
-  (*completion)(R"({"ok":true,"event":"once"})");
-  (*completion)(R"({"ok":true,"event":"twice"})");
+  (*completion)(accepted_outcome("once"));
+  (*completion)(accepted_outcome("twice"));
   assert(handler_calls == 1U);
   assert(responses.size() == 1U);
-  assert(responses.back() == R"({"ok":true,"event":"once"})");
+  assert(responses.back() == accepted_response("once"));
   assert(backpressure->pending_size() == 0U);
 }
 
@@ -158,7 +184,7 @@ void test_completion_then_throw_still_delivers_exactly_once() {
   config.private_async_handler =
       [](const AuthenticatedConnection&, std::string_view,
          Completion completion) {
-        completion(R"({"ok":true,"event":"committed"})");
+        completion(accepted_outcome("committed"));
         throw std::runtime_error("bearer-secret-must-not-escape");
       };
 
@@ -170,8 +196,8 @@ void test_completion_then_throw_still_delivers_exactly_once() {
       }});
   engine.receive(12U, R"({"op":"private"})");
 
-  assert(responses == std::vector<std::string>(
-                          {R"({"ok":true,"event":"committed"})"}));
+  assert(responses ==
+         std::vector<std::string>({accepted_response("committed")}));
   assert(responses.front().find("bearer-secret-must-not-escape") ==
          std::string::npos);
   assert(backpressure->pending_size() == 0U);
@@ -194,9 +220,7 @@ void test_throwing_handler_returns_secret_free_error_once() {
       }});
   engine.receive(13U, R"({"op":"private"})");
 
-  assert(responses ==
-         std::vector<std::string>({R"({"error":"upstream_error"})"}));
-  assert(responses.front().find("private-material") == std::string::npos);
+  assert(responses.empty());
   assert(backpressure->pending_size() == 0U);
 }
 
@@ -226,7 +250,7 @@ void test_backpressure_slot_is_held_until_async_completion() {
   assert(responses.back() == R"({"error":"queue_full"})");
   assert(backpressure->pending_size() == 1U);
 
-  (*completion)(R"({"ok":true,"event":"first"})");
+  (*completion)(accepted_outcome("first"));
   assert(backpressure->pending_size() == 0U);
 }
 

@@ -1,0 +1,233 @@
+groups:
+  - name: central-engine-safety
+    interval: 15s
+    rules:
+      - alert: CentralEngineWriterOverlap
+        expr: sum without(instance, pod) (central_lease_held == 1) > 1
+        for: 0m
+        labels: {severity: p0, service: central-engine, guard: writer_exclusivity}
+        annotations:
+          summary: Multiple active writer leases are observable
+          runbook_url: https://runbooks.example.invalid/central-engine/writer-lease
+      - alert: CentralEngineFencedWrite
+        expr: increase(central_lease_signals_total{signal="fenced"}[1m]) > 0 or increase(central_store_errors_total{code="stale_fence"}[1m]) > 0
+        for: 0m
+        labels: {severity: p0, service: central-engine, guard: fence_current}
+        annotations:
+          summary: A stale-fence mutation was rejected
+          runbook_url: https://runbooks.example.invalid/central-engine/writer-lease
+      - alert: CentralEngineDuplicateUpstreamSubmission
+        expr: increase(central_duplicate_upstream_submissions_total[1m]) > 0
+        for: 0m
+        labels: {severity: p0, service: central-engine, guard: at_most_once}
+        annotations:
+          summary: Duplicate exchange submission invariant failed
+          runbook_url: https://runbooks.example.invalid/central-engine/ambiguous-submission
+      - alert: CentralEngineDurableAcknowledgementGap
+        expr: increase(central_acknowledged_outcome_missing_total[1m]) > 0
+        for: 0m
+        labels: {severity: p0, service: central-engine, guard: durable_outcome}
+        annotations:
+          summary: Acknowledged outcome is absent from durable state or audit
+          runbook_url: https://runbooks.example.invalid/central-engine/audit-incident
+      - alert: CentralEngineIdentityOrNetworkMismatch
+        expr: increase(central_signer_identity_mismatch_total[1m]) > 0 or increase(central_network_identity_mismatch_total[1m]) > 0
+        for: 0m
+        labels: {severity: p0, service: central-engine, guard: identity_binding}
+        annotations:
+          summary: Signer, account, or network binding mismatch
+          runbook_url: https://runbooks.example.invalid/central-engine/mainnet-emergency-stop
+
+  - name: central-engine-readiness-guards
+    interval: 15s
+    rules:
+      - alert: CentralEngineMetricsDeadman
+        expr: absent(up{job=~"central-engine.*"}) or max_over_time(up{job=~"central-engine.*"}[1m]) == 0
+        for: 1m
+        labels: {severity: p1, service: central-engine, guard: telemetry}
+        annotations:
+          summary: Central engine metrics target is absent
+          runbook_url: https://runbooks.example.invalid/central-engine/resource-pressure
+      - alert: CentralEngineNotReady
+        expr: central_ready == 0
+        for: 2m
+        labels: {severity: p1, service: central-engine, guard: aggregate_readiness}
+        annotations:
+          summary: Write readiness has remained closed
+          runbook_url: https://runbooks.example.invalid/central-engine/crash-restart
+      - alert: CentralEngineReadinessGuardFailed
+        expr: increase(central_readiness_reasons_total{reason=~"configuration_invalid|signer_unavailable|signer_identity_mismatch|authentication_unavailable|secret_unavailable|durable_store_unavailable|audit_unavailable|writer_lock_unavailable|writer_lease_unavailable|writer_lease_lost|fence_stale|private_egress_unavailable|upstream_unavailable|recovery_failed|recovery_work_unowned|recovery_work_unresolved|initial_reconciliation_failed|reconciliation_stale|recovery_checkpoint_failed|projection_lagged|risk_unavailable|kill_switch_engaged|draining|stopped|internal_failure"}[2m]) > 0
+        for: 0m
+        labels: {severity: p1, service: central-engine, guard: readiness_prerequisite}
+        annotations:
+          summary: A bounded readiness prerequisite failed
+          runbook_url: https://runbooks.example.invalid/central-engine/crash-restart
+      - alert: CentralEngineStoreUnavailable
+        expr: central_store_healthy == 0
+        for: 30s
+        labels: {severity: p1, service: central-engine, guard: durable_store}
+        annotations:
+          summary: Durable SQLite store is unhealthy
+          runbook_url: https://runbooks.example.invalid/central-engine/durable-store-outage
+      - alert: CentralEngineAuditUnavailable
+        expr: central_audit_healthy == 0 or increase(central_audit_signals_total{signal=~"failed|dropped"}[1m]) > 0
+        for: 0m
+        labels: {severity: p1, service: central-engine, guard: audit}
+        annotations:
+          summary: Transactional audit is unhealthy
+          runbook_url: https://runbooks.example.invalid/central-engine/audit-incident
+      - alert: CentralEngineLeaseUnavailable
+        expr: central_lease_held == 0 or central_lease_seconds_remaining < 15
+        for: 0m
+        labels: {severity: p1, service: central-engine, guard: writer_lease}
+        annotations:
+          summary: Writer lease is absent or inside its submission safety boundary
+          runbook_url: https://runbooks.example.invalid/central-engine/writer-lease
+      - alert: CentralEngineLeaseRenewalFailure
+        expr: increase(central_lease_errors_total[1m]) > 0
+        for: 0m
+        labels: {severity: p1, service: central-engine, guard: writer_lease}
+        annotations:
+          summary: Writer lease operation failed
+          runbook_url: https://runbooks.example.invalid/central-engine/writer-lease
+      - alert: CentralEngineReconciliationExpired
+        expr: central_reconciliation_age_seconds > 120
+        for: 0m
+        labels: {severity: p1, service: central-engine, guard: reconciliation_freshness}
+        annotations:
+          summary: Reconciliation checkpoint is outside the readiness limit
+          runbook_url: https://runbooks.example.invalid/central-engine/ambiguous-submission
+      - alert: CentralEngineReconciliationAging
+        expr: central_reconciliation_age_seconds > 60
+        for: 5m
+        labels: {severity: p2, service: central-engine, guard: reconciliation_freshness}
+        annotations:
+          summary: Reconciliation freshness objective is at risk
+          runbook_url: https://runbooks.example.invalid/central-engine/ambiguous-submission
+
+  - name: central-engine-backlogs
+    interval: 15s
+    rules:
+      - alert: CentralEngineAmbiguousSubmissionBacklog
+        expr: central_durable_request_state{state=~"submit_armed|uncertain|accepted"} > 0 or central_durable_order_state{state=~"submit_armed|uncertain"} > 0 or central_risk_disposition{state="submission_unknown"} > 0
+        for: 2m
+        labels: {severity: p1, service: central-engine, guard: no_unresolved_submission}
+        annotations:
+          summary: Durable ambiguous submission exposure remains unresolved
+          runbook_url: https://runbooks.example.invalid/central-engine/ambiguous-submission
+      - alert: CentralEngineRecoveryBacklog
+        expr: central_unresolved_recovery_records > 0 or central_recovery_queue_depth > 0
+        for: 2m
+        labels: {severity: p1, service: central-engine, guard: recovery_complete}
+        annotations:
+          summary: Startup or reconnect recovery work remains unresolved
+          runbook_url: https://runbooks.example.invalid/central-engine/crash-restart
+      - alert: CentralEngineRecoveryFailure
+        expr: increase(central_recovery_signals_total{signal=~"unresolved|failed"}[2m]) > 0 or increase(central_reconciliation_errors_total[2m]) > 0
+        for: 0m
+        labels: {severity: p1, service: central-engine, guard: recovery_complete}
+        annotations:
+          summary: Recovery or reconciliation failed closed
+          runbook_url: https://runbooks.example.invalid/central-engine/ambiguous-submission
+      - alert: CentralEngineQueueOverflow
+        expr: increase(central_queue_overflows_total[1m]) > 0 or increase(central_backpressure_rejections_total[1m]) > 0
+        for: 1m
+        labels: {severity: p1, service: central-engine, guard: bounded_queue}
+        annotations:
+          summary: Bounded admission queue overflowed or applied backpressure
+          runbook_url: https://runbooks.example.invalid/central-engine/resource-pressure
+      - alert: CentralEngineQueueHigh
+        expr: central_queue_depth > 500
+        for: 10m
+        labels: {severity: p2, service: central-engine, guard: bounded_queue}
+        annotations:
+          summary: Queue depth exceeds half of the production bound
+          runbook_url: https://runbooks.example.invalid/central-engine/resource-pressure
+      - alert: CentralEnginePendingBacklog
+        expr: central_pending_requests > 256
+        for: 5m
+        labels: {severity: p2, service: central-engine, guard: bounded_pending}
+        annotations:
+          summary: Pending request backlog is sustained
+          runbook_url: https://runbooks.example.invalid/central-engine/resource-pressure
+      - alert: CentralEngineObservabilityDrop
+        expr: increase(central_observability_drops_total[5m]) > 0
+        for: 0m
+        labels: {severity: p1, service: central-engine, guard: bounded_observability}
+        annotations:
+          summary: A structured event was bounded, rate-limited, or dropped
+          runbook_url: https://runbooks.example.invalid/central-engine/audit-incident
+
+  - name: central-engine-slo-capacity-secrets-backup
+    interval: 30s
+    rules:
+      - alert: CentralEngineUpstreamErrors
+        expr: sum(rate(central_upstream_errors_total[5m])) / clamp_min(sum(rate(central_upstream_requests_total[5m])), 1) > 0.05 and sum(increase(central_upstream_requests_total[5m])) >= 20
+        for: 5m
+        labels: {severity: p1, service: central-engine, guard: upstream_health}
+        annotations:
+          summary: Upstream error ratio exceeds five percent
+          runbook_url: https://runbooks.example.invalid/central-engine/ambiguous-submission
+      - alert: CentralEngineAvailabilityBurn
+        expr: sum(rate(central_order_outcomes_total[5m])) / clamp_min(sum(rate(central_accepted_requests_total[5m])), 1) < 0.99 and sum(increase(central_accepted_requests_total[5m])) >= 20
+        for: 5m
+        labels: {severity: p1, service: central-engine, guard: canonical_response_slo}
+        annotations:
+          summary: Five-minute canonical response availability is below 99 percent
+          runbook_url: https://runbooks.example.invalid/central-engine/deployment-rollback
+      - alert: CentralEngineP99LatencyHigh
+        expr: histogram_quantile(0.99, sum by (le) (label_replace(rate(central_end_to_end_latency_bucket[5m]), "le", "$1", "le_nanoseconds", "(.*)"))) / 1e9 > 5
+        for: 10m
+        labels: {severity: p1, service: central-engine, guard: latency_slo}
+        annotations:
+          summary: End-to-end p99 exceeds five seconds
+          runbook_url: https://runbooks.example.invalid/central-engine/resource-pressure
+      - alert: CentralEngineMemoryPressure
+        expr: process_resident_memory_bytes > 281857229
+        for: 15m
+        labels: {severity: p2, service: central-engine, guard: memory_limit}
+        annotations:
+          summary: RSS exceeds 70 percent of the engine MemoryHigh limit
+          runbook_url: https://runbooks.example.invalid/central-engine/resource-pressure
+      - alert: CentralEngineFileDescriptorPressure
+        expr: process_open_fds / clamp_min(process_max_fds, 1) > 0.60
+        for: 10m
+        labels: {severity: p2, service: central-engine, guard: fd_limit}
+        annotations:
+          summary: File descriptor usage exceeds 60 percent
+          runbook_url: https://runbooks.example.invalid/central-engine/resource-pressure
+      - alert: CentralEngineBackupStale
+        expr: central_backup_age_seconds > 600 or central_backup_verification_success == 0
+        for: 0m
+        labels: {severity: p1, service: central-engine, guard: backup}
+        annotations:
+          summary: Encrypted SQLite backup is stale or unverified
+          runbook_url: https://runbooks.example.invalid/central-engine/backup-restore
+      - alert: CentralEngineRestoreDrillStale
+        expr: central_restore_drill_age_seconds > 3024000
+        for: 0m
+        labels: {severity: p2, service: central-engine, guard: restore_proof}
+        annotations:
+          summary: Isolated restore proof is older than 35 days
+          runbook_url: https://runbooks.example.invalid/central-engine/backup-restore
+      - alert: CentralEngineAuditRootExportStale
+        expr: central_audit_root_export_age_seconds > 93600
+        for: 0m
+        labels: {severity: p2, service: central-engine, guard: audit_export}
+        annotations:
+          summary: Daily audit root/export is missing past its deadline
+          runbook_url: https://runbooks.example.invalid/central-engine/audit-incident
+      - alert: CentralEngineSecretExpiryCritical
+        expr: central_secret_seconds_to_expiry < 900
+        for: 0m
+        labels: {severity: p1, service: central-engine, guard: secret_freshness}
+        annotations:
+          summary: Workload-fetched secret is inside the 15-minute safety boundary
+          runbook_url: https://runbooks.example.invalid/central-engine/secret-rotation
+      - alert: CentralEngineSecretExpiryWarning
+        expr: central_secret_seconds_to_expiry < 604800
+        for: 30m
+        labels: {severity: p2, service: central-engine, guard: secret_freshness}
+        annotations:
+          summary: Workload-fetched secret expires within seven days
+          runbook_url: https://runbooks.example.invalid/central-engine/secret-rotation

@@ -209,9 +209,9 @@ struct DigestHash {
          character == '\v' || character == '\f';
 }
 
-[[nodiscard]] std::optional<std::array<std::string_view, 6>> split_registry_line(
+[[nodiscard]] std::optional<std::array<std::string_view, 7>> split_registry_line(
     std::string_view line) noexcept {
-  std::array<std::string_view, 6> fields{};
+  std::array<std::string_view, 7> fields{};
   std::size_t count = 0;
   std::size_t position = 0;
   while (position < line.size()) {
@@ -270,6 +270,13 @@ struct DigestHash {
   if (encoded == "active") return CredentialStatus::active;
   if (encoded == "disabled") return CredentialStatus::disabled;
   if (encoded == "revoked") return CredentialStatus::revoked;
+  return std::nullopt;
+}
+
+[[nodiscard]] std::optional<bool> parse_operator_capability(
+    std::string_view encoded) noexcept {
+  if (encoded == "true") return true;
+  if (encoded == "false") return false;
   return std::nullopt;
 }
 
@@ -366,13 +373,14 @@ CredentialRegistryLoad load_credential_registry_file(
       const auto not_before = parse_time((*fields)[3]);
       const auto expires_at = parse_time((*fields)[4]);
       const auto status_value = parse_status((*fields)[5]);
+      const auto can_operate = parse_operator_capability((*fields)[6]);
       if (!principal.has_value() || !digest.has_value() ||
           !not_before.has_value() || !expires_at.has_value() ||
-          !status_value.has_value())
+          !status_value.has_value() || !can_operate.has_value())
         return std::unexpected(ReloadFailure{ReloadFailureCode::malformed_registry});
-      entries.push_back(BearerCredential{std::string{(*fields)[0]},
-                                         std::move(*principal), *digest,
-                                         *not_before, *expires_at, *status_value});
+      entries.push_back(BearerCredential{
+          std::string{(*fields)[0]}, std::move(*principal), *digest,
+          *not_before, *expires_at, *status_value, *can_operate});
       if (entries.size() > kMaxRegistryEntries)
         return std::unexpected(ReloadFailure{ReloadFailureCode::registry_too_large});
       if (newline == std::string::npos) break;
@@ -420,6 +428,18 @@ ClientAuthenticator::create(ClientAuthConfig config,
         config.legacy_credential.has_value())
       return std::unexpected(
           ReloadFailure{ReloadFailureCode::invalid_configuration});
+    if (config.proxy_operator_principals.size() > kMaxRegistryEntries ||
+        (config.mode == AuthMode::bearer &&
+         !config.proxy_operator_principals.empty()))
+      return std::unexpected(
+          ReloadFailure{ReloadFailureCode::invalid_configuration});
+    std::unordered_set<std::string_view> operator_principals;
+    operator_principals.reserve(config.proxy_operator_principals.size());
+    for (const PrincipalId& principal : config.proxy_operator_principals) {
+      if (!operator_principals.insert(principal.value()).second)
+        return std::unexpected(
+            ReloadFailure{ReloadFailureCode::invalid_configuration});
+    }
     if (!time_source) {
       time_source = [] { return std::chrono::system_clock::now(); };
     }
@@ -503,13 +523,21 @@ ClientAuthenticator::authenticate(ClientId connection_id,
           return std::unexpected(failure(AuthFailure::Code::forbidden));
       }
 
+      bool can_operate = false;
+      for (const PrincipalId& operator_principal :
+           config_.proxy_operator_principals) {
+        if (operator_principal == *principal) {
+          can_operate = true;
+          break;
+        }
+      }
       return AuthenticatedConnection{
           connection_id, std::move(*principal), AuthMethod::proxy_mtls,
           "proxy-mtls", now,
           reauthentication_deadline(
               now, std::chrono::system_clock::time_point::max(),
               config_.max_session_lifetime),
-          true};
+          true, can_operate};
     }
 
     if (config_.mode == AuthMode::proxy_mtls ||
@@ -534,7 +562,7 @@ ClientAuthenticator::authenticate(ClientId connection_id,
           matched->credential_id, now,
           reauthentication_deadline(now, matched->expires_at,
                                     config_.max_session_lifetime),
-          true};
+          true, matched->can_operate};
     }
 
     if (config_.mode == AuthMode::transition &&
@@ -550,7 +578,7 @@ ClientAuthenticator::authenticate(ClientId connection_id,
           legacy.credential_id, now,
           reauthentication_deadline(now, legacy.expires_at,
                                     config_.max_session_lifetime),
-          false};
+          false, false};
     }
 
     return std::unexpected(failure(AuthFailure::Code::unauthorized));

@@ -50,18 +50,6 @@ constexpr std::size_t kMaxJsonMembers = 32U;
 constexpr std::size_t kIdProbeBytes = 1024U;
 constexpr auto kMinimumTombstoneRetention = std::chrono::minutes{15};
 
-[[nodiscard]] Error transport_error(FailureCategory category,
-                                     std::string message) {
-  return Error{ErrorCode::gateway_unavailable, std::move(message), category};
-}
-
-[[nodiscard]] SubmitResult failure_result(FailureCategory category,
-                                           std::string message) {
-  SubmitResult result;
-  result.error = transport_error(category, std::move(message));
-  result.category = category;
-  return result;
-}
 
 [[nodiscard]] OutcomeReason reason_for(FailureCategory category) noexcept {
   switch (category) {
@@ -84,26 +72,6 @@ constexpr auto kMinimumTombstoneRetention = std::chrono::minutes{15};
   }
 }
 
-[[nodiscard]] std::string legacy_failure_message(FailureCategory category) {
-  switch (category) {
-    case FailureCategory::timeout:
-      return "websocket request timeout";
-    case FailureCategory::dns:
-      return "websocket resolve failed";
-    case FailureCategory::tcp:
-      return "websocket connect failed";
-    case FailureCategory::tls:
-      return "websocket TLS failure";
-    case FailureCategory::websocket:
-      return "websocket transport failure";
-    case FailureCategory::shutdown:
-      return "websocket gateway closed";
-    case FailureCategory::capacity:
-      return "pending websocket request limit reached";
-    default:
-      return "websocket gateway failure";
-  }
-}
 
 void skip_whitespace(std::string_view text, std::size_t& cursor) noexcept {
   while (cursor < text.size()) {
@@ -525,8 +493,6 @@ parse_object(std::string_view text) {
 
 struct ParsedFrame {
   ParsedExchangeResponse response;
-  std::string legacy_status;
-  std::string legacy_reason;
 };
 
 using ParsedFrameResult = std::expected<ParsedFrame, WireParseFailure>;
@@ -574,18 +540,12 @@ using ParsedFrameResult = std::expected<ParsedFrame, WireParseFailure>;
             : status.error(),
         *id});
   }
-  if (*status) frame.legacy_status = **status;
   auto reason = optional_string("reason", kIdentifierBytes);
   if (!reason)
     return std::unexpected(WireParseFailure{reason.error(), *id});
   auto category = optional_string("category", kTokenBytes);
   if (!category)
     return std::unexpected(WireParseFailure{category.error(), *id});
-  if (*reason && !(*reason)->empty()) {
-    frame.legacy_reason = std::move(**reason);
-  } else if (*category) {
-    frame.legacy_reason = std::move(**category);
-  }
   auto type = optional_string("type", kTokenBytes);
   if (!type) return std::unexpected(WireParseFailure{type.error(), *id});
 
@@ -708,37 +668,6 @@ using ParsedFrameResult = std::expected<ParsedFrame, WireParseFailure>;
   return digest;
 }
 
-[[nodiscard]] long double legacy_decimal(
-    const std::optional<DecimalQuantity>& quantity) noexcept {
-  if (!quantity) return 0.0L;
-  long double value{};
-  const auto parsed = std::from_chars(quantity->value.data(),
-                                      quantity->value.data() +
-                                          quantity->value.size(),
-                                      value, std::chars_format::general);
-  return parsed.ec == std::errc{} ? value : 0.0L;
-}
-
-[[nodiscard]] SubmitResult legacy_result(const ParsedFrame& frame) {
-  SubmitResult result;
-  result.status = frame.legacy_status;
-  result.reason = frame.legacy_reason;
-  result.request_id = frame.response.body_request_id.value_or("");
-  result.client_order_id = frame.response.body_client_order_id.value_or("");
-  result.exchange_order_id = frame.response.exchange_order_id.value_or("");
-  result.quantity = legacy_decimal(frame.response.quantities.quantity);
-  result.filled_quantity = legacy_decimal(frame.response.quantities.filled);
-  result.remaining_quantity = legacy_decimal(frame.response.quantities.remaining);
-  result.sequence = frame.response.exchange_sequence.value_or(0U);
-  if (frame.response.explicit_rejection) {
-    result.category = FailureCategory::exchange_rejection;
-    result.error = transport_error(FailureCategory::exchange_rejection,
-                                   "Hyperliquid rejected post request");
-  } else {
-    result.accepted = true;
-  }
-  return result;
-}
 
 [[nodiscard]] bool request_matches_context(const RequestKey& request,
                                            const SubmissionContext& context) {
@@ -788,17 +717,11 @@ struct HyperliquidWebSocketGateway::Impl {
   enum class CompletionKind { matched, malformed, timeout, transport, shutdown };
 
   struct Pending {
-    SubmitCallback legacy_callback;
     NormalizedOutcomeCallback callback;
     std::shared_ptr<std::string> message;
-    ReconnectPendingRequest metadata;
     std::optional<SubmissionContext> context;
     SubmissionPhase phase{SubmissionPhase::queued};
     std::shared_ptr<asio::steady_timer> deadline;
-
-    [[nodiscard]] bool canonical() const noexcept {
-      return context.has_value();
-    }
   };
 
   struct Tombstone {
@@ -986,13 +909,6 @@ struct HyperliquidWebSocketGateway::Impl {
     tombstones.insert_or_assign(id, std::move(tombstone));
   }
 
-  static void invoke_legacy(SubmitCallback callback, SubmitResult result) noexcept {
-    if (!callback) return;
-    try {
-      callback(std::move(result));
-    } catch (...) {
-    }
-  }
 
   static void invoke_canonical(NormalizedOutcomeCallback callback,
                                NormalizedOrderOutcome outcome) noexcept {
@@ -1003,21 +919,6 @@ struct HyperliquidWebSocketGateway::Impl {
     }
   }
 
-  void complete_legacy(std::uint64_t id, SubmitResult result,
-                       CompletionKind completion,
-                       std::optional<std::array<unsigned char,
-                                                SHA256_DIGEST_LENGTH>> hash =
-                           std::nullopt) {
-    auto found = pending.find(id);
-    if (found == pending.end()) return;
-    Pending entry = std::move(found->second);
-    pending.erase(found);
-    if (entry.deadline) entry.deadline->cancel();
-    write_queue.erase(std::remove(write_queue.begin(), write_queue.end(), id),
-                      write_queue.end());
-    insert_tombstone(id, entry, completion, hash, std::nullopt);
-    invoke_legacy(std::move(entry.legacy_callback), std::move(result));
-  }
 
   void complete_canonical(std::uint64_t id, NormalizedOrderOutcome outcome,
                           CompletionKind completion,
@@ -1036,19 +937,9 @@ struct HyperliquidWebSocketGateway::Impl {
   }
 
   void complete_transport(std::uint64_t id, FailureCategory category,
-                          CompletionKind completion,
-                          std::string_view error_detail = {}) {
+                          CompletionKind completion, std::string_view = {}) {
     const auto found = pending.find(id);
     if (found == pending.end()) return;
-    if (!found->second.canonical()) {
-      auto message = legacy_failure_message(category);
-      if (!error_detail.empty()) {
-        message.append(": ").append(error_detail);
-      }
-      complete_legacy(id, failure_result(category, std::move(message)),
-                      completion);
-      return;
-    }
     SubmissionContext context = *found->second.context;
     context.phase = found->second.phase;
     auto outcome = OrderGatewayAdapter::normalize_transport_failure(
@@ -1359,52 +1250,35 @@ struct HyperliquidWebSocketGateway::Impl {
         parsed ? std::optional<std::uint64_t>{parsed->response.transport_id}
                : parsed.error().transport_id;
     if (!id) {
-      handling.result = failure_result(FailureCategory::malformed_response,
-                                       "malformed websocket response");
       return handling;
     }
     handling.id = *id;
     if (auto found = pending.find(*id); found != pending.end()) {
-      const bool canonical = found->second.canonical();
       found->second.phase = SubmissionPhase::awaiting_reply;
       const auto hash =
           body_hash(text.substr(0, std::min(text.size(),
                                             config.max_response_bytes)));
-      if (!canonical) {
-        if (parsed) {
-          handling.result = legacy_result(*parsed);
-        } else {
-          handling.result = failure_result(
-              FailureCategory::malformed_response,
-              "unrecognized Hyperliquid post response");
-        }
-        complete_legacy(*id, handling.result,
-                        parsed ? CompletionKind::matched
-                               : CompletionKind::malformed,
-                        hash);
-      } else {
-        SubmissionContext context = *found->second.context;
-        context.phase = SubmissionPhase::awaiting_reply;
-        NormalizedOrderOutcome outcome =
-            parsed
-                ? [&] {
-                    auto normalized = OrderGatewayAdapter::normalize_exchange(
-                        context, parsed->response);
-                    return normalized
-                               ? std::move(*normalized)
-                               : OrderGatewayAdapter::normalize_wire_failure(
-                                     context,
-                                     WireParseFailure{
-                                         normalized.error().reason, *id});
-                  }()
-                : OrderGatewayAdapter::normalize_wire_failure(context,
-                                                               parsed.error());
-        handling.normalized = outcome;
-        complete_canonical(*id, std::move(outcome),
-                           parsed ? CompletionKind::matched
-                                  : CompletionKind::malformed,
-                           hash);
-      }
+      SubmissionContext context = *found->second.context;
+      context.phase = SubmissionPhase::awaiting_reply;
+      NormalizedOrderOutcome outcome =
+          parsed
+              ? [&] {
+                  auto normalized = OrderGatewayAdapter::normalize_exchange(
+                      context, parsed->response);
+                  return normalized
+                             ? std::move(*normalized)
+                             : OrderGatewayAdapter::normalize_wire_failure(
+                                   context,
+                                   WireParseFailure{normalized.error().reason,
+                                                    *id});
+                }()
+              : OrderGatewayAdapter::normalize_wire_failure(context,
+                                                             parsed.error());
+      handling.normalized = outcome;
+      complete_canonical(*id, std::move(outcome),
+                         parsed ? CompletionKind::matched
+                                : CompletionKind::malformed,
+                         hash);
       handling.status = WebSocketResponseStatus::delivered;
       return handling;
     }
@@ -1506,20 +1380,11 @@ struct HyperliquidWebSocketGateway::Impl {
 };
 
 HyperliquidWebSocketGateway::HyperliquidWebSocketGateway(
-    asio::io_context& io, WebSocketConfig config)
-    : impl_(std::make_unique<Impl>(io, std::move(config), nullptr, nullptr)) {}
-
-HyperliquidWebSocketGateway::HyperliquidWebSocketGateway(
-    asio::io_context& io, asio::ssl::context& tls_context,
-    WebSocketConfig config)
-    : impl_(std::make_unique<Impl>(io, tls_context, std::move(config), nullptr,
-                                   nullptr)) {}
-
-HyperliquidWebSocketGateway::HyperliquidWebSocketGateway(
     asio::io_context& io, central::LifecycleWriteGate& lifecycle_gate,
     runtime::SubmissionFence& submission_fence, WebSocketConfig config)
     : impl_(std::make_unique<Impl>(io, std::move(config), &lifecycle_gate,
                                    &submission_fence)) {}
+
 
 HyperliquidWebSocketGateway::HyperliquidWebSocketGateway(
     asio::io_context& io, asio::ssl::context& tls_context,
@@ -1530,61 +1395,6 @@ HyperliquidWebSocketGateway::HyperliquidWebSocketGateway(
 
 HyperliquidWebSocketGateway::~HyperliquidWebSocketGateway() { close(); }
 
-void HyperliquidWebSocketGateway::submit(std::string payload,
-                                         std::string signature,
-                                         SubmitCallback callback) {
-  submit(std::move(payload), std::move(signature), ReconnectPendingRequest{},
-         std::move(callback));
-}
-
-void HyperliquidWebSocketGateway::submit(
-    std::string payload, std::string signature,
-    ReconnectPendingRequest metadata, SubmitCallback callback) {
-  impl_->serialized([&] {
-    if (!callback) return;
-    if (impl_->closed) {
-      Impl::invoke_legacy(std::move(callback),
-                          failure_result(FailureCategory::shutdown,
-                                         "websocket gateway closed"));
-      return;
-    }
-    if (impl_->admission_full()) {
-      Impl::invoke_legacy(
-          std::move(callback),
-          failure_result(FailureCategory::capacity,
-                         "pending websocket request limit reached"));
-      return;
-    }
-    const auto id = impl_->allocate_id();
-    if (!id) {
-      Impl::invoke_legacy(
-          std::move(callback),
-          failure_result(FailureCategory::capacity,
-                         "websocket request id space exhausted"));
-      return;
-    }
-    metadata.id = *id;
-    auto message = std::make_shared<std::string>(
-        make_post_envelope(*id, payload, signature));
-    auto deadline = std::make_shared<asio::steady_timer>(impl_->strand);
-    deadline->expires_after(impl_->config.request_timeout);
-    Impl::Pending pending;
-    pending.legacy_callback = std::move(callback);
-    pending.message = std::move(message);
-    pending.metadata = std::move(metadata);
-    pending.deadline = deadline;
-    impl_->pending.emplace(*id, std::move(pending));
-    const auto guard = impl_->lifetime;
-    deadline->async_wait([impl = impl_.get(), id = *id, guard](
-                             boost::system::error_code error) {
-      if (!error && guard->alive.load(std::memory_order_acquire))
-        impl->timeout_pending(id);
-    });
-    impl_->write_queue.push_back(*id);
-    impl_->connect();
-    impl_->start_write();
-  });
-}
 
 void HyperliquidWebSocketGateway::submit(
     std::string payload, std::string signature, SubmissionContext context,
@@ -1700,6 +1510,11 @@ void HyperliquidWebSocketGateway::close() {
 WebSocketResponseHandling HyperliquidWebSocketGateway::handle_response(
     std::string_view text) {
   return impl_->serialized([this, text] { return impl_->handle_response(text); });
+}
+
+WebSocketResponseHandling WebSocketResponseParserTestHarness::ingest(
+    HyperliquidWebSocketGateway& gateway, std::string_view text) {
+  return gateway.handle_response(text);
 }
 
 WebSocketLifecycleSnapshot

@@ -5,6 +5,7 @@
 #include <atomic>
 #include <barrier>
 #include <cassert>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -13,6 +14,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -26,7 +28,6 @@ constexpr std::size_t kWorkers = 4;
 constexpr std::size_t kClients = 16;
 constexpr std::size_t kRequestsPerClient = 10;
 constexpr std::uint64_t kSeed = 0x4d59535452455354ULL;
-constexpr std::string_view kToken = "stress-token";
 
 struct ClientState {
   std::mutex mutex;
@@ -53,11 +54,43 @@ struct ClientState {
          std::to_string(ordinal);
 }
 
+[[nodiscard]] central::AuthenticatedConnection authentication(ClientId client) {
+  auto principal =
+      central::PrincipalId::parse("stress/client-" + std::to_string(client));
+  assert(principal.has_value());
+  const auto authenticated_at =
+      std::chrono::system_clock::time_point{std::chrono::seconds{100}};
+  return {client, std::move(*principal), central::AuthMethod::bearer,
+          "stress-credential", authenticated_at,
+          authenticated_at + std::chrono::hours{1}, true};
+}
+
+[[nodiscard]] hyperliquid::PersistedOrderOutcome private_outcome(
+    const central::AuthenticatedConnection& authentication,
+    std::string_view id) {
+  return {
+      {
+          hyperliquid::CanonicalOrderOutcome::accepted,
+          hyperliquid::OutcomeSource::exchange_response,
+          hyperliquid::OutcomeFailureCategory::none,
+          hyperliquid::OutcomeReason::acknowledged,
+          {authentication.principal_id, std::string(id), std::string(id), {},
+           authentication.connection_id + 1U},
+          {},
+          {},
+          hyperliquid::SubmissionPhase::awaiting_reply,
+          false,
+          false,
+          false,
+      },
+      1U,
+      {},
+  };
+}
+
 [[nodiscard]] std::string private_response(ClientId client,
-                                            std::string_view id) {
-  return "{\"ok\":true,\"event\":\"private_ack\",\"client\":" +
-         std::to_string(client) + ",\"id\":\"" + std::string(id) +
-         "\"}";
+                                           std::string_view id) {
+  return serialize_client_outcome(private_outcome(authentication(client), id));
 }
 
 using Sender = std::function<void(ClientId, std::string_view)>;
@@ -86,7 +119,6 @@ int main() {
   for (std::size_t client = 0; client < kClients; ++client) {
     ClientState& state = states[client];
     state.detached = false;
-    state.expected.emplace_back(R"({"ok":true,"event":"authenticated"})");
     for (std::size_t ordinal = 0; ordinal < kRequestsPerClient; ++ordinal) {
       const bool private_request = is_private(client, ordinal);
       const std::string id = request_id(client, ordinal);
@@ -101,10 +133,8 @@ int main() {
         state.expected.emplace_back(R"({"ok":true,"event":"pong"})");
       }
     }
-    // These responses are produced only after the same ID is attached again.
-    // The unauthorized probe proves authentication state did not survive detach.
-    state.expected.emplace_back(R"({"error":"unauthorized"})");
-    state.expected.emplace_back(R"({"ok":true,"event":"authenticated"})");
+    // This response is produced only after the same ID is attached again with
+    // a freshly authenticated principal.
     state.expected.emplace_back(R"({"ok":true,"event":"pong"})");
   }
 
@@ -117,27 +147,23 @@ int main() {
   EngineConfig config;
   config.messages_per_second = 1.0e9;
   config.burst = 4096.0;
-  config.shared_token = std::string(kToken);
   config.backpressure = backpressure;
-  config.private_handler = [&private_calls](ClientId client,
-                                             std::string_view message) {
-    constexpr std::string_view operation = "\"op\":\"private\"";
-    constexpr std::string_view marker = "\"id\":\"";
-    if (message.find(operation) == std::string_view::npos) {
-      return std::string(R"({"error":"handler_invalid_request"})");
-    }
-    const std::size_t marker_position = message.find(marker);
-    if (marker_position == std::string_view::npos) {
-      return std::string(R"({"error":"handler_invalid_request"})");
-    }
-    const std::size_t id_start = marker_position + marker.size();
-    const std::size_t id_end = message.find('"', id_start);
-    if (id_end == std::string_view::npos || id_end == id_start) {
-      return std::string(R"({"error":"handler_invalid_request"})");
-    }
-    private_calls.fetch_add(1, std::memory_order_relaxed);
-    return private_response(client, message.substr(id_start, id_end - id_start));
-  };
+  config.private_async_handler =
+      [&private_calls](const central::AuthenticatedConnection& authentication,
+                       std::string_view message,
+                       EngineConfig::PrivateCompletion completion) {
+        constexpr std::string_view operation = "\"op\":\"private\"";
+        constexpr std::string_view marker = "\"id\":\"";
+        if (message.find(operation) == std::string_view::npos) return;
+        const std::size_t marker_position = message.find(marker);
+        if (marker_position == std::string_view::npos) return;
+        const std::size_t id_start = marker_position + marker.size();
+        const std::size_t id_end = message.find('"', id_start);
+        if (id_end == std::string_view::npos || id_end == id_start) return;
+        private_calls.fetch_add(1, std::memory_order_relaxed);
+        completion(private_outcome(authentication,
+                                   message.substr(id_start, id_end - id_start)));
+      };
 
   Engine<Sender> engine(std::move(config));
   std::barrier phase(static_cast<std::ptrdiff_t>(kWorkers + 1));
@@ -148,16 +174,15 @@ int main() {
     workers.emplace_back([&, worker] {
       for (std::size_t client = worker; client < kClients;
            client += kWorkers) {
-        engine.attach(static_cast<ClientId>(client),
-                      make_sender(static_cast<ClientId>(client), &states[client],
-                                  &failed));
+        const auto id = static_cast<ClientId>(client);
+        engine.attach(authentication(id),
+                      make_sender(id, &states[client], &failed));
       }
       phase.arrive_and_wait();
 
       for (std::size_t client = worker; client < kClients;
            client += kWorkers) {
         const ClientId id = static_cast<ClientId>(client);
-        engine.receive(id, R"({"op":"auth","token":"stress-token"})");
         for (const std::string& request : requests[client]) {
           engine.receive(id, request);
         }
@@ -172,7 +197,7 @@ int main() {
           std::scoped_lock lock(states[client].mutex);
           states[client].detached = true;
         }
-        // A removed client must not retain a sender or authenticated state.
+        // A removed client must not retain a sender or principal.
         engine.receive(id, R"({"op":"ping"})");
       }
       phase.arrive_and_wait();
@@ -180,13 +205,12 @@ int main() {
       for (std::size_t client = worker; client < kClients;
            client += kWorkers) {
         const ClientId id = static_cast<ClientId>(client);
-        engine.attach(id, make_sender(id, &states[client], &failed));
+        engine.attach(authentication(id),
+                      make_sender(id, &states[client], &failed));
         {
           std::scoped_lock lock(states[client].mutex);
           states[client].detached = false;
         }
-        engine.receive(id, R"({"op":"ping"})");
-        engine.receive(id, R"({"op":"auth","token":"stress-token"})");
         engine.receive(id, R"({"op":"ping"})");
       }
       phase.arrive_and_wait();

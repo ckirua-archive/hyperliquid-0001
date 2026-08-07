@@ -1,36 +1,91 @@
 [Unit]
-Description=Hyperliquid central engine
+Description=Hyperliquid central engine (single active writer)
 Documentation=man:systemd.service(5)
 Wants=network-online.target
 After=network-online.target
+Before=central-engine-proxy.service
+RequiresMountsFor=/var/lib/central-engine/state /var/lib/central-engine-epoch
+AssertPathIsMountPoint=/var/lib/central-engine/state
+AssertPathIsMountPoint=/var/lib/central-engine-epoch
 
 [Service]
 Type=simple
 User=central-engine
 Group=central-engine
 WorkingDirectory=/var/lib/central-engine
-Environment=HL_MAX_QUEUE_DEPTH=1000
+UMask=0027
+
+# Non-secret policy and secret references only. This file must never contain a
+# signer key, bearer token, workload credential, or TLS private key.
 EnvironmentFile=/etc/central-engine/central-engine.env
-ExecStart=/usr/local/bin/central-engine 8080
-ExecStartPost=/usr/bin/curl --fail --silent --show-error --max-time 5 http://127.0.0.1:8081/ready
-Restart=on-failure
+# Workload identity is obtained from the authenticated local provider agent at
+# HL_SECRET_PROVIDER_ENDPOINT. The bridge permits no file/token fallback.
+
+# The runtime binds only /run/central-engine/client.sock. Its account-scoped
+# SQLite writer lock is <HL_DURABLE_DB_PATH>.writer.lock; the encrypted state
+# mount must have only one writable attachment.
+ExecCondition=/bin/sh -ec 'state=$(/usr/bin/findmnt --noheadings --output SOURCE --target /var/lib/central-engine/state); epoch=$(/usr/bin/findmnt --noheadings --output SOURCE --target /var/lib/central-engine-epoch); case "$state" in /dev/mapper/*) ;; *) exit 1 ;; esac; [ "$state" != "$epoch" ]'
+ExecStart=/usr/local/bin/central-engine
+# Configuration, signer identity, and workload-secret failures exit normally
+# non-zero and require operator repair; only abnormal process death restarts.
+Restart=on-abnormal
 RestartSec=5s
-TimeoutStartSec=30s
-TimeoutStopSec=30s
+TimeoutStartSec=0
+TimeoutStopSec=45s
 KillSignal=SIGTERM
-NoNewPrivileges=true
-PrivateTmp=true
-ProtectSystem=strict
-ProtectHome=true
-RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestartKillSignal=SIGTERM
+FinalKillSignal=SIGKILL
+SendSIGKILL=yes
+
+RuntimeDirectory=central-engine
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=restart
+StateDirectory=central-engine central-engine-epoch
+# The proxy shares only RuntimeDirectory group access; durable state and the
+# non-restored epoch ledger remain inaccessible to that supplementary group.
+StateDirectoryMode=0700
+ReadWritePaths=/run/central-engine /var/lib/central-engine/state /var/lib/central-engine-epoch
+ReadOnlyPaths=/etc/central-engine
+
+# Hard resource envelope. Queue and protocol limits are independently bounded
+# by central-engine.env and the public proxy.
 LimitNOFILE=8192
+LimitNPROC=64
 LimitMSGQUEUE=0
+LimitCORE=0
 TasksMax=64
 MemoryHigh=384M
 MemoryMax=512M
 MemorySwapMax=0
 OOMPolicy=stop
 CPUQuota=100%
+
+NoNewPrivileges=true
+PrivateDevices=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectClock=true
+ProtectHostname=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectProc=invisible
+ProcSubset=pid
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RemoveIPC=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+SystemCallFilter=@system-service @network-io
+SystemCallFilter=~@clock @cpu-emulation @debug @keyring @module @mount @obsolete @privileged @raw-io @reboot @resources @swap
+SystemCallErrorNumber=EPERM
 
 [Install]
 WantedBy=multi-user.target

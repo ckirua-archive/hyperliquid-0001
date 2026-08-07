@@ -1,97 +1,73 @@
 #include "runtime.hpp"
 
+#include "secret_provider.hpp"
+
 #include <algorithm>
 #include <charconv>
 #include <chrono>
+#include <cmath>
 #include <cctype>
 #include <cerrno>
 #include <cstdlib>
+#include <filesystem>
 #include <limits>
-#include <cmath>
 #include <optional>
+#include <stdexcept>
 #include <string_view>
+#include <tuple>
+
 namespace hyperliquid::runtime {
 namespace {
 
-[[nodiscard]] bool has_non_blank_text(const char* value) noexcept {
-  if (value == nullptr || *value == '\0') {
-    return false;
-  }
-  for (const unsigned char* current =
+[[nodiscard]] bool has_text(const char* value) noexcept {
+  if (value == nullptr || *value == '\0') return false;
+  for (const unsigned char* cursor =
            reinterpret_cast<const unsigned char*>(value);
-       *current != '\0'; ++current) {
-    if (std::isspace(*current) == 0) {
-      return true;
-    }
+       *cursor != '\0'; ++cursor) {
+    if (std::isspace(*cursor) != 0 || std::iscntrl(*cursor) != 0) return false;
   }
-  return false;
+  return true;
 }
+
 [[nodiscard]] bool is_ethereum_address(std::string_view value) noexcept {
   if (value.size() == 42U && value[0] == '0' &&
       (value[1] == 'x' || value[1] == 'X')) {
     value.remove_prefix(2U);
   }
-  if (value.size() != 40U) {
-    return false;
-  }
-  for (const char character : value) {
-    if (std::isxdigit(static_cast<unsigned char>(character)) == 0) {
-      return false;
-    }
-  }
-  return true;
-}
-
-[[nodiscard]] bool live_orders_confirmation_from_environment() noexcept {
-  const char* value = std::getenv("HL_CONFIRM_MAINNET_LIVE_ORDERS");
-  return value != nullptr && parse_live_orders_enabled(value);
-}
-
-[[nodiscard]] ConfigError error(ConfigErrorCode code,
-                                std::string_view message) {
-  // Keep this constructor centralized so adding diagnostics cannot accidentally
-  // interpolate a credential or address into an error string.
-  return ConfigError{code, std::string(message)};
+  if (value.size() != 40U) return false;
+  return std::ranges::all_of(value, [](unsigned char character) {
+    return std::isxdigit(character) != 0;
+  });
 }
 
 [[nodiscard]] bool equals_case_insensitive(std::string_view value,
                                            std::string_view expected) noexcept {
-  if (value.size() != expected.size()) {
-    return false;
-  }
+  if (value.size() != expected.size()) return false;
   for (std::size_t index = 0; index < value.size(); ++index) {
-    const auto character = static_cast<unsigned char>(value[index]);
-    const auto expected_character =
-        static_cast<unsigned char>(expected[index]);
-    if (std::tolower(character) != std::tolower(expected_character)) {
+    if (std::tolower(static_cast<unsigned char>(value[index])) !=
+        std::tolower(static_cast<unsigned char>(expected[index]))) {
       return false;
     }
   }
   return true;
 }
 
-[[nodiscard]] bool live_orders_enabled_from_environment() noexcept {
-  const char* value = std::getenv("HL_ENABLE_LIVE_ORDERS");
-  return value != nullptr && parse_live_orders_enabled(value);
+[[nodiscard]] ConfigError failure(ConfigErrorCode code,
+                                  std::string_view message) {
+  return {code, std::string{message}};
 }
-
 
 [[nodiscard]] bool parse_unsigned(std::string_view text,
                                   std::uint64_t& result) noexcept {
-  if (text.empty()) {
-    return false;
-  }
-  const char* first = text.data();
-  const char* last = first + text.size();
-  auto parsed = std::from_chars(first, last, result);
-  return parsed.ec == std::errc{} && parsed.ptr == last;
+  if (text.empty() || text.front() == '+' || text.front() == '-') return false;
+  const auto parsed =
+      std::from_chars(text.data(), text.data() + text.size(), result);
+  return parsed.ec == std::errc{} && parsed.ptr == text.data() + text.size();
 }
 
 [[nodiscard]] bool parse_real(std::string_view text, double& result) noexcept {
-  if (text.empty()) {
-    return false;
-  }
-  std::string copy(text);
+  if (text.empty()) return false;
+  std::string copy{text};
   char* end = nullptr;
   errno = 0;
   result = std::strtod(copy.c_str(), &end);
@@ -100,33 +76,126 @@ namespace {
 }
 
 [[nodiscard]] bool valid_host(std::string_view host) noexcept {
-  if (host.empty() || host.size() > 253U) {
+  if (host.empty() || host.size() > 253U || host.front() == '.' ||
+      host.back() == '.') {
     return false;
   }
-  for (const unsigned char character : host) {
-    if (std::isspace(character) != 0 || std::iscntrl(character) != 0 ||
-        character == '/' || character == '?' || character == '#') {
-      return false;
-    }
-  }
-  return true;
+  return std::ranges::all_of(host, [](unsigned char character) {
+    return std::isalnum(character) != 0 || character == '.' ||
+           character == '-';
+  });
 }
 
 [[nodiscard]] bool valid_port(std::string_view port) noexcept {
-  std::uint64_t value = 0;
-  return parse_unsigned(port, value) && value >= 1U && value <= 65535U;
+  std::uint64_t value{};
+  return parse_unsigned(port, value) && value > 0U && value <= 65535U;
 }
 
 [[nodiscard]] bool valid_target(std::string_view target) noexcept {
-  if (target.empty() || target.size() > 2048U || target.front() != '/') {
+  return !target.empty() && target.size() <= 2048U && target.front() == '/' &&
+         target.find_first_of(" \t\r\n?#") == std::string_view::npos;
+}
+
+[[nodiscard]] bool valid_secure_url(std::string_view value,
+                                    std::string_view scheme,
+                                    std::string_view required_path) noexcept {
+  if (!value.starts_with(scheme) || value.size() > 2048U ||
+      value.find('@') != std::string_view::npos ||
+      value.find_first_of(" \t\r\n?#") != std::string_view::npos) {
     return false;
   }
-  for (const unsigned char character : target) {
-    if (std::iscntrl(character) != 0 || std::isspace(character) != 0) {
-      return false;
-    }
+  value.remove_prefix(scheme.size());
+  const auto slash = value.find('/');
+  if (slash == std::string_view::npos || value.substr(slash) != required_path) {
+    return false;
   }
-  return true;
+  const auto authority = value.substr(0, slash);
+  const auto colon = authority.rfind(':');
+  if (colon == std::string_view::npos) return valid_host(authority);
+  return valid_host(authority.substr(0, colon)) &&
+         valid_port(authority.substr(colon + 1U));
+}
+
+[[nodiscard]] bool valid_proxy(std::string_view value) noexcept {
+  constexpr std::string_view prefix{"https://"};
+  if (!value.starts_with(prefix) || value.size() > 2048U ||
+      value.find('@') != std::string_view::npos ||
+      value.find_first_of(" \t\r\n?#") != std::string_view::npos) {
+    return false;
+  }
+  value.remove_prefix(prefix.size());
+  const auto slash = value.find('/');
+  if (slash != std::string_view::npos && value.substr(slash) != "/") {
+    return false;
+  }
+  const auto authority = value.substr(0, slash);
+  const auto colon = authority.rfind(':');
+  return colon == std::string_view::npos
+             ? valid_host(authority)
+             : valid_host(authority.substr(0, colon)) &&
+                   valid_port(authority.substr(colon + 1U));
+}
+
+[[nodiscard]] bool absolute_secure_path(std::string_view value) {
+  if (value.empty() || value.size() > 4096U ||
+      value.find_first_of("\r\n\0", 0U, 3U) != std::string_view::npos) {
+    return false;
+  }
+  const std::filesystem::path path{value};
+  if (!path.is_absolute()) return false;
+  for (const auto& component : path) {
+    if (component == ".." || component == ".") return false;
+  }
+  return path.lexically_normal() == path;
+}
+
+[[nodiscard]] bool valid_origin(std::string_view origin) noexcept {
+  constexpr std::string_view prefix{"https://"};
+  if (!origin.starts_with(prefix) ||
+      origin.find_first_of(" \t\r\n/?#@", prefix.size()) !=
+          std::string_view::npos) {
+    return false;
+  }
+  origin.remove_prefix(prefix.size());
+  const auto colon = origin.rfind(':');
+  return colon == std::string_view::npos
+             ? valid_host(origin)
+             : valid_host(origin.substr(0, colon)) &&
+                   valid_port(origin.substr(colon + 1U));
+}
+
+template <typename Rep, typename Period>
+[[nodiscard]] bool positive_bounded(
+    std::chrono::duration<Rep, Period> value,
+    std::chrono::milliseconds maximum) noexcept {
+  const auto milliseconds =
+      std::chrono::duration_cast<std::chrono::milliseconds>(value);
+  return milliseconds > std::chrono::milliseconds::zero() &&
+         milliseconds <= maximum;
+}
+
+[[nodiscard]] std::optional<ConfigError> read_unsigned_env(
+    const char* name, ConfigErrorCode code, std::uint64_t& output) {
+  const char* value = std::getenv(name);
+  if (value == nullptr) return std::nullopt;
+  if (!parse_unsigned(value, output)) {
+    return failure(code, std::string{name} + " is invalid");
+  }
+  return std::nullopt;
+}
+
+[[nodiscard]] std::optional<ConfigError> read_milliseconds_env(
+    const char* name, ConfigErrorCode code,
+    std::chrono::milliseconds& output) {
+  std::uint64_t value{};
+  if (auto error = read_unsigned_env(name, code, value)) return error;
+  if (std::getenv(name) == nullptr) return std::nullopt;
+  if (value > static_cast<std::uint64_t>(
+                  std::chrono::milliseconds::max().count())) {
+    return failure(code, std::string{name} + " is invalid");
+  }
+  output = std::chrono::milliseconds{static_cast<std::int64_t>(value)};
+  return std::nullopt;
 }
 
 }  // namespace
@@ -138,10 +207,8 @@ bool parse_live_orders_enabled(std::string_view value) noexcept {
 
 const char* network_name(Network network) noexcept {
   switch (network) {
-    case Network::mainnet:
-      return "mainnet";
-    case Network::testnet:
-      return "testnet";
+    case Network::mainnet: return "mainnet";
+    case Network::testnet: return "testnet";
   }
   return "unknown";
 }
@@ -149,252 +216,362 @@ const char* network_name(Network network) noexcept {
 Endpoints endpoints_for(Network network) {
   switch (network) {
     case Network::mainnet:
-      return Endpoints{
-          "https://api.hyperliquid.xyz/info",
-          "https://api.hyperliquid.xyz/exchange",
-          "wss://api.hyperliquid.xyz/ws",
-      };
+      return {"https://api.hyperliquid.xyz/info",
+              "https://api.hyperliquid.xyz/exchange",
+              "wss://api.hyperliquid.xyz/ws"};
     case Network::testnet:
-      return Endpoints{
-          "https://api.hyperliquid-testnet.xyz/info",
-          "https://api.hyperliquid-testnet.xyz/exchange",
-          "wss://api.hyperliquid-testnet.xyz/ws",
-      };
+      return {"https://api.hyperliquid-testnet.xyz/info",
+              "https://api.hyperliquid-testnet.xyz/exchange",
+              "wss://api.hyperliquid-testnet.xyz/ws"};
   }
-  // A Config can only contain a Network value returned by load_config, but a
-  // defensive empty result keeps this helper total for a malformed enum cast.
-  return Endpoints{};
+  return {};
 }
 
 ConfigResult validate_config(const Config& config) {
-  if (!valid_host(config.endpoint_host) || !valid_port(config.endpoint_port) ||
+  if (!is_ethereum_address(config.user)) {
+    return std::unexpected(
+        failure(ConfigErrorCode::invalid_user, "HL_USER is invalid"));
+  }
+  if (!is_ethereum_address(config.agent_address)) {
+    return std::unexpected(failure(ConfigErrorCode::invalid_agent_address,
+                                   "HL_AGENT_ADDRESS is invalid"));
+  }
+  if (!config.agent_key.empty()) {
+    return std::unexpected(failure(ConfigErrorCode::forbidden_inline_secret,
+                                   "HL_AGENT_KEY is forbidden"));
+  }
+  if (!SecretRef::parse(config.signer_secret_ref)) {
+    return std::unexpected(failure(ConfigErrorCode::invalid_secret_reference,
+                                   "HL_SIGNER_SECRET_REF is invalid"));
+  }
+  if (!config.secret_provider_endpoint.starts_with("unix:/") ||
+      !absolute_secure_path(
+          std::string_view{config.secret_provider_endpoint}.substr(5U)) ||
+      config.workload_identity_audience.empty() ||
+      config.workload_identity_audience.size() > 256U ||
+      !std::ranges::all_of(config.workload_identity_audience,
+                           [](unsigned char value) {
+                             return value >= 0x21U && value <= 0x7eU;
+                           }) ||
+      !positive_bounded(config.secret_provider_timeout,
+                        std::chrono::seconds{30})) {
+    return std::unexpected(failure(
+        ConfigErrorCode::invalid_secret_reference,
+        "secret provider workload identity policy is invalid"));
+  }
+  if (!absolute_secure_path(config.durable_database_path) ||
+      !absolute_secure_path(config.epoch_ledger_path) ||
+      !absolute_secure_path(config.risk_config_path) ||
+      config.durable_database_path == config.epoch_ledger_path ||
+      config.durable_database_path.ends_with(".writer.lock") ||
+      config.epoch_ledger_path.ends_with(".writer.lock")) {
+    return std::unexpected(failure(ConfigErrorCode::invalid_durable_path,
+                                   "durable path policy is invalid"));
+  }
+  if (!valid_secure_url(config.endpoints.info, "https://", "/info") ||
+      !valid_secure_url(config.endpoints.exchange, "https://", "/exchange") ||
+      !valid_secure_url(config.endpoints.websocket, "wss://", "/ws") ||
+      !valid_host(config.endpoint_host) || !valid_port(config.endpoint_port) ||
       !valid_target(config.endpoint_target)) {
-    return std::unexpected(error(
-        ConfigErrorCode::invalid_endpoint,
-        "endpoint_host, endpoint_port, and endpoint_target are invalid"));
+    return std::unexpected(failure(ConfigErrorCode::invalid_endpoint,
+                                   "network endpoint policy is invalid"));
+  }
+  if (!valid_host(config.tls_server_name) ||
+      config.tls_server_name != config.endpoint_host ||
+      (!config.tls_ca_file.empty() &&
+       !absolute_secure_path(config.tls_ca_file))) {
+    return std::unexpected(failure(ConfigErrorCode::invalid_tls_identity,
+                                   "TLS identity policy is invalid"));
+  }
+  if (config.https_proxy && !valid_proxy(*config.https_proxy)) {
+    return std::unexpected(failure(ConfigErrorCode::invalid_proxy,
+                                   "HTTPS proxy policy is invalid"));
+  }
+  if (!config.client_listen.starts_with("unix:/") ||
+      !absolute_secure_path(
+          std::string_view{config.client_listen}.substr(5U)) ||
+      (config.client_auth_mode == ClientAuthMode::proxy_mtls &&
+       !config.trusted_proxy_uid.has_value()) ||
+      (config.client_auth_mode == ClientAuthMode::bearer &&
+       !absolute_secure_path(config.client_credential_registry_path)) ||
+      std::ranges::any_of(config.allowed_origins,
+                          [](const std::string& origin) {
+                            return !valid_origin(origin);
+                          })) {
+    return std::unexpected(failure(ConfigErrorCode::invalid_client_identity,
+                                   "client identity policy is invalid"));
   }
 
-  constexpr std::size_t kMaxReconnectAttempts = 1000U;
-  constexpr auto kMaxBackoff = std::chrono::hours{1};
+  constexpr auto one_hour = std::chrono::hours{1};
   if (config.max_reconnect_attempts == 0U ||
-      config.max_reconnect_attempts > kMaxReconnectAttempts ||
-      config.reconnect_initial_backoff <= std::chrono::milliseconds::zero() ||
-      config.reconnect_max_backoff <= std::chrono::milliseconds::zero() ||
-      config.reconnect_initial_backoff > kMaxBackoff ||
-      config.reconnect_max_backoff > kMaxBackoff ||
+      config.max_reconnect_attempts > 1000U ||
+      !positive_bounded(config.reconnect_initial_backoff, one_hour) ||
+      !positive_bounded(config.reconnect_max_backoff, one_hour) ||
       config.reconnect_max_backoff < config.reconnect_initial_backoff) {
-    return std::unexpected(error(
-        ConfigErrorCode::invalid_reconnect,
-        "reconnect attempts and backoff bounds are invalid"));
+    return std::unexpected(failure(ConfigErrorCode::invalid_reconnect,
+                                   "reconnect bounds are invalid"));
   }
-
-  constexpr double kMaxRate = 1'000'000.0;
+  constexpr double maximum_rate = 1'000'000.0;
   if (!std::isfinite(config.rate_limit) || config.rate_limit <= 0.0 ||
-      config.rate_limit > kMaxRate || !std::isfinite(config.rate_burst) ||
-      config.rate_burst <= 0.0 || config.rate_burst > kMaxRate) {
-    return std::unexpected(error(
-        ConfigErrorCode::invalid_rate_limit,
-        "rate_limit and burst bounds are invalid"));
+      config.rate_limit > maximum_rate || !std::isfinite(config.rate_burst) ||
+      config.rate_burst <= 0.0 || config.rate_burst > maximum_rate) {
+    return std::unexpected(failure(ConfigErrorCode::invalid_rate_limit,
+                                   "rate bounds are invalid"));
   }
-
-  constexpr std::size_t kMaxQueueDepth = 1'000'000U;
   if (config.max_queue_depth == 0U ||
-      config.max_queue_depth > kMaxQueueDepth) {
-    return std::unexpected(
-        error(ConfigErrorCode::invalid_queue, "max_queue_depth is invalid"));
+      config.max_queue_depth > 1'000'000U ||
+      config.max_request_bytes == 0U ||
+      config.max_request_bytes > 1024U * 1024U ||
+      config.max_response_bytes == 0U ||
+      config.max_response_bytes > 4096U) {
+    return std::unexpected(failure(ConfigErrorCode::invalid_queue,
+                                   "resource bounds are invalid"));
   }
-
-  constexpr auto kMaxTimeout = std::chrono::hours{24};
-  if (config.request_timeout <= std::chrono::milliseconds::zero() ||
-      config.request_timeout > kMaxTimeout) {
-    return std::unexpected(
-        error(ConfigErrorCode::invalid_timeout, "request_timeout is invalid"));
+  constexpr auto one_day = std::chrono::hours{24};
+  if (!positive_bounded(config.request_timeout, one_day) ||
+      !positive_bounded(config.handshake_timeout, one_day) ||
+      !positive_bounded(config.idle_timeout, one_day) ||
+      !positive_bounded(config.pong_timeout, one_day) ||
+      !positive_bounded(config.max_session, one_day) ||
+      !positive_bounded(config.drain_grace, one_day) ||
+      config.pong_timeout >= config.idle_timeout) {
+    return std::unexpected(failure(ConfigErrorCode::invalid_timeout,
+                                   "runtime timing bounds are invalid"));
+  }
+  if (config.recovery_page_limit == 0U ||
+      config.recovery_page_limit > 256U ||
+      config.recovery_maximum_pages == 0U ||
+      config.recovery_maximum_pages > 4096U ||
+      config.recovery_maximum_attempts == 0U ||
+      config.recovery_maximum_attempts > 1000U ||
+      !positive_bounded(config.recovery_claim_duration, one_day) ||
+      config.durability_retry_limit == 0U ||
+      config.durability_retry_limit > 1000U) {
+    return std::unexpected(failure(ConfigErrorCode::invalid_recovery,
+                                   "recovery bounds are invalid"));
+  }
+  if (config.live_orders_enabled &&
+      (!config.private_egress_enabled ||
+       (config.network == Network::mainnet &&
+        !config.mainnet_live_orders_confirmed))) {
+    return std::unexpected(failure(ConfigErrorCode::invalid_live_gate,
+                                   "live order gates are incomplete"));
   }
   return config;
 }
 
 ConfigResult load_config() {
-  const char* user = std::getenv("HL_USER");
-  if (!has_non_blank_text(user)) {
-    return std::unexpected(
-        error(ConfigErrorCode::missing_user, "HL_USER is required"));
-  }
-  if (!is_ethereum_address(user)) {
-    return std::unexpected(error(
-        ConfigErrorCode::invalid_user,
-        "HL_USER must be a valid Ethereum address"));
-  }
-
-  const char* agent_address = std::getenv("HL_AGENT_ADDRESS");
-  if (!has_non_blank_text(agent_address)) {
-    return std::unexpected(error(ConfigErrorCode::missing_agent_address,
-                                 "HL_AGENT_ADDRESS is required"));
-  }
-  if (!is_ethereum_address(agent_address)) {
-    return std::unexpected(error(
-        ConfigErrorCode::invalid_agent_address,
-        "HL_AGENT_ADDRESS must be a valid Ethereum address"));
-  }
-
-  const char* agent_key = std::getenv("HL_AGENT_KEY");
-  if (!has_non_blank_text(agent_key)) {
-    return std::unexpected(
-        error(ConfigErrorCode::missing_agent_key, "HL_AGENT_KEY is required"));
-  }
-
-  const char* network_value = std::getenv("HL_NETWORK");
-  Network network = Network::testnet;
-  if (network_value != nullptr && *network_value != '\0') {
-    const std::string_view value(network_value);
-    if (value == "mainnet") {
-      network = Network::mainnet;
-    } else if (value == "testnet") {
-      network = Network::testnet;
-    } else {
-      return std::unexpected(error(ConfigErrorCode::invalid_network,
-                                   "HL_NETWORK must be mainnet or testnet"));
-    }
-  }
-
-  bool live_orders_enabled = live_orders_enabled_from_environment();
-  if (network == Network::mainnet &&
-      !live_orders_confirmation_from_environment()) {
-    live_orders_enabled = false;
-  }
-
   Config config;
-  config.user = user;
-  config.agent_address = agent_address;
-  config.network = network;
-  config.live_orders_enabled = live_orders_enabled;
-  config.agent_key = agent_key;
-  config.endpoints = endpoints_for(network);
-  if (network == Network::mainnet) {
-    config.endpoint_host = "api.hyperliquid.xyz";
-  }
-
-  if (const char* value = std::getenv("HL_ENDPOINT_HOST"); value != nullptr) {
-    config.endpoint_host = value;
-  }
-  if (const char* value = std::getenv("HL_ENDPOINT_PORT"); value != nullptr) {
-    config.endpoint_port = value;
-  }
-  if (const char* value = std::getenv("HL_ENDPOINT_TARGET"); value != nullptr) {
-    config.endpoint_target = value;
-  }
-
-  auto read_unsigned = [](const char* name, ConfigErrorCode code,
-                          std::uint64_t& output) -> std::optional<ConfigError> {
+  const auto required = [](const char* name, ConfigErrorCode code)
+      -> std::expected<std::string, ConfigError> {
     const char* value = std::getenv(name);
-    if (value == nullptr) {
-      return std::nullopt;
+    if (!has_text(value)) return std::unexpected(failure(code, std::string{name} + " is required"));
+    return std::string{value};
+  };
+
+  auto user = required("HL_USER", ConfigErrorCode::missing_user);
+  if (!user) return std::unexpected(user.error());
+  config.user = std::move(*user);
+  auto agent = required("HL_AGENT_ADDRESS",
+                        ConfigErrorCode::missing_agent_address);
+  if (!agent) return std::unexpected(agent.error());
+  config.agent_address = std::move(*agent);
+  auto secret = required("HL_SIGNER_SECRET_REF",
+                         ConfigErrorCode::missing_signer_secret);
+  if (!secret) return std::unexpected(secret.error());
+  config.signer_secret_ref = std::move(*secret);
+  auto database = required("HL_DURABLE_DB_PATH",
+                           ConfigErrorCode::missing_durable_database);
+  if (!database) return std::unexpected(database.error());
+  config.durable_database_path = std::move(*database);
+  auto ledger = required("HL_EPOCH_LEDGER_PATH",
+                         ConfigErrorCode::missing_epoch_ledger);
+  if (!ledger) return std::unexpected(ledger.error());
+  config.epoch_ledger_path = std::move(*ledger);
+  auto risk =
+      required("HL_RISK_CONFIG_FILE", ConfigErrorCode::missing_risk_config);
+  if (!risk) return std::unexpected(risk.error());
+  config.risk_config_path = std::move(*risk);
+  if (std::getenv("HL_AGENT_KEY") != nullptr) {
+    return std::unexpected(failure(ConfigErrorCode::forbidden_inline_secret,
+                                   "HL_AGENT_KEY is forbidden"));
+  }
+
+  if (const char* value = std::getenv("HL_NETWORK"); value != nullptr) {
+    if (std::string_view{value} == "mainnet") {
+      config.network = Network::mainnet;
+    } else if (std::string_view{value} == "testnet") {
+      config.network = Network::testnet;
+    } else {
+      return std::unexpected(failure(ConfigErrorCode::invalid_network,
+                                     "HL_NETWORK is invalid"));
     }
-    if (!parse_unsigned(value, output)) {
-      return error(code, std::string(name) + " must be an unsigned integer");
+  }
+  config.endpoints = endpoints_for(config.network);
+  config.endpoint_host = config.network == Network::mainnet
+                             ? "api.hyperliquid.xyz"
+                             : "api.hyperliquid-testnet.xyz";
+  config.tls_server_name = config.endpoint_host;
+
+  const auto copy_env = [](const char* name, std::string& destination) {
+    if (const char* value = std::getenv(name); value != nullptr) {
+      destination = value;
+    }
+  };
+  copy_env("HL_INFO_URL", config.endpoints.info);
+  copy_env("HL_EXCHANGE_URL", config.endpoints.exchange);
+  copy_env("HL_WEBSOCKET_URL", config.endpoints.websocket);
+  copy_env("HL_ENDPOINT_HOST", config.endpoint_host);
+  copy_env("HL_ENDPOINT_PORT", config.endpoint_port);
+  copy_env("HL_ENDPOINT_TARGET", config.endpoint_target);
+  copy_env("HL_TLS_SERVER_NAME", config.tls_server_name);
+  copy_env("HL_TLS_CA_FILE", config.tls_ca_file);
+  copy_env("HL_CLIENT_LISTEN", config.client_listen);
+  copy_env("HL_SECRET_PROVIDER_ENDPOINT", config.secret_provider_endpoint);
+  copy_env("HL_WORKLOAD_IDENTITY_AUDIENCE",
+           config.workload_identity_audience);
+  copy_env("HL_CLIENT_CREDENTIAL_REGISTRY",
+           config.client_credential_registry_path);
+  if (const char* value = std::getenv("HL_HTTPS_PROXY"); value != nullptr) {
+    config.https_proxy = value;
+  }
+  if (const char* value = std::getenv("HL_CLIENT_AUTH_MODE");
+      value != nullptr) {
+    if (std::string_view{value} == "proxy_mtls") {
+      config.client_auth_mode = ClientAuthMode::proxy_mtls;
+    } else if (std::string_view{value} == "bearer") {
+      config.client_auth_mode = ClientAuthMode::bearer;
+    } else {
+      return std::unexpected(failure(ConfigErrorCode::invalid_client_identity,
+                                     "HL_CLIENT_AUTH_MODE is invalid"));
+    }
+  }
+  std::uint64_t unsigned_value{};
+  if (auto error = read_unsigned_env("HL_TRUSTED_PROXY_UID",
+                                     ConfigErrorCode::invalid_client_identity,
+                                     unsigned_value)) {
+    return std::unexpected(*error);
+  } else if (std::getenv("HL_TRUSTED_PROXY_UID") != nullptr) {
+    if (unsigned_value > std::numeric_limits<std::uint32_t>::max()) {
+      return std::unexpected(failure(ConfigErrorCode::invalid_client_identity,
+                                     "HL_TRUSTED_PROXY_UID is invalid"));
+    }
+    config.trusted_proxy_uid = static_cast<std::uint32_t>(unsigned_value);
+  }
+  if (auto error = read_unsigned_env("HL_HEALTH_PORT",
+                                     ConfigErrorCode::invalid_endpoint,
+                                     unsigned_value)) {
+    return std::unexpected(*error);
+  } else if (std::getenv("HL_HEALTH_PORT") != nullptr) {
+    if (unsigned_value == 0U ||
+        unsigned_value > std::numeric_limits<std::uint16_t>::max()) {
+      return std::unexpected(failure(ConfigErrorCode::invalid_endpoint,
+                                     "HL_HEALTH_PORT is invalid"));
+    }
+    config.health_port = static_cast<std::uint16_t>(unsigned_value);
+  }
+  if (const char* value = std::getenv("HL_ALLOWED_ORIGINS");
+      value != nullptr && *value != '\0') {
+    std::string_view remaining{value};
+    while (!remaining.empty()) {
+      const auto comma = remaining.find(',');
+      config.allowed_origins.emplace_back(remaining.substr(0, comma));
+      if (comma == std::string_view::npos) break;
+      remaining.remove_prefix(comma + 1U);
+    }
+  }
+
+  config.live_orders_enabled =
+      std::getenv("HL_ENABLE_LIVE_ORDERS") != nullptr &&
+      parse_live_orders_enabled(std::getenv("HL_ENABLE_LIVE_ORDERS"));
+  config.mainnet_live_orders_confirmed =
+      std::getenv("HL_CONFIRM_MAINNET_LIVE_ORDERS") != nullptr &&
+      parse_live_orders_enabled(std::getenv("HL_CONFIRM_MAINNET_LIVE_ORDERS"));
+  config.private_egress_enabled =
+      std::getenv("HL_PRIVATE_EGRESS_ENABLED") != nullptr &&
+      parse_live_orders_enabled(std::getenv("HL_PRIVATE_EGRESS_ENABLED"));
+
+  const auto assign_size = [&](const char* name, ConfigErrorCode code,
+                               std::size_t& output) -> std::optional<ConfigError> {
+    if (auto error = read_unsigned_env(name, code, unsigned_value)) return error;
+    if (std::getenv(name) != nullptr) {
+      if (unsigned_value > std::numeric_limits<std::size_t>::max())
+        return failure(code, std::string{name} + " is invalid");
+      output = static_cast<std::size_t>(unsigned_value);
     }
     return std::nullopt;
   };
-  std::uint64_t unsigned_value = 0;
-  if (const auto failure = read_unsigned(
-          "HL_MAX_RECONNECT_ATTEMPTS", ConfigErrorCode::invalid_reconnect,
-          unsigned_value);
-      failure.has_value()) {
-    return std::unexpected(*failure);
-  } else if (std::getenv("HL_MAX_RECONNECT_ATTEMPTS") != nullptr) {
-    config.max_reconnect_attempts =
-        static_cast<std::size_t>(unsigned_value);
+  for (const auto [name, code, output] :
+       {std::tuple{"HL_MAX_RECONNECT_ATTEMPTS", ConfigErrorCode::invalid_reconnect,
+                   &config.max_reconnect_attempts},
+        std::tuple{"HL_MAX_QUEUE_DEPTH", ConfigErrorCode::invalid_queue,
+                   &config.max_queue_depth},
+        std::tuple{"HL_MAX_REQUEST_BYTES", ConfigErrorCode::invalid_queue,
+                   &config.max_request_bytes},
+        std::tuple{"HL_MAX_RESPONSE_BYTES", ConfigErrorCode::invalid_queue,
+                   &config.max_response_bytes},
+        std::tuple{"HL_RECOVERY_PAGE_LIMIT", ConfigErrorCode::invalid_recovery,
+                   &config.recovery_page_limit},
+        std::tuple{"HL_RECOVERY_MAX_PAGES", ConfigErrorCode::invalid_recovery,
+                   &config.recovery_maximum_pages},
+        std::tuple{"HL_DURABILITY_RETRY_LIMIT", ConfigErrorCode::invalid_recovery,
+                   &config.durability_retry_limit}}) {
+    if (auto error = assign_size(name, code, *output))
+      return std::unexpected(*error);
   }
-  if (const auto failure = read_unsigned(
-          "HL_RECONNECT_INITIAL_BACKOFF_MS", ConfigErrorCode::invalid_reconnect,
-          unsigned_value);
-      failure.has_value()) {
-    return std::unexpected(*failure);
-  } else if (std::getenv("HL_RECONNECT_INITIAL_BACKOFF_MS") != nullptr) {
-    if (unsigned_value >
-        static_cast<std::uint64_t>(
-            std::chrono::milliseconds::max().count())) {
-      return std::unexpected(error(ConfigErrorCode::invalid_reconnect,
-                                   "HL_RECONNECT_INITIAL_BACKOFF_MS is invalid"));
-    }
-    config.reconnect_initial_backoff =
-        std::chrono::milliseconds{static_cast<std::int64_t>(unsigned_value)};
-  }
-  if (const auto failure = read_unsigned(
-          "HL_RECONNECT_MAX_BACKOFF_MS", ConfigErrorCode::invalid_reconnect,
-          unsigned_value);
-      failure.has_value()) {
-    return std::unexpected(*failure);
-  } else if (std::getenv("HL_RECONNECT_MAX_BACKOFF_MS") != nullptr) {
-    if (unsigned_value >
-        static_cast<std::uint64_t>(
-            std::chrono::milliseconds::max().count())) {
-      return std::unexpected(error(ConfigErrorCode::invalid_reconnect,
-                                   "HL_RECONNECT_MAX_BACKOFF_MS is invalid"));
-    }
-    config.reconnect_max_backoff =
-        std::chrono::milliseconds{static_cast<std::int64_t>(unsigned_value)};
+  if (auto error = read_unsigned_env("HL_RECOVERY_MAX_ATTEMPTS",
+                                     ConfigErrorCode::invalid_recovery,
+                                     unsigned_value)) {
+    return std::unexpected(*error);
+  } else if (std::getenv("HL_RECOVERY_MAX_ATTEMPTS") != nullptr) {
+    if (unsigned_value > std::numeric_limits<std::uint32_t>::max())
+      return std::unexpected(failure(ConfigErrorCode::invalid_recovery,
+                                     "HL_RECOVERY_MAX_ATTEMPTS is invalid"));
+    config.recovery_maximum_attempts =
+        static_cast<std::uint32_t>(unsigned_value);
   }
 
-  auto read_real = [](const char* name, ConfigErrorCode code,
-                      double& output) -> std::optional<ConfigError> {
+  for (const auto [name, code, output] :
+       {std::tuple{"HL_RECONNECT_INITIAL_BACKOFF_MS", ConfigErrorCode::invalid_reconnect,
+                   &config.reconnect_initial_backoff},
+        std::tuple{"HL_RECONNECT_MAX_BACKOFF_MS", ConfigErrorCode::invalid_reconnect,
+                   &config.reconnect_max_backoff},
+        std::tuple{"HL_REQUEST_TIMEOUT_MS", ConfigErrorCode::invalid_timeout,
+                   &config.request_timeout},
+        std::tuple{"HL_HANDSHAKE_TIMEOUT_MS", ConfigErrorCode::invalid_timeout,
+                   &config.handshake_timeout},
+        std::tuple{"HL_IDLE_TIMEOUT_MS", ConfigErrorCode::invalid_timeout,
+                   &config.idle_timeout},
+        std::tuple{"HL_PONG_TIMEOUT_MS", ConfigErrorCode::invalid_timeout,
+                   &config.pong_timeout},
+        std::tuple{"HL_MAX_SESSION_MS", ConfigErrorCode::invalid_timeout,
+                   &config.max_session},
+        std::tuple{"HL_RECOVERY_CLAIM_MS", ConfigErrorCode::invalid_recovery,
+                   &config.recovery_claim_duration},
+        std::tuple{"HL_DRAIN_GRACE_MS", ConfigErrorCode::invalid_timeout,
+                   &config.drain_grace},
+        std::tuple{"HL_SECRET_PROVIDER_TIMEOUT_MS",
+                   ConfigErrorCode::invalid_timeout,
+                   &config.secret_provider_timeout}}) {
+    if (auto error = read_milliseconds_env(name, code, *output))
+      return std::unexpected(*error);
+  }
+  const auto read_rate = [](const char* name, double& output)
+      -> std::optional<ConfigError> {
     const char* value = std::getenv(name);
-    if (value == nullptr) {
-      return std::nullopt;
-    }
-    if (!parse_real(value, output)) {
-      return error(code, std::string(name) + " must be a finite number");
-    }
+    if (value == nullptr) return std::nullopt;
+    if (!parse_real(value, output))
+      return failure(ConfigErrorCode::invalid_rate_limit,
+                     std::string{name} + " is invalid");
     return std::nullopt;
   };
-  double real_value = 0.0;
-  if (const auto failure = read_real("HL_RATE_LIMIT",
-                                     ConfigErrorCode::invalid_rate_limit,
-                                     real_value);
-      failure.has_value()) {
-    return std::unexpected(*failure);
-  } else if (std::getenv("HL_RATE_LIMIT") != nullptr) {
-    config.rate_limit = real_value;
-  }
-  if (const auto failure = read_real("HL_BURST",
-                                     ConfigErrorCode::invalid_rate_limit,
-                                     real_value);
-      failure.has_value()) {
-    return std::unexpected(*failure);
-  } else if (std::getenv("HL_BURST") != nullptr) {
-    config.rate_burst = real_value;
-  }
+  if (auto error = read_rate("HL_RATE_LIMIT", config.rate_limit))
+    return std::unexpected(*error);
+  if (auto error = read_rate("HL_BURST", config.rate_burst))
+    return std::unexpected(*error);
 
-  if (const auto failure = read_unsigned(
-          "HL_MAX_QUEUE_DEPTH", ConfigErrorCode::invalid_queue,
-          unsigned_value);
-      failure.has_value()) {
-    return std::unexpected(*failure);
-  } else if (std::getenv("HL_MAX_QUEUE_DEPTH") != nullptr) {
-    config.max_queue_depth = static_cast<std::size_t>(unsigned_value);
-  }
-  if (const auto failure = read_unsigned(
-          "HL_REQUEST_TIMEOUT_MS", ConfigErrorCode::invalid_timeout,
-          unsigned_value);
-      failure.has_value()) {
-    return std::unexpected(*failure);
-  } else if (std::getenv("HL_REQUEST_TIMEOUT_MS") != nullptr) {
-    if (unsigned_value >
-        static_cast<std::uint64_t>(
-            std::chrono::milliseconds::max().count())) {
-      return std::unexpected(error(ConfigErrorCode::invalid_timeout,
-                                   "HL_REQUEST_TIMEOUT_MS is invalid"));
-    }
-    config.request_timeout =
-        std::chrono::milliseconds{static_cast<std::int64_t>(unsigned_value)};
-  }
-
-  const ConfigResult validated = validate_config(config);
-  if (!validated.has_value()) {
-    return validated;
-  }
-  return config;
+  return validate_config(config);
 }
-
 NonceAllocator::NonceAllocator(std::uint64_t initial) noexcept : last_(initial) {}
 
 std::uint64_t NonceAllocator::next() {

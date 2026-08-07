@@ -1,0 +1,255 @@
+{
+  "annotations": {
+    "list": [
+      {
+        "builtIn": 1,
+        "datasource": {"type": "datasource", "uid": "grafana"},
+        "enable": true,
+        "hide": true,
+        "iconColor": "rgba(255, 96, 96, 1)",
+        "name": "Alert transitions",
+        "type": "dashboard"
+      }
+    ]
+  },
+  "description": "Redacted, bounded production view. No principal, request, client-order, credential, secret-reference, certificate, signature, or raw payload labels are queried or displayed.",
+  "editable": false,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [],
+  "liveNow": false,
+  "panels": [
+    {"id": 1, "type": "row", "title": "Writer and readiness guards", "collapsed": false, "gridPos": {"h": 1, "w": 24, "x": 0, "y": 0}, "panels": []},
+    {
+      "id": 2, "type": "stat", "title": "Aggregate write readiness", "gridPos": {"h": 4, "w": 4, "x": 0, "y": 1},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "targets": [{"refId": "A", "expr": "min(central_ready{job=\"$job\",instance=~\"$instance\"})", "instant": true}],
+      "fieldConfig": {"defaults": {"min": 0, "max": 1, "mappings": [{"type": "value", "options": {"0": {"text": "CLOSED", "color": "red"}, "1": {"text": "SERVING", "color": "green"}}}], "thresholds": {"mode": "absolute", "steps": [{"color": "red", "value": null}, {"color": "green", "value": 1}]}}, "overrides": []},
+      "options": {"colorMode": "background", "graphMode": "none", "justifyMode": "center", "textMode": "value_and_name"}
+    },
+    {
+      "id": 3, "type": "stat", "title": "Store / audit / lease guards", "gridPos": {"h": 4, "w": 7, "x": 4, "y": 1},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "targets": [
+        {"refId": "A", "expr": "min(central_store_healthy{job=\"$job\",instance=~\"$instance\"})", "legendFormat": "store", "instant": true},
+        {"refId": "B", "expr": "min(central_audit_healthy{job=\"$job\",instance=~\"$instance\"})", "legendFormat": "audit", "instant": true},
+        {"refId": "C", "expr": "min(central_lease_held{job=\"$job\",instance=~\"$instance\"})", "legendFormat": "lease", "instant": true}
+      ],
+      "fieldConfig": {"defaults": {"min": 0, "max": 1, "thresholds": {"mode": "absolute", "steps": [{"color": "red", "value": null}, {"color": "green", "value": 1}]}}, "overrides": []},
+      "options": {"colorMode": "value", "graphMode": "none", "orientation": "horizontal", "reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}}
+    },
+    {
+      "id": 4, "type": "gauge", "title": "Lease seconds remaining", "gridPos": {"h": 4, "w": 4, "x": 11, "y": 1},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "targets": [{"refId": "A", "expr": "min(central_lease_seconds_remaining{job=\"$job\",instance=~\"$instance\"})", "instant": true}],
+      "fieldConfig": {"defaults": {"unit": "s", "min": 0, "max": 30, "thresholds": {"mode": "absolute", "steps": [{"color": "red", "value": null}, {"color": "yellow", "value": 15}, {"color": "green", "value": 20}]}}, "overrides": []}
+    },
+    {
+      "id": 5, "type": "gauge", "title": "Reconciliation age", "gridPos": {"h": 4, "w": 4, "x": 15, "y": 1},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "targets": [{"refId": "A", "expr": "max(central_reconciliation_age_seconds{job=\"$job\",instance=~\"$instance\"})", "instant": true}],
+      "fieldConfig": {"defaults": {"unit": "s", "min": 0, "max": 120, "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}, {"color": "yellow", "value": 60}, {"color": "red", "value": 120}]}}, "overrides": []}
+    },
+    {
+      "id": 6, "type": "stat", "title": "Active writer count", "gridPos": {"h": 4, "w": 5, "x": 19, "y": 1},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "targets": [{"refId": "A", "expr": "sum(central_lease_held{job=\"$job\",instance=~\"$instance\"} == 1)", "instant": true}],
+      "fieldConfig": {"defaults": {"thresholds": {"mode": "absolute", "steps": [{"color": "yellow", "value": null}, {"color": "green", "value": 1}, {"color": "red", "value": 2}]}}, "overrides": []},
+      "options": {"colorMode": "background", "graphMode": "none"}
+    },
+    {
+      "id": 7, "type": "timeseries", "title": "Bounded readiness reason events", "gridPos": {"h": 7, "w": 12, "x": 0, "y": 5},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "targets": [{"refId": "A", "expr": "sum by (reason) (rate(central_readiness_reasons_total{job=\"$job\",instance=~\"$instance\"}[5m]))", "legendFormat": "{{reason}}"}],
+      "fieldConfig": {"defaults": {"unit": "ops", "custom": {"drawStyle": "bars", "fillOpacity": 35}}, "overrides": []}
+    },
+    {
+      "id": 8, "type": "timeseries", "title": "Fence and lease progression", "gridPos": {"h": 7, "w": 12, "x": 12, "y": 5},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "targets": [
+        {"refId": "A", "expr": "central_fence_epoch{job=\"$job\",instance=~\"$instance\"}", "legendFormat": "fence epoch"},
+        {"refId": "B", "expr": "central_fence_counter{job=\"$job\",instance=~\"$instance\"}", "legendFormat": "fence counter"},
+        {"refId": "C", "expr": "increase(central_lease_signals_total{job=\"$job\",instance=~\"$instance\",signal=~\"acquired|renewed|released|fenced\"}[5m])", "legendFormat": "lease {{signal}}"}
+      ],
+      "fieldConfig": {"defaults": {"min": 0}, "overrides": []}
+    },
+
+    {"id": 9, "type": "row", "title": "Durability, ambiguity, and recovery backlogs", "collapsed": false, "gridPos": {"h": 1, "w": 24, "x": 0, "y": 12}, "panels": []},
+    {
+      "id": 10, "type": "timeseries", "title": "Durable request states", "gridPos": {"h": 7, "w": 8, "x": 0, "y": 13},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "targets": [{"refId": "A", "expr": "sum by (state) (central_durable_request_state{job=\"$job\",instance=~\"$instance\"})", "legendFormat": "{{state}}"}],
+      "fieldConfig": {"defaults": {"min": 0, "custom": {"drawStyle": "line", "fillOpacity": 15}}, "overrides": []}
+    },
+    {
+      "id": 11, "type": "timeseries", "title": "Durable order states", "gridPos": {"h": 7, "w": 8, "x": 8, "y": 13},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "targets": [{"refId": "A", "expr": "sum by (state) (central_durable_order_state{job=\"$job\",instance=~\"$instance\"})", "legendFormat": "{{state}}"}],
+      "fieldConfig": {"defaults": {"min": 0, "custom": {"drawStyle": "line", "fillOpacity": 15}}, "overrides": []}
+    },
+    {
+      "id": 12, "type": "timeseries", "title": "Ambiguous and recovery exposure", "gridPos": {"h": 7, "w": 8, "x": 16, "y": 13},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "targets": [
+        {"refId": "A", "expr": "sum(central_risk_disposition{job=\"$job\",instance=~\"$instance\",state=\"submission_unknown\"})", "legendFormat": "submission unknown"},
+        {"refId": "B", "expr": "sum(central_unresolved_recovery_records{job=\"$job\",instance=~\"$instance\"})", "legendFormat": "unresolved records"},
+        {"refId": "C", "expr": "sum(central_recovery_queue_depth{job=\"$job\",instance=~\"$instance\"})", "legendFormat": "recovery queue"}
+      ],
+      "fieldConfig": {"defaults": {"min": 0, "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}, {"color": "red", "value": 1}]}}, "overrides": []}
+    },
+    {
+      "id": 13, "type": "timeseries", "title": "Recovery and reconciliation failures", "gridPos": {"h": 7, "w": 12, "x": 0, "y": 20},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "targets": [
+        {"refId": "A", "expr": "sum by (signal) (increase(central_recovery_signals_total{job=\"$job\",instance=~\"$instance\"}[5m]))", "legendFormat": "recovery {{signal}}"},
+        {"refId": "B", "expr": "sum by (code) (increase(central_reconciliation_errors_total{job=\"$job\",instance=~\"$instance\"}[5m]))", "legendFormat": "reconciliation {{code}}"}
+      ],
+      "fieldConfig": {"defaults": {"min": 0}, "overrides": []}
+    },
+    {
+      "id": 14, "type": "timeseries", "title": "Store transaction failures", "gridPos": {"h": 7, "w": 12, "x": 12, "y": 20},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "targets": [{"refId": "A", "expr": "sum by (boundary, code) (increase(central_store_errors_total{job=\"$job\",instance=~\"$instance\"}[5m]))", "legendFormat": "{{boundary}} / {{code}}"}],
+      "fieldConfig": {"defaults": {"min": 0}, "overrides": []}
+    },
+
+    {"id": 15, "type": "row", "title": "Order safety and canonical outcomes", "collapsed": false, "gridPos": {"h": 1, "w": 24, "x": 0, "y": 27}, "panels": []},
+    {
+      "id": 16, "type": "timeseries", "title": "Canonical outcomes by class and source", "gridPos": {"h": 8, "w": 12, "x": 0, "y": 28},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "targets": [{"refId": "A", "expr": "sum by (outcome, source) (rate(central_order_outcomes_total{job=\"$job\",instance=~\"$instance\"}[5m]))", "legendFormat": "{{outcome}} / {{source}}"}],
+      "fieldConfig": {"defaults": {"unit": "ops", "min": 0}, "overrides": []}
+    },
+    {
+      "id": 17, "type": "timeseries", "title": "Safety invariant signals", "gridPos": {"h": 8, "w": 12, "x": 12, "y": 28},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "targets": [
+        {"refId": "A", "expr": "sum(increase(central_lease_signals_total{job=\"$job\",instance=~\"$instance\",signal=\"fenced\"}[5m]))", "legendFormat": "fenced writes"},
+        {"refId": "B", "expr": "sum(increase(central_duplicate_upstream_submissions_total{job=\"$job\",instance=~\"$instance\"}[5m]))", "legendFormat": "duplicate upstream submissions"},
+        {"refId": "C", "expr": "sum(increase(central_acknowledged_outcome_missing_total{job=\"$job\",instance=~\"$instance\"}[5m]))", "legendFormat": "durable acknowledgement gaps"},
+        {"refId": "D", "expr": "sum(increase(central_audit_signals_total{job=\"$job\",instance=~\"$instance\",signal=~\"failed|dropped\"}[5m]))", "legendFormat": "audit failures"}
+      ],
+      "fieldConfig": {"defaults": {"min": 0, "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}, {"color": "red", "value": 0.000001}]}}, "overrides": []}
+    },
+    {
+      "id": 18, "type": "timeseries", "title": "Risk decisions and reservations", "gridPos": {"h": 7, "w": 12, "x": 0, "y": 36},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "targets": [
+        {"refId": "A", "expr": "sum by (result) (rate(central_risk_decisions_total{job=\"$job\",instance=~\"$instance\"}[5m]))", "legendFormat": "decision {{result}}"},
+        {"refId": "B", "expr": "sum by (state) (central_risk_disposition{job=\"$job\",instance=~\"$instance\"})", "legendFormat": "reservation {{state}}"}
+      ],
+      "fieldConfig": {"defaults": {"min": 0}, "overrides": []}
+    },
+    {
+      "id": 19, "type": "timeseries", "title": "Gateway lifecycle and correlation", "gridPos": {"h": 7, "w": 12, "x": 12, "y": 36},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "targets": [{"refId": "A", "expr": "sum by (signal) (increase(central_gateway_signals_total{job=\"$job\",instance=~\"$instance\"}[5m]))", "legendFormat": "{{signal}}"}],
+      "fieldConfig": {"defaults": {"min": 0}, "overrides": []}
+    },
+
+    {"id": 20, "type": "row", "title": "Traffic, queues, latency, and resources", "collapsed": false, "gridPos": {"h": 1, "w": 24, "x": 0, "y": 43}, "panels": []},
+    {
+      "id": 21, "type": "timeseries", "title": "Queue and client pressure", "gridPos": {"h": 7, "w": 8, "x": 0, "y": 44},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "targets": [
+        {"refId": "A", "expr": "sum(central_queue_depth{job=\"$job\",instance=~\"$instance\"})", "legendFormat": "queue"},
+        {"refId": "B", "expr": "sum(central_pending_requests{job=\"$job\",instance=~\"$instance\"})", "legendFormat": "pending"},
+        {"refId": "C", "expr": "sum(central_active_clients{job=\"$job\",instance=~\"$instance\"})", "legendFormat": "clients"}
+      ],
+      "fieldConfig": {"defaults": {"min": 0}, "overrides": []}
+    },
+    {
+      "id": 22, "type": "timeseries", "title": "Ingress rejection pressure", "gridPos": {"h": 7, "w": 8, "x": 8, "y": 44},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "targets": [
+        {"refId": "A", "expr": "sum(rate(central_auth_failures_total{job=\"$job\",instance=~\"$instance\"}[5m]))", "legendFormat": "auth failures"},
+        {"refId": "B", "expr": "sum(rate(central_rate_limits_total{job=\"$job\",instance=~\"$instance\"}[5m]))", "legendFormat": "rate limited"},
+        {"refId": "C", "expr": "sum(rate(central_malformed_requests_total{job=\"$job\",instance=~\"$instance\"}[5m]))", "legendFormat": "malformed"},
+        {"refId": "D", "expr": "sum(rate(central_backpressure_rejections_total{job=\"$job\",instance=~\"$instance\"}[5m]))", "legendFormat": "backpressure"}
+      ],
+      "fieldConfig": {"defaults": {"unit": "ops", "min": 0}, "overrides": []}
+    },
+    {
+      "id": 23, "type": "timeseries", "title": "Canonical end-to-end latency", "gridPos": {"h": 7, "w": 8, "x": 16, "y": 44},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "targets": [
+        {"refId": "A", "expr": "histogram_quantile(0.95, sum by (le) (label_replace(rate(central_end_to_end_latency_bucket{job=\"$job\",instance=~\"$instance\"}[5m]), \"le\", \"$1\", \"le_nanoseconds\", \"(.*)\"))) / 1e9", "legendFormat": "p95"},
+        {"refId": "B", "expr": "histogram_quantile(0.99, sum by (le) (label_replace(rate(central_end_to_end_latency_bucket{job=\"$job\",instance=~\"$instance\"}[5m]), \"le\", \"$1\", \"le_nanoseconds\", \"(.*)\"))) / 1e9", "legendFormat": "p99"}
+      ],
+      "fieldConfig": {"defaults": {"unit": "s", "min": 0, "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}, {"color": "yellow", "value": 2}, {"color": "red", "value": 5}]}}, "overrides": []}
+    },
+    {
+      "id": 24, "type": "timeseries", "title": "Process resource envelope", "gridPos": {"h": 7, "w": 12, "x": 0, "y": 51},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "targets": [
+        {"refId": "A", "expr": "sum(rate(process_cpu_seconds_total{job=\"$job\",instance=~\"$instance\"}[5m]))", "legendFormat": "CPU cores"},
+        {"refId": "B", "expr": "sum(process_resident_memory_bytes{job=\"$job\",instance=~\"$instance\"}) / 402653184", "legendFormat": "RSS / MemoryHigh"},
+        {"refId": "C", "expr": "sum(process_open_fds{job=\"$job\",instance=~\"$instance\"}) / clamp_min(sum(process_max_fds{job=\"$job\",instance=~\"$instance\"}), 1)", "legendFormat": "FD fraction"}
+      ],
+      "fieldConfig": {"defaults": {"min": 0}, "overrides": []}
+    },
+    {
+      "id": 25, "type": "timeseries", "title": "SQLite / lease / upstream latency", "gridPos": {"h": 7, "w": 12, "x": 12, "y": 51},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "targets": [
+        {"refId": "A", "expr": "histogram_quantile(0.99, sum by (le) (label_replace(rate(central_sqlite_transaction_latency_bucket{job=\"$job\",instance=~\"$instance\"}[5m]), \"le\", \"$1\", \"le_nanoseconds\", \"(.*)\"))) / 1e9", "legendFormat": "SQLite p99"},
+        {"refId": "B", "expr": "histogram_quantile(0.99, sum by (le) (label_replace(rate(central_lease_renew_latency_bucket{job=\"$job\",instance=~\"$instance\"}[5m]), \"le\", \"$1\", \"le_nanoseconds\", \"(.*)\"))) / 1e9", "legendFormat": "lease renew p99"},
+        {"refId": "C", "expr": "histogram_quantile(0.99, sum by (le) (label_replace(rate(central_upstream_latency_bucket{job=\"$job\",instance=~\"$instance\"}[5m]), \"le\", \"$1\", \"le_nanoseconds\", \"(.*)\"))) / 1e9", "legendFormat": "upstream p99"}
+      ],
+      "fieldConfig": {"defaults": {"unit": "s", "min": 0}, "overrides": []}
+    },
+
+    {"id": 26, "type": "row", "title": "Secret, backup, restore, and audit export guards", "collapsed": false, "gridPos": {"h": 1, "w": 24, "x": 0, "y": 58}, "panels": []},
+    {
+      "id": 27, "type": "gauge", "title": "Secret lifetime remaining", "gridPos": {"h": 6, "w": 6, "x": 0, "y": 59},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "targets": [{"refId": "A", "expr": "min(central_secret_seconds_to_expiry{job=\"$job\",instance=~\"$instance\"})", "instant": true}],
+      "fieldConfig": {"defaults": {"unit": "s", "min": 0, "thresholds": {"mode": "absolute", "steps": [{"color": "red", "value": null}, {"color": "yellow", "value": 900}, {"color": "green", "value": 604800}]}}, "overrides": []}
+    },
+    {
+      "id": 28, "type": "gauge", "title": "Encrypted backup age", "gridPos": {"h": 6, "w": 6, "x": 6, "y": 59},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "targets": [{"refId": "A", "expr": "max(central_backup_age_seconds{job=\"$job\",instance=~\"$instance\"})", "instant": true}],
+      "fieldConfig": {"defaults": {"unit": "s", "min": 0, "max": 600, "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}, {"color": "yellow", "value": 300}, {"color": "red", "value": 600}]}}, "overrides": []}
+    },
+    {
+      "id": 29, "type": "gauge", "title": "Restore drill age", "gridPos": {"h": 6, "w": 6, "x": 12, "y": 59},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "targets": [{"refId": "A", "expr": "max(central_restore_drill_age_seconds{job=\"$job\",instance=~\"$instance\"})", "instant": true}],
+      "fieldConfig": {"defaults": {"unit": "s", "min": 0, "max": 3024000, "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}, {"color": "yellow", "value": 2592000}, {"color": "red", "value": 3024000}]}}, "overrides": []}
+    },
+    {
+      "id": 30, "type": "gauge", "title": "Audit root export age", "gridPos": {"h": 6, "w": 6, "x": 18, "y": 59},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "targets": [{"refId": "A", "expr": "max(central_audit_root_export_age_seconds{job=\"$job\",instance=~\"$instance\"})", "instant": true}],
+      "fieldConfig": {"defaults": {"unit": "s", "min": 0, "max": 93600, "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}, {"color": "yellow", "value": 86400}, {"color": "red", "value": 93600}]}}, "overrides": []}
+    },
+    {
+      "id": 31, "type": "timeseries", "title": "Audit completeness and observability drops", "gridPos": {"h": 7, "w": 24, "x": 0, "y": 65},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "targets": [
+        {"refId": "A", "expr": "sum by (event) (increase(central_audit_events_total{job=\"$job\",instance=~\"$instance\"}[1h]))", "legendFormat": "audit {{event}}"},
+        {"refId": "B", "expr": "sum by (code) (increase(central_audit_failures_total{job=\"$job\",instance=~\"$instance\"}[1h]))", "legendFormat": "failure {{code}}"},
+        {"refId": "C", "expr": "sum by (reason) (increase(central_observability_drops_total{job=\"$job\",instance=~\"$instance\"}[1h]))", "legendFormat": "drop {{reason}}"}
+      ],
+      "fieldConfig": {"defaults": {"min": 0}, "overrides": []}
+    }
+  ],
+  "refresh": "15s",
+  "schemaVersion": 39,
+  "tags": ["central-engine", "production", "redacted", "single-writer"],
+  "templating": {
+    "list": [
+      {"name": "DS_PROMETHEUS", "label": "Prometheus", "type": "datasource", "query": "prometheus", "current": {}, "hide": 0, "includeAll": false, "multi": false, "refresh": 1},
+      {"name": "job", "label": "Bounded service job", "type": "query", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "query": {"query": "label_values(up, job)", "refId": "job"}, "regex": "/^central-engine.*$/", "includeAll": false, "multi": false, "refresh": 1},
+      {"name": "instance", "label": "Instance", "type": "query", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "query": {"query": "label_values(up{job=\"$job\"}, instance)", "refId": "instance"}, "includeAll": true, "allValue": ".*", "multi": true, "refresh": 1}
+    ]
+  },
+  "time": {"from": "now-6h", "to": "now"},
+  "timepicker": {"refresh_intervals": ["15s", "30s", "1m", "5m"]},
+  "timezone": "utc",
+  "title": "Central Engine Production Safety",
+  "uid": "central-engine-production-safety",
+  "version": 1,
+  "weekStart": "monday"
+}

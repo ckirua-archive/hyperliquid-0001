@@ -31,12 +31,6 @@ namespace {
   return Error{code, std::move(message), category_for(code)};
 }
 
-[[nodiscard]] SubmitResult submit_failure(std::optional<Error> error) {
-  SubmitResult result;
-  result.error = std::move(error);
-  if (result.error.has_value()) result.category = result.error->category;
-  return result;
-}
 
 // Hyperliquid requires decimal quantities and prices in string form.  Deliberately
 // accept only ordinary base-10 decimal notation: this avoids locale, exponent,
@@ -304,58 +298,5 @@ std::optional<Error> batch_place_payload(const BatchPlaceRequest& request,
   return batch_order_payload(request, payload);
 }
 
-PrivateActionBoundary::PrivateActionBoundary(Signer* signer,
-                                             ExchangeGateway* gateway) noexcept
-    : signer_(signer), gateway_(gateway) {}
-
-void PrivateActionBoundary::submit_order(const OrderRequest& request,
-                                         SubmitCallback callback) const {
-  std::string payload;
-  if (const auto error = order_payload(request, payload); error.has_value()) {
-    if (callback) callback(submit_failure(error));
-    return;
-  }
-  submit_payload(std::move(payload), std::move(callback));
-}
-
-void PrivateActionBoundary::submit_cancel(const CancelRequest& request,
-                                          SubmitCallback callback) const {
-  std::string payload;
-  if (const auto error = cancel_payload(request, payload); error.has_value()) {
-    if (callback) callback(submit_failure(error));
-    return;
-  }
-  submit_payload(std::move(payload), std::move(callback));
-}
-
-void PrivateActionBoundary::submit_payload(std::string payload,
-                                           SubmitCallback callback) const {
-  if (!callback) return;
-  if (signer_ == nullptr) {
-    callback(submit_failure(make_error(ErrorCode::signer_unavailable,
-                                       "a signer is required")));
-    return;
-  }
-  if (gateway_ == nullptr) {
-    callback(submit_failure(make_error(ErrorCode::gateway_unavailable,
-                                       "an exchange gateway is required")));
-    return;
-  }
-
-  SignResult signed_payload = signer_->sign(payload);
-  if (signed_payload.error.has_value()) {
-    signed_payload.error->category = FailureCategory::signing;
-    callback(submit_failure(std::move(signed_payload.error)));
-    return;
-  }
-  if (signed_payload.signature.empty()) {
-    callback(submit_failure(make_error(ErrorCode::signing_failed,
-                                       "signer returned an empty signature")));
-    return;
-  }
-
-  gateway_->submit(std::move(payload), std::move(signed_payload.signature),
-                   std::move(callback));
-}
 
 }  // namespace hyperliquid

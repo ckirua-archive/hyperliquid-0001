@@ -1,6 +1,7 @@
 #pragma once
 #include "authenticated_connection.hpp"
 #include "backpressure.hpp"
+#include "client_outcome_serializer.hpp"
 #include "metrics.hpp"
 
 #include <atomic>
@@ -15,7 +16,6 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -24,72 +24,20 @@ namespace central {
 using Clock = std::chrono::steady_clock;
 
 struct EngineConfig {
-  using PrivateCompletion = std::function<void(std::string)>;
+  using PrivateCompletion =
+      std::function<void(hyperliquid::PersistedOrderOutcome)>;
   using AsyncPrivateHandler =
       std::function<void(const AuthenticatedConnection&, std::string_view,
                          PrivateCompletion)>;
-  using LegacyAsyncPrivateHandler =
-      std::function<void(ClientId, std::string_view, PrivateCompletion)>;
-
-  // This adapter is the explicit source-migration path retained until W8.
-  // Legacy handlers remain assignable and are used only by shared-token
-  // sessions created through attach(ClientId, Send).
-  class MigratingAsyncPrivateHandler {
-   public:
-    MigratingAsyncPrivateHandler() = default;
-    MigratingAsyncPrivateHandler(const MigratingAsyncPrivateHandler&) = default;
-    MigratingAsyncPrivateHandler(MigratingAsyncPrivateHandler&&) = default;
-    MigratingAsyncPrivateHandler& operator=(
-        const MigratingAsyncPrivateHandler&) = default;
-    MigratingAsyncPrivateHandler& operator=(
-        MigratingAsyncPrivateHandler&&) = default;
-
-    template <typename Handler>
-    MigratingAsyncPrivateHandler& operator=(Handler&& handler) {
-      using StoredHandler = std::decay_t<Handler>;
-      if constexpr (std::is_invocable_r_v<
-                        void, StoredHandler&, const AuthenticatedConnection&,
-                        std::string_view, PrivateCompletion>) {
-        authenticated_ = std::forward<Handler>(handler);
-        legacy_ = {};
-      } else {
-        static_assert(std::is_invocable_r_v<
-                      void, StoredHandler&, ClientId, std::string_view,
-                      PrivateCompletion>);
-        legacy_ = std::forward<Handler>(handler);
-        authenticated_ = {};
-      }
-      return *this;
-    }
-
-    [[nodiscard]] const AsyncPrivateHandler& authenticated() const noexcept {
-      return authenticated_;
-    }
-    [[nodiscard]] const LegacyAsyncPrivateHandler& legacy() const noexcept {
-      return legacy_;
-    }
-    [[nodiscard]] bool has_legacy() const noexcept {
-      return static_cast<bool>(legacy_);
-    }
-
-   private:
-    AsyncPrivateHandler authenticated_;
-    LegacyAsyncPrivateHandler legacy_;
-  };
 
   double messages_per_second{100.0};
   double burst{20.0};
-  // W8 removes this migration-only credential and the ClientId-based private
-  // handler. They remain functional only for sessions created through the
-  // legacy attach(ClientId, Send) path.
-  std::string shared_token;
-  std::function<std::string(ClientId, std::string_view)> private_handler;
   std::shared_ptr<BackpressureController> backpressure;
   Metrics* metrics{nullptr};
-  // The request view and authenticated-context reference are valid only for
-  // the duration of the call. Completion owns its response, and each request
-  // delivers at most once even if a handler completes repeatedly or throws.
-  MigratingAsyncPrivateHandler private_async_handler;
+  // The request view and authenticated context are callback-scoped. Completion
+  // accepts only a durably committed canonical outcome; Engine invokes the sole
+  // client serializer immediately before sending, at most once per request.
+  AsyncPrivateHandler private_async_handler;
 };
 
 class TokenBucket {
@@ -152,32 +100,7 @@ template <typename Send> class Engine {
     std::scoped_lock lock(mutex_);
     clients_.try_emplace(
         id, Client{TokenBucket(config_.messages_per_second, config_.burst),
-                   std::move(sender), std::move(immutable_authentication),
-                   false});
-  }
-
-  // Explicit migration path retained until W8. Successful shared-token
-  // message authentication authorizes only the legacy private handlers.
-  void attach(ClientId id, Send send) {
-    Client replacement{
-        TokenBucket(config_.messages_per_second, config_.burst),
-        std::make_shared<Send>(std::move(send)), nullptr, false};
-    {
-      std::scoped_lock lock(mutex_);
-      const auto existing = clients_.find(id);
-      if (existing == clients_.end()) {
-        clients_.try_emplace(id, std::move(replacement));
-        return;
-      }
-      using std::swap;
-      swap(existing->second.bucket, replacement.bucket);
-      swap(existing->second.sender, replacement.sender);
-      swap(existing->second.authentication, replacement.authentication);
-      swap(existing->second.legacy_authenticated,
-           replacement.legacy_authenticated);
-    }
-    // Destroy the replaced sender outside the engine mutex so user-owned
-    // teardown may safely re-enter the engine.
+                   std::move(sender), std::move(immutable_authentication)});
   }
 
   void detach(ClientId id) {
@@ -199,9 +122,6 @@ template <typename Send> class Engine {
     std::shared_ptr<Send> sender;
     EngineConfig::PrivateCompletion private_completion;
     EngineConfig::AsyncPrivateHandler private_async_handler;
-    EngineConfig::LegacyAsyncPrivateHandler legacy_private_async_handler;
-    std::function<std::string(ClientId, std::string_view)>
-        legacy_private_handler;
     std::shared_ptr<const AuthenticatedConnection> authentication;
     std::string private_request;
     std::string_view response;
@@ -247,12 +167,7 @@ template <typename Send> class Engine {
         response = R"({"error":"rate_limited"})";
         if (config_.metrics) config_.metrics->record_rate_limit();
       } else if (response.empty() && message == R"({"op":"ping"})") {
-        if (!client.authentication && !client.legacy_authenticated) {
-          response = R"({"error":"unauthorized"})";
-          if (config_.metrics) config_.metrics->record_auth_failure();
-        } else {
-          response = R"({"ok":true,"event":"pong"})";
-        }
+        response = R"({"ok":true,"event":"pong"})";
       } else if (response.empty()) {
         const auto parsed = JsonObjectParser(message).parse();
         if (parsed.duplicate && config_.metrics) {
@@ -263,64 +178,19 @@ template <typename Send> class Engine {
           if (config_.metrics) config_.metrics->record_malformed_request();
         } else if (parsed.error == ParseError::missing_op) {
           response = R"({"error":"missing_op"})";
-        } else if (*parsed.request.op == "auth") {
-          if (client.authentication) {
-            response =
-                R"({"error":"authentication_at_upgrade_required"})";
-            if (config_.metrics) config_.metrics->record_auth_failure();
-          } else {
-            client.legacy_authenticated =
-                !config_.shared_token.empty() &&
-                parsed.request.token.has_value() &&
-                constant_time_equal(*parsed.request.token,
-                                    config_.shared_token);
-            response = client.legacy_authenticated
-                ? R"({"ok":true,"event":"authenticated"})"
-                : R"({"error":"unauthorized"})";
-            if (!client.legacy_authenticated && config_.metrics) {
-              config_.metrics->record_auth_failure();
-            }
-          }
-        } else if (!client.authentication &&
-                   !client.legacy_authenticated) {
-          response = R"({"error":"unauthorized"})";
-          if (config_.metrics) config_.metrics->record_auth_failure();
         } else if (*parsed.request.op == "ping") {
           response = R"({"ok":true,"event":"pong"})";
         } else if (*parsed.request.op == "private") {
-          if (client.authentication) {
-            if (client.authentication->method ==
-                    AuthMethod::legacy_read_only ||
-                !client.authentication->can_submit_orders) {
-              response = R"({"error":"forbidden"})";
-              if (config_.metrics) config_.metrics->record_auth_failure();
-            } else {
-              private_async_handler =
-                  config_.private_async_handler.authenticated();
-              if (private_async_handler) {
-                authentication = client.authentication;
-                private_request.assign(message);
-              } else if (config_.private_async_handler.has_legacy() ||
-                         config_.private_handler) {
-                response = R"({"error":"principal_context_required"})";
-              } else {
-                response = R"({"error":"upstream_unconfigured"})";
-              }
-            }
+          if (client.authentication->method == AuthMethod::legacy_read_only ||
+              !client.authentication->can_submit_orders) {
+            response = R"({"error":"forbidden"})";
+            if (config_.metrics) config_.metrics->record_auth_failure();
+          } else if (!config_.private_async_handler) {
+            response = R"({"error":"upstream_unconfigured"})";
           } else {
-            legacy_private_async_handler =
-                config_.private_async_handler.legacy();
-            if (legacy_private_async_handler) {
-              private_request.assign(message);
-            } else if (config_.private_handler) {
-              legacy_private_handler = config_.private_handler;
-              private_request.assign(message);
-            } else if (config_.private_async_handler.authenticated()) {
-              response = R"({"error":"forbidden"})";
-              if (config_.metrics) config_.metrics->record_auth_failure();
-            } else {
-              response = R"({"error":"upstream_unconfigured"})";
-            }
+            private_async_handler = config_.private_async_handler;
+            authentication = client.authentication;
+            private_request.assign(message);
           }
         } else {
           response = R"({"error":"unknown_operation"})";
@@ -330,38 +200,19 @@ template <typename Send> class Engine {
       // sender to re-enter attach, detach, or receive without deadlocking.
       sender = client.sender;
     }
-    if (private_async_handler || legacy_private_async_handler) {
+    if (private_async_handler) {
       auto pending = std::make_shared<AsyncPrivateRequest>(
           id, std::move(sender), std::move(admission));
-      private_completion = [pending](std::string owned_response) {
-        pending->complete(std::move(owned_response));
-      };
+      private_completion =
+          [pending](hyperliquid::PersistedOrderOutcome outcome) {
+            pending->complete(std::move(outcome));
+          };
       try {
-        // Keep a local copy so a throwing handler cannot consume the only
-        // completion callback before the fallback error is delivered.
-        if (private_async_handler) {
-          private_async_handler(*authentication, private_request,
-                                private_completion);
-        } else {
-          legacy_private_async_handler(id, private_request,
-                                       private_completion);
-        }
+        private_async_handler(*authentication, private_request,
+                              private_completion);
       } catch (...) {
-        private_completion(R"({"error":"upstream_error"})");
+        // Without a persisted outcome there is no order response to send.
       }
-      return;
-    }
-    if (legacy_private_handler) {
-      std::string owned_response;
-      try {
-        owned_response = legacy_private_handler(id, private_request);
-      } catch (...) {
-        owned_response = R"({"error":"upstream_error"})";
-      }
-      if (owned_response.empty()) {
-        owned_response = R"({"error":"upstream_invalid_response"})";
-      }
-      if (sender) (*sender)(id, owned_response);
       return;
     }
     if (sender) (*sender)(id, response);
@@ -369,24 +220,9 @@ template <typename Send> class Engine {
 
  private:
   static constexpr std::size_t max_message_size = 64 * 1024;
-  static bool constant_time_equal(std::string_view lhs,
-                                  std::string_view rhs) noexcept {
-    unsigned int difference = static_cast<unsigned int>(lhs.size() ^ rhs.size());
-    const std::size_t length = std::max(lhs.size(), rhs.size());
-    for (std::size_t i = 0; i < length; ++i) {
-      const unsigned char left =
-          i < lhs.size() ? static_cast<unsigned char>(lhs[i]) : 0U;
-      const unsigned char right =
-          i < rhs.size() ? static_cast<unsigned char>(rhs[i]) : 0U;
-      difference |= static_cast<unsigned int>(left ^ right);
-    }
-    return difference == 0U;
-  }
 
   struct Request {
     std::optional<std::string> op;
-    std::optional<std::string> token;
-    std::optional<std::string> id;
   };
 
   enum class ParseError { none, malformed, missing_op };
@@ -609,11 +445,7 @@ template <typename Send> class Engine {
         skip_whitespace();
 
         std::optional<std::string>* target = nullptr;
-        if (request != nullptr) {
-          if (key == "op") target = &request->op;
-          else if (key == "token") target = &request->token;
-          else if (key == "id") target = &request->id;
-        }
+        if (request != nullptr && key == "op") target = &request->op;
         if (target != nullptr) {
           target->emplace();
           if (!parse_string(**target)) return false;
@@ -697,14 +529,16 @@ template <typename Send> class Engine {
           sender(std::move(sender)),
           admission(std::move(admission)) {}
 
-    void complete(std::string owned_response) {
+    void complete(hyperliquid::PersistedOrderOutcome outcome) {
       if (completed.exchange(true)) return;
+      std::string owned_response = serialize_client_outcome(outcome);
       if (owned_response.empty()) {
-        owned_response = R"({"error":"upstream_invalid_response"})";
+        admission.release();
+        return;
       }
 
-      // Keep the sender and response owned through the entire callback. The
-      // callback runs without the Engine mutex, so it may re-enter Engine.
+      // Keep the sender and serialized committed response owned through the
+      // callback. It runs without the Engine mutex and may re-enter Engine.
       auto retained_sender = sender;
       try {
         if (retained_sender) (*retained_sender)(id, owned_response);
@@ -725,7 +559,6 @@ template <typename Send> class Engine {
     TokenBucket bucket;
     std::shared_ptr<Send> sender;
     std::shared_ptr<const AuthenticatedConnection> authentication;
-    bool legacy_authenticated;
   };
 
   EngineConfig config_;

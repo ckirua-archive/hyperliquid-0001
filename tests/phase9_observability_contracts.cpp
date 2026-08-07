@@ -3,6 +3,7 @@
 #include "metrics.hpp"
 #include "observability.hpp"
 #include "runtime.hpp"
+#include "runtime_wiring.hpp"
 
 #include <boost/asio.hpp>
 #include <functional>
@@ -67,15 +68,11 @@ struct RunningServer {
   asio::io_context io;
   central::HealthHttpServer server;
   std::thread thread;
-  RunningServer(std::function<std::string()> live,
-                std::function<std::string()> ready,
-                std::function<std::string()> metrics,
-                std::size_t max_request_bytes = 256U,
-                central::HealthHttpStatusProvider lifecycle = {})
+  RunningServer(central::HealthHttpProviders providers,
+                std::size_t max_request_bytes = 256U)
       : server(io, central::HealthHttpConfig{"127.0.0.1", 0,
-                                               max_request_bytes},
-                std::move(live), std::move(ready), std::move(metrics),
-                std::move(lifecycle)) {
+                                             max_request_bytes},
+               std::move(providers)) {
     assert(server.start());
     thread = std::thread([this] { io.run(); });
     while (server.port() == 0U) std::this_thread::yield();
@@ -95,50 +92,67 @@ void assert_absent(std::string_view value, std::string_view secret) {
   assert(value.find(secret) == std::string_view::npos);
 }
 
+central::LifecycleSnapshot serving_lifecycle_snapshot(
+    std::uint64_t publication_sequence);
+
+std::shared_ptr<central::LifecycleSnapshot> lifecycle_snapshot(
+    central::LifecycleState state, std::uint64_t publication_sequence) {
+  auto snapshot = std::make_shared<central::LifecycleSnapshot>(
+      serving_lifecycle_snapshot(publication_sequence));
+  snapshot->state = state;
+  snapshot->ready = state == central::LifecycleState::serving;
+  return snapshot;
+}
+
 void test_health_http_lifecycle_and_statuses() {
-  central::HealthState health;
+  auto starting =
+      lifecycle_snapshot(central::LifecycleState::connecting_upstream, 1U);
+  central::HealthState health(starting);
   central::Metrics metrics;
   RunningServer running(
-      [&] { return health.live_json(); }, [&] { return health.readiness_json(); },
-      [&] { return metrics.metrics_json(); }, 256U,
-      [&](std::string_view route) {
-        if (route == "/live") return health.is_live() ? 200 : 503;
-        if (route == "/ready") return health.is_ready() ? 200 : 503;
-        return 200;
-      });
-  const HttpResponse starting_live = request(running.server.port(), "GET", "/live");
+      hyperliquid::runtime_wiring::make_health_http_providers(
+          health, [&] { return metrics.metrics_json(); }));
+  const HttpResponse starting_live =
+      request(running.server.port(), "GET", "/live");
   assert(starting_live.status == 200);
-  assert(starting_live.body == health.live_json());
+  assert(starting_live.body ==
+         health.response(central::HealthRoute::live).body);
   const HttpResponse metric_response =
       request(running.server.port(), "GET", "/metrics");
   assert(metric_response.status == 200);
   assert(metric_response.body == metrics.metrics_json());
 
-  const HttpResponse starting_ready = request(running.server.port(), "GET", "/ready");
+  const HttpResponse starting_ready =
+      request(running.server.port(), "GET", "/ready");
   assert(starting_ready.status == 503);
-  assert(starting_ready.body == health.readiness_json());
+  assert(starting_ready.body ==
+         health.response(central::HealthRoute::ready).body);
 
-  assert(health.mark_ready());
+  assert(health.publish_lifecycle_snapshot(
+      lifecycle_snapshot(central::LifecycleState::serving, 2U)));
   const HttpResponse ready = request(running.server.port(), "GET", "/ready");
   assert(ready.status == 200);
-  assert(ready.body == health.readiness_json());
+  assert(ready.body == health.response(central::HealthRoute::ready).body);
 
-  assert(health.start_draining());
+  assert(health.publish_lifecycle_snapshot(
+      lifecycle_snapshot(central::LifecycleState::draining, 3U)));
   assert(request(running.server.port(), "GET", "/live").status == 200);
   assert(request(running.server.port(), "GET", "/ready").status == 503);
 
-  assert(health.mark_stopped());
+  assert(health.publish_lifecycle_snapshot(
+      lifecycle_snapshot(central::LifecycleState::stopped, 4U)));
   assert(request(running.server.port(), "GET", "/live").status == 503);
   assert(request(running.server.port(), "GET", "/ready").status == 503);
 }
 
 void test_health_http_deterministic_errors_and_stop() {
-  central::HealthState health;
-  RunningServer running([&] { return health.live_json(); },
-                        [&] { return health.readiness_json(); }, [] {
-                          return std::string{"{\"metrics\":true}"};
-                        },
-                        64U);
+  auto starting =
+      lifecycle_snapshot(central::LifecycleState::connecting_upstream, 1U);
+  central::HealthState health(starting);
+  RunningServer running(
+      hyperliquid::runtime_wiring::make_health_http_providers(
+          health, [] { return std::string{"{\"metrics\":true}"}; }),
+      64U);
   const std::uint16_t port = running.server.port();
 
   const HttpResponse not_found = request(port, "GET", "/missing");
@@ -627,7 +641,10 @@ hyperliquid::runtime::Config valid_config() {
   hyperliquid::runtime::Config config;
   config.user = "0123456789abcdef0123456789abcdef01234567";
   config.agent_address = "abcdefabcdefabcdefabcdefabcdefabcdefabcd";
-  config.agent_key = "config-secret-sentinel";
+  config.signer_secret_ref = "secret://vault/trading/signer@version-7";
+  config.durable_database_path = "/var/lib/central-engine/orders.db";
+  config.epoch_ledger_path = "/var/lib/central-engine-epoch/epoch.ledger";
+  config.risk_config_path = "/etc/central-engine/risk.json";
   config.network = hyperliquid::runtime::Network::testnet;
   config.endpoints.info = "https://api.hyperliquid-testnet.xyz/info";
   config.endpoints.exchange = "https://api.hyperliquid-testnet.xyz/exchange";
@@ -655,7 +672,7 @@ void test_runtime_validation_codes_and_secret_redaction() {
   const auto endpoint = validate_config(invalid);
   assert(!endpoint.has_value());
   assert(endpoint.error().code == ConfigErrorCode::invalid_endpoint);
-  assert_absent(endpoint.error().message, invalid.agent_key);
+  assert_absent(endpoint.error().message, invalid.signer_secret_ref);
   assert_absent(endpoint.error().message, "bad host with spaces");
 
   invalid = config;

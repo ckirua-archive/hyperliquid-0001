@@ -1,5 +1,6 @@
 #include "hyperliquid_http.hpp"
 #include "hyperliquid_ws.hpp"
+#include "support/gateway_proof_fixture.hpp"
 
 #include <boost/asio/ip/address_v4.hpp>
 #include <boost/asio/ip/tcp.hpp>
@@ -278,21 +279,28 @@ asio::ssl::context trusted_websocket_context() {
   return context;
 }
 
-hyperliquid::SubmitResult websocket_round_trip(
+hyperliquid::NormalizedOrderOutcome websocket_round_trip(
     LocalTlsWebSocketServer& server, std::string host,
     asio::ssl::context& context) {
   asio::io_context io;
+  test_support::GatewayProofFixture proof_fixture;
   hyperliquid::WebSocketConfig config;
   config.endpoint = {std::move(host), std::to_string(server.port()), "/ws"};
   config.connection_phase_timeout = std::chrono::seconds{2};
   config.request_timeout = std::chrono::seconds{2};
-  std::optional<hyperliquid::SubmitResult> result;
-  hyperliquid::HyperliquidWebSocketGateway gateway(io, context,
-                                                   std::move(config));
-  gateway.submit("{}", "signature",
-                 [&result](hyperliquid::SubmitResult completed) {
-                   result = std::move(completed);
-                 });
+  std::optional<hyperliquid::NormalizedOrderOutcome> result;
+  hyperliquid::HyperliquidWebSocketGateway gateway(
+      io, context, proof_fixture.lifecycle_gate(),
+      proof_fixture.submission_fence(), std::move(config));
+  auto submission_context = test_support::context();
+  auto proofs = proof_fixture.issue(submission_context);
+  gateway.submit(
+      "{}", "signature", std::move(submission_context),
+      std::move(proofs.lifecycle), std::move(proofs.fenced),
+      std::move(proofs.token),
+      [&result](hyperliquid::NormalizedOrderOutcome completed) {
+        result = std::move(completed);
+      });
   io.run();
   assert(result.has_value());
   return std::move(*result);
@@ -341,20 +349,24 @@ void test_websocket_tls_handshake_enforces_sni_hostname_and_chain() {
   LocalTlsWebSocketServer server(3U);
   auto trusted = trusted_websocket_context();
   const auto accepted = websocket_round_trip(server, "localhost", trusted);
-  assert(accepted.ok());
+  assert(accepted.outcome == hyperliquid::CanonicalOrderOutcome::accepted);
 
   auto trusted_wrong_host = trusted_websocket_context();
   const auto wrong_hostname =
       websocket_round_trip(server, "127.0.0.1", trusted_wrong_host);
-  assert(!wrong_hostname.ok());
-  assert(wrong_hostname.category == hyperliquid::FailureCategory::tls);
+  assert(wrong_hostname.outcome ==
+         hyperliquid::CanonicalOrderOutcome::rejected);
+  assert(wrong_hostname.failure_category ==
+         hyperliquid::OutcomeFailureCategory::tls);
 
   asio::ssl::context untrusted(asio::ssl::context::tls_client);
   untrusted.set_verify_mode(asio::ssl::verify_peer);
   const auto untrusted_chain =
       websocket_round_trip(server, "localhost", untrusted);
-  assert(!untrusted_chain.ok());
-  assert(untrusted_chain.category == hyperliquid::FailureCategory::tls);
+  assert(untrusted_chain.outcome ==
+         hyperliquid::CanonicalOrderOutcome::rejected);
+  assert(untrusted_chain.failure_category ==
+         hyperliquid::OutcomeFailureCategory::tls);
 
   server.join();
   assert(server.observed_sni() ==
@@ -367,8 +379,10 @@ void test_websocket_binary_response_is_rejected() {
   LocalTlsWebSocketServer server(1U, true);
   auto trusted = trusted_websocket_context();
   const auto rejected = websocket_round_trip(server, "localhost", trusted);
-  assert(!rejected.ok());
-  assert(rejected.category == hyperliquid::FailureCategory::websocket);
+  assert(rejected.outcome ==
+         hyperliquid::CanonicalOrderOutcome::indeterminate);
+  assert(rejected.failure_category ==
+         hyperliquid::OutcomeFailureCategory::websocket);
   server.join();
   assert(server.upgrades() == 1U);
   assert(server.writes() == 1U);

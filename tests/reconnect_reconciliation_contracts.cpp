@@ -121,13 +121,14 @@ RecoveryRecord recovery_record(
                         std::move(prior)};
 }
 
-OpenOrderRecord open_order(std::string_view client = "client-1",
-                           std::string_view exchange = "exchange-1",
-                           OrderStatus status = OrderStatus::open,
-                           std::uint64_t sequence = 40U) {
-  return OpenOrderRecord{std::string{kAccount}, std::string{client}, status,
-                         std::string{exchange}, 1.0L, 0.0L, 1.0L,
-                         sequence};
+OpenOrderSnapshotRecord open_order(
+    std::string_view client = "client-1",
+    std::string_view exchange = "exchange-1",
+    OrderStatus status = OrderStatus::open,
+    std::uint64_t sequence = 40U) {
+  return OpenOrderSnapshotRecord{
+      std::string{kAccount}, std::string{client}, status,
+      std::string{exchange}, 1.0L, 0.0L, 1.0L, sequence};
 }
 
 OrderEvidence order_evidence(
@@ -159,7 +160,7 @@ OpenOrderQuantityFact open_order_quantity_fact(
 }
 
 AccountStateSnapshot account_state(
-    const std::vector<OpenOrderRecord>& open_orders,
+    const std::vector<OpenOrderSnapshotRecord>& open_orders,
     std::uint64_t watermark = kWatermark) {
   AccountStateSnapshot result;
   result.account = kAccount;
@@ -167,7 +168,7 @@ AccountStateSnapshot account_state(
   result.exchange_watermark = watermark;
   result.fetched_at = kFetchedAt;
   result.coverage = AccountSnapshotCoverage{true, true, true, true, true, true};
-  for (const OpenOrderRecord& order : open_orders) {
+  for (const OpenOrderSnapshotRecord& order : open_orders) {
     result.open_orders.push_back(AccountOpenOrderState{
         ClientOrderKey{principal(), client_order_id(order.client_order_id)},
         exchange_order_id(order.exchange_order_id), 1});
@@ -206,7 +207,7 @@ void add_unknown_reservations(
 }
 
 SnapshotBundle bundle(
-    std::vector<OpenOrderRecord> open_orders,
+    std::vector<OpenOrderSnapshotRecord> open_orders,
     std::vector<OrderEvidence> evidence,
     SnapshotQueryCoverage open_coverage = {32U, 1U, true},
     SnapshotQueryCoverage evidence_coverage = {32U, 1U, true},

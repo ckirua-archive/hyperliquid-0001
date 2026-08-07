@@ -478,7 +478,7 @@ class ResponseHarness final {
   }
 
   hyperliquid::WebSocketResponseHandling handle(std::string frame) {
-    return gateway_.handle_response(frame);
+    return hyperliquid::WebSocketResponseParserTestHarness::ingest(gateway_, frame);
   }
 
   static std::string frame(std::string_view members) {

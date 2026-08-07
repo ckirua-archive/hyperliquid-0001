@@ -99,6 +99,7 @@ struct BearerCredential {
   std::chrono::system_clock::time_point not_before;
   std::chrono::system_clock::time_point expires_at;
   CredentialStatus status{CredentialStatus::active};
+  bool can_operate{false};
 };
 
 struct LegacyCredential {
@@ -138,15 +139,18 @@ using AuthTimeSource =
 // The registry file is opened without following a final symlink. It must be a
 // regular file owned by root or the effective user, must not be group- or
 // world-writable, and is read through the same descriptor that was validated.
-// Its bounded format contains exactly six whitespace-separated fields per line:
-// credential_id, principal_id, SHA-256 hex digest, not_before Unix seconds,
-// expires_at Unix seconds, and active|disabled|revoked.
+// Its bounded format contains exactly seven whitespace-separated fields per
+// line: credential_id, principal_id, SHA-256 hex digest, not_before Unix
+// seconds, expires_at Unix seconds, active|disabled|revoked, and true|false
+// for the explicit risk-operator capability.
 [[nodiscard]] CredentialRegistryLoad load_credential_registry_file(
     const std::filesystem::path& path) noexcept;
 
 struct ClientAuthConfig {
   AuthMode mode{AuthMode::proxy_mtls};
   std::optional<std::uint32_t> trusted_proxy_uid;
+  // Proxy-authenticated principals are non-operators unless explicitly listed.
+  std::vector<PrincipalId> proxy_operator_principals;
   std::optional<LegacyCredential> legacy_credential;
   std::chrono::seconds max_session_lifetime{std::chrono::hours{24}};
 };

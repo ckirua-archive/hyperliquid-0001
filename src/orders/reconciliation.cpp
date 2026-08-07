@@ -249,7 +249,7 @@ OpenOrderSnapshotParseResult parse_open_orders_snapshot(
     return std::unexpected(error(OpenOrderSnapshotErrorCode::oversized_response,
                                   "snapshot has too many orders"));
 
-  std::vector<OpenOrderRecord> result;
+  std::vector<OpenOrderSnapshotRecord> result;
   result.reserve(orders->size());
   for (const Json& object : *orders) {
     if (!object.is_object())
@@ -302,7 +302,7 @@ OpenOrderSnapshotParseResult parse_open_orders_snapshot(
       return std::unexpected(error(OpenOrderSnapshotErrorCode::invalid_status,
                                     "order status is invalid or terminal"));
 
-    OpenOrderRecord record;
+    OpenOrderSnapshotRecord record;
     record.account = account;
     record.client_order_id = *client;
     record.exchange_order_id = *exchange;
@@ -549,7 +549,7 @@ validate_bundle(const SnapshotBundle& bundle,
   std::unordered_map<std::string_view, std::string_view> open_by_exchange;
   open_by_exchange.reserve(bundle.open_orders.size());
   for (std::size_t index = 0U; index < bundle.open_orders.size(); ++index) {
-    const OpenOrderRecord& current = bundle.open_orders[index];
+    const OpenOrderSnapshotRecord& current = bundle.open_orders[index];
     const auto client = ClientOrderId::parse(current.client_order_id);
     const auto exchange = ExchangeOrderId::parse(current.exchange_order_id);
     if (current.account != bundle.account || !client || !exchange ||
@@ -759,7 +759,7 @@ classify_recovery(const SnapshotBundle& bundle,
       evidence_it == validated.evidence_by_client.end()
           ? nullptr
           : &bundle.order_evidence[evidence_it->second];
-  const OpenOrderRecord* open =
+  const OpenOrderSnapshotRecord* open =
       open_it == validated.open_by_client.end()
           ? nullptr
           : &bundle.open_orders[open_it->second];
@@ -1035,9 +1035,24 @@ std::optional<ReconciliationResult> ReconciliationCoordinator::reconcile(
     last_error_ = parsed.error();
     return std::nullopt;
   }
-  // Parsing and all validation completed before this call, so a failed parse
-  // can never partially mutate the state model.
-  return OrderGatewayAdapter::reconcile(model_, *parsed);
+  // Parsing and validation complete before state mutation. The legacy binary
+  // snapshot is projected directly here; canonical recovery uses the exact
+  // decimal observations above through normalize_reconciliation().
+  std::vector<OrderRecord> records;
+  records.reserve(parsed->size());
+  for (const auto& open_order : *parsed) {
+    OrderRecord record;
+    record.account = open_order.account;
+    record.client_order_id = open_order.client_order_id;
+    record.status = open_order.status;
+    record.exchange_order_id = open_order.exchange_order_id;
+    record.quantity = open_order.quantity;
+    record.filled_quantity = open_order.filled_quantity;
+    record.remaining_quantity = open_order.remaining_quantity;
+    record.sequence = open_order.sequence;
+    records.push_back(std::move(record));
+  }
+  return model_.reconcile(records);
 }
 
 }  // namespace hyperliquid

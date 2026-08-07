@@ -284,6 +284,33 @@ CREATE TABLE recovery_checkpoint (
   return code == SQLITE_OK ? finalize_code : code;
 }
 
+int create_risk_schema(sqlite3* database) noexcept {
+  return execute(database, R"SQL(
+CREATE TABLE IF NOT EXISTS risk_ledger_meta (
+  singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+  generation INTEGER NOT NULL CHECK (generation >= 0),
+  policy_epoch INTEGER NOT NULL CHECK (policy_epoch >= 0)
+) STRICT;
+INSERT OR IGNORE INTO risk_ledger_meta(singleton,generation,policy_epoch)
+  VALUES(1,0,0);
+CREATE TABLE IF NOT EXISTS risk_reservation_deltas (
+  reservation_id TEXT NOT NULL,
+  asset INTEGER NOT NULL,
+  worst_case_sign INTEGER NOT NULL CHECK (worst_case_sign BETWEEN 0 AND 2),
+  worst_case_magnitude TEXT NOT NULL,
+  reserved_reference_notional TEXT NOT NULL,
+  open_order_count INTEGER NOT NULL CHECK (open_order_count >= 0),
+  released_reference_notional TEXT NOT NULL,
+  released_open_order_count INTEGER NOT NULL
+    CHECK (released_open_order_count >= 0),
+  reduce_only INTEGER NOT NULL CHECK (reduce_only IN (0,1)),
+  PRIMARY KEY(reservation_id,asset),
+  FOREIGN KEY(reservation_id) REFERENCES risk_reservations(reservation_id)
+    ON DELETE CASCADE
+) WITHOUT ROWID, STRICT;
+)SQL");
+}
+
 using SchemaDefinition = std::array<std::string, 4>;
 
 int read_schema_definitions(
@@ -326,6 +353,7 @@ int validate_canonical_schema(sqlite3* database) noexcept {
                              nullptr);
   if (code == SQLITE_OK) code = create_version_one(canonical);
   if (code == SQLITE_OK) code = migrate_to_version_three(canonical, 0);
+  if (code == SQLITE_OK) code = create_risk_schema(canonical);
   std::vector<SchemaDefinition> expected;
   std::vector<SchemaDefinition> actual;
   if (code == SQLITE_OK) code = read_schema_definitions(canonical, &expected);
@@ -464,6 +492,10 @@ int migrate_sqlite_schema(sqlite3* database, std::string_view network,
     code = migrate_to_version_three(database, now_ms);
     if (code != SQLITE_OK) { rollback(); return code; }
   }
+  // Additive risk-authority state. It remains part of the account-bound
+  // database and is created inside the same exclusive migration transaction.
+  code = create_risk_schema(database);
+  if (code != SQLITE_OK) { rollback(); return code; }
 
   code = sqlite3_prepare_v2(database,
       "UPDATE schema_meta SET fence_epoch=?,fence_counter=0,migrated_at_ms=? "

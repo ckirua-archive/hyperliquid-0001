@@ -1,5 +1,5 @@
 #include "account_state.hpp"
-#include "order_gateway_adapter.hpp"
+#include "reconciliation.hpp"
 
 #include <cassert>
 #include <cstdint>
@@ -11,8 +11,6 @@
 
 namespace {
 
-using hyperliquid::OpenOrderRecord;
-using hyperliquid::OrderGatewayAdapter;
 using hyperliquid::OrderStateModel;
 using hyperliquid::OrderStatus;
 
@@ -36,64 +34,38 @@ using hyperliquid::risk::Decimal18;
 using hyperliquid::risk::DecimalSign;
 using hyperliquid::risk::SignedDecimal18;
 
-OpenOrderRecord order(const char* account, const char* client_id,
-                      const char* exchange_id, OrderStatus status,
-                      long double quantity, long double filled,
-                      long double remaining, std::uint64_t sequence) {
-  OpenOrderRecord result;
-  result.account = account;
-  result.client_order_id = client_id;
-  result.exchange_order_id = exchange_id;
-  result.status = status;
-  result.quantity = quantity;
-  result.filled_quantity = filled;
-  result.remaining_quantity = remaining;
-  result.sequence = sequence;
-  return result;
-}
-
-void test_adapter_reconciles_add_update_remove_and_rejects_bad_keys() {
+void test_coordinator_reconciles_add_update_remove_and_rejects_bad_keys() {
   OrderStateModel model;
-  const std::vector<OpenOrderRecord> initial = {
-      order("acct-a", "client-a", "exchange-a", OrderStatus::open,
-            10.0L, 0.0L, 10.0L, 1U),
-  };
+  std::string response =
+      R"([{"cloid":"client-a","oid":"exchange-a","origSz":"10","sz":"10","filledSz":"0","status":"open","sequence":1}])";
+  hyperliquid::ReconciliationCoordinator coordinator(
+      model, [&response](std::string) { return response; });
 
-  const auto seeded = OrderGatewayAdapter::reconcile(model, initial);
-  assert(seeded.converged());
-  assert(seeded.added.size() == 1U);
-  assert(seeded.removed.empty());
-  assert(seeded.updated.empty());
+  const auto seeded = coordinator.reconcile("acct-a");
+  assert(seeded.has_value());
+  assert(seeded->converged());
+  assert(seeded->added.size() == 1U);
+  assert(seeded->removed.empty());
+  assert(seeded->updated.empty());
   assert(model.size() == 1U);
   const auto seeded_record = model.get("acct-a", "client-a");
   assert(seeded_record.has_value());
   assert(seeded_record->revision == 1U);
   assert(seeded_record->status == OrderStatus::open);
 
-  const std::vector<OpenOrderRecord> snapshot = {
-      order("acct-a", "client-a", "exchange-a", OrderStatus::partially_filled,
-            10.0L, 3.0L, 7.0L, 2U),
-      order("acct-b", "client-b", "exchange-b", OrderStatus::open,
-            4.0L, 0.0L, 4.0L, 4U),
-      // Duplicate keys are resolved by a deterministic complete-record rank;
-      // the partial fill must win over the open duplicate.
-      order("acct-b", "client-b", "exchange-b", OrderStatus::partially_filled,
-            4.0L, 2.0L, 2.0L, 5U),
-      order("", "missing-account", "exchange-invalid", OrderStatus::open,
-            1.0L, 0.0L, 1.0L, 1U),
-  };
-
-  const auto reconciled = OrderGatewayAdapter::reconcile(model, snapshot);
-  assert(!reconciled.converged());
-  assert(reconciled.rejected.size() == 1U);
-  assert(reconciled.rejected.front().account.empty());
-  assert(reconciled.added.size() == 1U);
-  assert(reconciled.added.front().client_order_id == "client-b");
-  assert(reconciled.updated.size() == 1U);
-  assert(reconciled.updated.front().before.status == OrderStatus::open);
-  assert(reconciled.updated.front().after.status == OrderStatus::partially_filled);
-  assert(reconciled.updated.front().after.filled_quantity == 3.0L);
-  assert(reconciled.updated.front().after.revision == 2U);
+  response =
+      R"([{"cloid":"client-a","oid":"exchange-a","origSz":"10","sz":"7","filledSz":"3","status":"partially_filled","sequence":2},{"cloid":"client-b","oid":"exchange-b","origSz":"4","sz":"2","filledSz":"2","status":"partially_filled","sequence":5}])";
+  const auto reconciled = coordinator.reconcile("acct-a");
+  assert(reconciled.has_value());
+  assert(reconciled->converged());
+  assert(reconciled->added.size() == 1U);
+  assert(reconciled->added.front().client_order_id == "client-b");
+  assert(reconciled->updated.size() == 1U);
+  assert(reconciled->updated.front().before.status == OrderStatus::open);
+  assert(reconciled->updated.front().after.status ==
+         OrderStatus::partially_filled);
+  assert(reconciled->updated.front().after.filled_quantity == 3.0L);
+  assert(reconciled->updated.front().after.revision == 2U);
   assert(model.size() == 2U);
 
   const auto updated = model.get("acct-a", "client-a");
@@ -101,42 +73,51 @@ void test_adapter_reconciles_add_update_remove_and_rejects_bad_keys() {
   assert(updated->status == OrderStatus::partially_filled);
   assert(updated->filled_quantity == 3.0L);
   assert(updated->revision == 2U);
-  const auto duplicate_winner = model.get("acct-b", "client-b");
-  assert(duplicate_winner.has_value());
-  assert(duplicate_winner->status == OrderStatus::partially_filled);
-  assert(duplicate_winner->filled_quantity == 2.0L);
-  assert(duplicate_winner->sequence == 5U);
+  const auto second = model.get("acct-a", "client-b");
+  assert(second.has_value());
+  assert(second->status == OrderStatus::partially_filled);
+  assert(second->filled_quantity == 2.0L);
+  assert(second->sequence == 5U);
 
-  const std::vector<OpenOrderRecord> valid_snapshot(snapshot.begin(), snapshot.end() - 1);
-  const auto idempotent = OrderGatewayAdapter::reconcile(model, valid_snapshot);
-  assert(idempotent.empty());
+  const auto idempotent = coordinator.reconcile("acct-a");
+  assert(idempotent.has_value());
+  assert(idempotent->empty());
   assert(model.size() == 2U);
 
-  const auto removed = OrderGatewayAdapter::reconcile(
-      model, std::vector<OpenOrderRecord>{});
-  assert(removed.converged());
-  assert(removed.added.empty());
-  assert(removed.updated.empty());
-  assert(removed.rejected.empty());
-  assert(removed.removed.size() == 2U);
+  response =
+      R"([{"cloid":"","oid":"exchange-invalid","origSz":"1","sz":"1","status":"open","sequence":1}])";
+  const auto rejected = coordinator.reconcile("acct-a");
+  assert(!rejected.has_value());
+  assert(coordinator.last_error().has_value());
+  assert(coordinator.last_error()->code ==
+         hyperliquid::OpenOrderSnapshotErrorCode::invalid_identity);
+  assert(model.size() == 2U);
+
+  response = "[]";
+  const auto removed = coordinator.reconcile("acct-a");
+  assert(removed.has_value());
+  assert(removed->converged());
+  assert(removed->added.empty());
+  assert(removed->updated.empty());
+  assert(removed->rejected.empty());
+  assert(removed->removed.size() == 2U);
   assert(model.size() == 0U);
 }
 
-void test_reconciliation_input_preserves_typed_snapshot_fields() {
-  const std::vector<OpenOrderRecord> input = {
-      order("acct", "client", "exchange", OrderStatus::open,
-            12.5L, 1.25L, 11.25L, 8U),
-  };
-  const auto records = OrderGatewayAdapter::reconciliation_input(input);
-  assert(records.size() == 1U);
-  assert(records.front().account == "acct");
-  assert(records.front().client_order_id == "client");
-  assert(records.front().exchange_order_id == "exchange");
-  assert(records.front().status == OrderStatus::open);
-  assert(records.front().quantity == 12.5L);
-  assert(records.front().filled_quantity == 1.25L);
-  assert(records.front().remaining_quantity == 11.25L);
-  assert(records.front().sequence == 8U);
+void test_snapshot_parser_preserves_typed_fields() {
+  const auto records = hyperliquid::parse_open_orders_snapshot(
+      R"([{"cloid":"client","oid":"exchange","origSz":"12.5","sz":"11.25","filledSz":"1.25","status":"open","sequence":8}])",
+      "acct");
+  assert(records.has_value());
+  assert(records->size() == 1U);
+  assert(records->front().account == "acct");
+  assert(records->front().client_order_id == "client");
+  assert(records->front().exchange_order_id == "exchange");
+  assert(records->front().status == OrderStatus::open);
+  assert(records->front().quantity == 12.5L);
+  assert(records->front().filled_quantity == 1.25L);
+  assert(records->front().remaining_quantity == 11.25L);
+  assert(records->front().sequence == 8U);
 }
 
 template <typename Identifier>
@@ -296,8 +277,8 @@ void test_account_state_is_monotonic_contradiction_safe_and_retains_unknown() {
 }  // namespace
 
 int main() {
-  test_adapter_reconciles_add_update_remove_and_rejects_bad_keys();
-  test_reconciliation_input_preserves_typed_snapshot_fields();
+  test_coordinator_reconciles_add_update_remove_and_rejects_bad_keys();
+  test_snapshot_parser_preserves_typed_fields();
   test_account_state_requires_one_complete_exact_fresh_snapshot();
   test_account_state_is_monotonic_contradiction_safe_and_retains_unknown();
 }

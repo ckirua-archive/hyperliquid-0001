@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cstring>
 #include <limits>
 #include <mutex>
@@ -9,8 +10,14 @@
 #include <ostream>
 #include <utility>
 #include <type_traits>
+#include <vector>
+
+#include <nlohmann/json.hpp>
+#include <openssl/evp.h>
 
 #include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 namespace hyperliquid::runtime {
@@ -717,6 +724,245 @@ void RefreshingSecret::begin_drain() noexcept {
 
 std::ostream& operator<<(std::ostream& stream, const RefreshingSecret&) {
   return stream << "<refreshing-secret:redacted>";
+}
+
+namespace {
+
+class SocketDescriptor final {
+ public:
+  explicit SocketDescriptor(int descriptor) noexcept : descriptor_(descriptor) {}
+  ~SocketDescriptor() {
+    if (descriptor_ >= 0) (void)::close(descriptor_);
+  }
+  SocketDescriptor(const SocketDescriptor&) = delete;
+  SocketDescriptor& operator=(const SocketDescriptor&) = delete;
+  [[nodiscard]] int get() const noexcept { return descriptor_; }
+
+ private:
+  int descriptor_;
+};
+
+[[nodiscard]] bool valid_agent_config(
+    const WorkloadSecretProviderConfig& config) noexcept {
+  constexpr std::string_view prefix{"unix:"};
+  if (!config.unix_endpoint.starts_with(prefix)) return false;
+  const std::string_view path =
+      std::string_view{config.unix_endpoint}.substr(prefix.size());
+  if (path.empty() || path.front() != '/' ||
+      path.size() >= sizeof(sockaddr_un::sun_path) ||
+      config.audience.empty() || config.audience.size() > 256U ||
+      config.request_timeout <= std::chrono::milliseconds::zero() ||
+      config.request_timeout > std::chrono::seconds{30} ||
+      config.max_response_bytes < 256U ||
+      config.max_response_bytes > 128U * 1024U) {
+    return false;
+  }
+  return std::ranges::all_of(config.audience, [](char raw) {
+    const auto value = static_cast<unsigned char>(raw);
+    return value >= 0x21U && value <= 0x7eU;
+  });
+}
+
+[[nodiscard]] SecretErrorCode provider_error_code(
+    std::string_view code) noexcept {
+  if (code == "access_denied") return SecretErrorCode::access_denied;
+  if (code == "not_found") return SecretErrorCode::not_found;
+  if (code == "invalid_material") return SecretErrorCode::invalid_material;
+  if (code == "expired") return SecretErrorCode::expired;
+  return SecretErrorCode::provider_unavailable;
+}
+
+using AgentResponse = std::expected<nlohmann::json, SecretError>;
+
+[[nodiscard]] AgentResponse agent_request(
+    const WorkloadSecretProviderConfig& config, const SecretRef& reference,
+    std::string_view operation) {
+  nlohmann::json request{{"operation", operation},
+                         {"provider", reference.provider()},
+                         {"path", reference.path()},
+                         {"version", reference.version()},
+                         {"audience", config.audience}};
+  std::string wire = request.dump();
+  if (wire.size() > 2048U)
+    return std::unexpected(error(SecretErrorCode::invalid_reference));
+  wire.push_back('\n');
+
+  const int raw_descriptor =
+      ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (raw_descriptor < 0)
+    return std::unexpected(error(SecretErrorCode::provider_unavailable));
+  SocketDescriptor descriptor{raw_descriptor};
+  const auto timeout_microseconds =
+      std::chrono::duration_cast<std::chrono::microseconds>(
+          config.request_timeout);
+  const timeval timeout{
+      static_cast<time_t>(timeout_microseconds.count() / 1'000'000),
+      static_cast<suseconds_t>(timeout_microseconds.count() % 1'000'000)};
+  if (::setsockopt(descriptor.get(), SOL_SOCKET, SO_RCVTIMEO, &timeout,
+                   sizeof(timeout)) != 0 ||
+      ::setsockopt(descriptor.get(), SOL_SOCKET, SO_SNDTIMEO, &timeout,
+                   sizeof(timeout)) != 0) {
+    return std::unexpected(error(SecretErrorCode::provider_unavailable));
+  }
+
+  sockaddr_un address{};
+  address.sun_family = AF_UNIX;
+  const std::string_view path =
+      std::string_view{config.unix_endpoint}.substr(5U);
+  std::memcpy(address.sun_path, path.data(), path.size());
+  address.sun_path[path.size()] = '\0';
+  if (::connect(descriptor.get(), reinterpret_cast<sockaddr*>(&address),
+                sizeof(address)) != 0) {
+    return std::unexpected(error(SecretErrorCode::provider_unavailable));
+  }
+
+  std::size_t sent = 0U;
+  while (sent < wire.size()) {
+    const ssize_t count =
+        ::send(descriptor.get(), wire.data() + sent, wire.size() - sent,
+               MSG_NOSIGNAL);
+    if (count < 0 && errno == EINTR) continue;
+    if (count <= 0)
+      return std::unexpected(error(SecretErrorCode::provider_unavailable));
+    sent += static_cast<std::size_t>(count);
+  }
+
+  std::string response;
+  response.reserve(std::min<std::size_t>(config.max_response_bytes, 4096U));
+  std::array<char, 4096> buffer{};
+  bool complete = false;
+  while (!complete) {
+    const ssize_t count =
+        ::recv(descriptor.get(), buffer.data(), buffer.size(), 0);
+    if (count < 0 && errno == EINTR) continue;
+    if (count < 0)
+      return std::unexpected(error(SecretErrorCode::provider_unavailable));
+    if (count == 0) break;
+    const std::size_t received = static_cast<std::size_t>(count);
+    if (received > config.max_response_bytes ||
+        response.size() > config.max_response_bytes - received)
+      return std::unexpected(error(SecretErrorCode::invalid_material));
+    const auto newline =
+        std::find(buffer.begin(), buffer.begin() + count, '\n');
+    response.append(buffer.data(),
+                    static_cast<std::size_t>(newline - buffer.begin()));
+    complete = newline != buffer.begin() + count;
+  }
+  if (response.empty() || !complete)
+    return std::unexpected(error(SecretErrorCode::provider_unavailable));
+
+  auto parsed = nlohmann::json::parse(response, nullptr, false);
+  if (parsed.is_discarded() || !parsed.is_object())
+    return std::unexpected(error(SecretErrorCode::invalid_material));
+  if (!parsed.value("ok", false)) {
+    if (!parsed.contains("error") || !parsed["error"].is_string())
+      return std::unexpected(error(SecretErrorCode::provider_unavailable));
+    return std::unexpected(
+        error(provider_error_code(parsed["error"].get_ref<const std::string&>())));
+  }
+  return parsed;
+}
+
+[[nodiscard]] std::expected<std::vector<std::byte>, SecretError> decode_base64(
+    std::string_view encoded) {
+  if (encoded.empty() || encoded.size() > 88U * 1024U ||
+      encoded.size() % 4U != 0U) {
+    return std::unexpected(error(SecretErrorCode::invalid_material));
+  }
+  std::vector<unsigned char> decoded(encoded.size() / 4U * 3U);
+  const int count = EVP_DecodeBlock(
+      decoded.data(), reinterpret_cast<const unsigned char*>(encoded.data()),
+      static_cast<int>(encoded.size()));
+  if (count < 0)
+    return std::unexpected(error(SecretErrorCode::invalid_material));
+  std::size_t size = static_cast<std::size_t>(count);
+  if (encoded.ends_with("==")) {
+    size -= 2U;
+  } else if (encoded.ends_with("=")) {
+    --size;
+  }
+  if (size == 0U || size > LockedBytes::max_size)
+    return std::unexpected(error(SecretErrorCode::invalid_material));
+  std::vector<std::byte> result(size);
+  std::memcpy(result.data(), decoded.data(), size);
+  OPENSSL_cleanse(decoded.data(), decoded.size());
+  return result;
+}
+
+class WorkloadIdentitySecretProvider final : public SecretProvider {
+ public:
+  explicit WorkloadIdentitySecretProvider(WorkloadSecretProviderConfig config)
+      : config_(std::move(config)) {}
+
+  [[nodiscard]] SecretAccessMethod access_method() const noexcept override {
+    return SecretAccessMethod::workload_identity;
+  }
+
+  [[nodiscard]] std::expected<SecretMaterial, SecretError> fetch(
+      const SecretRef& reference) override {
+    auto response = agent_request(config_, reference, "fetch");
+    if (!response) return std::unexpected(response.error());
+    auto fields = response_fields(*response, reference);
+    if (!fields) return std::unexpected(fields.error());
+    if (!response->contains("material_base64") ||
+        !(*response)["material_base64"].is_string()) {
+      return std::unexpected(error(SecretErrorCode::invalid_material));
+    }
+    auto decoded = decode_base64(
+        (*response)["material_base64"].get_ref<const std::string&>());
+    if (!decoded) return std::unexpected(decoded.error());
+    auto locked = LockedBytes::take(*decoded);
+    if (!locked) return std::unexpected(locked.error());
+    return SecretMaterial::create(std::move(*locked), std::move(fields->first),
+                                  fields->second);
+  }
+
+  [[nodiscard]] std::expected<SecretMetadata, SecretError> metadata(
+      const SecretRef& reference) override {
+    auto response = agent_request(config_, reference, "metadata");
+    if (!response) return std::unexpected(response.error());
+    auto fields = response_fields(*response, reference);
+    if (!fields) return std::unexpected(fields.error());
+    return SecretMetadata::create(std::move(fields->first), fields->second);
+  }
+
+ private:
+  using ResponseFields = std::pair<std::string, SecretTime>;
+
+  [[nodiscard]] static std::expected<ResponseFields, SecretError>
+  response_fields(const nlohmann::json& response, const SecretRef& reference) {
+    if (!response.contains("version") || !response["version"].is_string() ||
+        !response.contains("expires_at_unix_ms") ||
+        !response["expires_at_unix_ms"].is_number_integer()) {
+      return std::unexpected(error(SecretErrorCode::invalid_material));
+    }
+    std::string version = response["version"].get<std::string>();
+    if (version != reference.version())
+      return std::unexpected(error(SecretErrorCode::invalid_material));
+    const std::int64_t expires =
+        response["expires_at_unix_ms"].get<std::int64_t>();
+    const auto expires_at =
+        SecretTime{std::chrono::milliseconds{expires}};
+    if (expires <= 0 || expires_at <= std::chrono::system_clock::now())
+      return std::unexpected(error(SecretErrorCode::expired));
+    return ResponseFields{std::move(version), expires_at};
+  }
+
+  WorkloadSecretProviderConfig config_;
+};
+
+}  // namespace
+
+std::expected<std::shared_ptr<SecretProvider>, SecretError>
+make_workload_identity_secret_provider(WorkloadSecretProviderConfig config) {
+  if (!valid_agent_config(config))
+    return std::unexpected(error(SecretErrorCode::invalid_reference));
+  try {
+    return std::shared_ptr<SecretProvider>{
+        std::make_shared<WorkloadIdentitySecretProvider>(std::move(config))};
+  } catch (...) {
+    return std::unexpected(error(SecretErrorCode::allocation_failure));
+  }
 }
 
 }  // namespace hyperliquid::runtime
