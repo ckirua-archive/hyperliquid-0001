@@ -1,0 +1,28 @@
+{
+  "cancel": {
+    "error": null,
+    "ok": true,
+    "outcome": "canceled"
+  },
+  "cleanup": {
+    "cancel_attempted": true,
+    "cancel_confirmed": true,
+    "reconciled_absent": true
+  },
+  "place": {
+    "error": null,
+    "exchange_order_id": 512338282890,
+    "ok": true,
+    "outcome": "open"
+  },
+  "plan": {
+    "asset": 0,
+    "coin": "BTC",
+    "mid": "65029.5",
+    "notional": "10.53468",
+    "price": "58526",
+    "side": "buy",
+    "size": "0.00018"
+  },
+  "success": true
+}

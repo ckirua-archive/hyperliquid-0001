@@ -45,3 +45,19 @@ Follow DV3 in `plans/production-readiness/README.md` and
 `plans/platform/dv-remaining-gates.md`: one non-marketable order, cancel,
 reconcile, 30-minute hold, archive `mainnet-canary-result.json` before raising
 ceilings.
+
+## Local mainnet lab + notebook
+
+Long-lived engine for interactive place/cancel (same HIP3→HL mapping as the canary):
+
+```bash
+# Start (writes /tmp/hl-engine-lab.json; token only in lab dir client.token)
+python3 scripts/local_mainnet_lab.py start --live --startup-timeout 120
+
+# Notebook: notebooks/place_cancel_canary.ipynb (~$10 non-marketable buy + cancel)
+
+# Stop
+python3 scripts/local_mainnet_lab.py stop
+```
+
+One-shot canary (starts engine, place+cancel, exits): `scripts/local_mainnet_canary.py --live`.
