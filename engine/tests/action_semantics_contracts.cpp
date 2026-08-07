@@ -120,24 +120,24 @@ void test_exact_deterministic_action_payloads() {
   assert(!hyperliquid::amend_payload(hyperliquid::AmendRequest{42, first}, payload)
               .has_value());
   assert(payload ==
-         R"({"action":"batchModify","modifies":[{"oid":42,"order":{"a":7,"b":true,"p":"100.50","s":"2.0","r":true,"t":{"limit":{"tif":"Ioc"}}}}]})");
+         R"({"type":"batchModify","modifies":[{"oid":42,"order":{"a":7,"b":true,"p":"100.50","s":"2.0","r":true,"t":{"limit":{"tif":"Ioc"}}}}]})");
 
   assert(!hyperliquid::batch_order_payload(BatchOrderRequest{{first, second}}, payload)
               .has_value());
   assert(payload ==
-         R"({"action":"order","orders":[{"a":7,"b":true,"p":"100.50","s":"2.0","r":true,"t":{"limit":{"tif":"Ioc"}}},{"a":8,"b":false,"p":"99","s":"3","r":false,"t":{"limit":{"tif":"Alo"}}}],"grouping":"na"})");
+         R"({"type":"order","orders":[{"a":7,"b":true,"p":"100.50","s":"2.0","r":true,"t":{"limit":{"tif":"Ioc"}}},{"a":8,"b":false,"p":"99","s":"3","r":false,"t":{"limit":{"tif":"Alo"}}}],"grouping":"na"})");
 
   assert(!hyperliquid::batch_cancel_payload(
                BatchCancelRequest{{hyperliquid::CancelRequest{7, 42},
                                    hyperliquid::CancelRequest{8, 43}}},
                payload)
               .has_value());
-  assert(payload == R"({"action":"cancel","cancels":[{"a":7,"o":42},{"a":8,"o":43}]})");
+  assert(payload == R"({"type":"cancel","cancels":[{"a":7,"o":42},{"a":8,"o":43}]})");
 
   assert(!hyperliquid::modify_payload(hyperliquid::ModifyRequest{42, first}, payload)
               .has_value());
   assert(payload ==
-         R"({"action":"batchModify","modifies":[{"oid":42,"order":{"a":7,"b":true,"p":"100.50","s":"2.0","r":true,"t":{"limit":{"tif":"Ioc"}}}}]})");
+         R"({"type":"batchModify","modifies":[{"oid":42,"order":{"a":7,"b":true,"p":"100.50","s":"2.0","r":true,"t":{"limit":{"tif":"Ioc"}}}}]})");
   assert(!hyperliquid::batch_place_payload(BatchOrderRequest{{first}}, payload)
               .has_value());
 }

@@ -318,7 +318,12 @@ void append_named_string(std::string& output, std::string_view name,
 
 [[nodiscard]] bool validate_normalized(
     const hyperliquid::NormalizedOrderOutcome& normalized) {
-  if (normalized.correlation.transport_id == 0U ||
+  // Local pre-submit rejects never reach the gateway, so transport_id stays 0.
+  const bool allow_zero_transport =
+      normalized.source == hyperliquid::OutcomeSource::local_pre_submit &&
+      normalized.outcome == hyperliquid::CanonicalOrderOutcome::rejected;
+  if ((!allow_zero_transport &&
+       normalized.correlation.transport_id == 0U) ||
       (normalized.exchange_sequence.has_value() &&
        *normalized.exchange_sequence == 0U) ||
       !valid_identifier(normalized.correlation.request_id) ||

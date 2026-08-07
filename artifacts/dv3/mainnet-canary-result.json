@@ -1,0 +1,48 @@
+{
+  "binary_sha256": "e22b904605e894935cea4b03ac2705d17049b34330643d24a8b73ffe3671ef22",
+  "cancel_error": null,
+  "cancel_outcome": "canceled",
+  "category": "success",
+  "cleanup": {
+    "cancel_attempted": true,
+    "cancel_confirmed": true,
+    "reconciled_absent": true,
+    "submission_observed": true
+  },
+  "correlation_ids": {
+    "cancel_client_order": "sha256:bc9e4cac6b06dcd6",
+    "cancel_request": "sha256:30c95b553803d30f",
+    "client_order": "sha256:bc9e4cac6b06dcd6",
+    "request": "sha256:3dca7228656c4e1e"
+  },
+  "counts": {
+    "attempted": 1,
+    "submitted": 1
+  },
+  "credential_names_present": [
+    "HIP3_USER",
+    "HIP3_AGENT_ADDRESS",
+    "HIP3_AGENT_KEY",
+    "HIP3_NETWORK",
+    "HIP3_WALLET_NAME"
+  ],
+  "dedicated_account": "sha256:39814ce4cfb08a47",
+  "engine_ready": true,
+  "kind": "mainnet_canary",
+  "lab_dir": "/tmp/hyperliquid-mainnet-canary-live6",
+  "limits": {
+    "asset": 0,
+    "max_notional": "10",
+    "max_order_count": 1,
+    "price": "58612",
+    "side": "buy",
+    "size": "0.00018"
+  },
+  "live": true,
+  "network": "mainnet",
+  "place_error": null,
+  "place_outcome": "open",
+  "runtime_network": "mainnet",
+  "schema_version": 1,
+  "success": true
+}

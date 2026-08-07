@@ -166,11 +166,11 @@ void test_json_escaping_and_payloads() {
   std::string payload;
   assert(!hyperliquid::order_payload(order, payload).has_value());
   assert(payload ==
-         R"({"action":"order","orders":[{"a":7,"b":true,"p":"100.50","s":"2.0","r":true,"t":{"limit":{"tif":"Ioc"}}}],"grouping":"na"})");
+         R"({"type":"order","orders":[{"a":7,"b":true,"p":"100.50","s":"2.0","r":true,"t":{"limit":{"tif":"Ioc"}}}],"grouping":"na"})");
 
   hyperliquid::CancelRequest cancel{7, 99};
   assert(!hyperliquid::cancel_payload(cancel, payload).has_value());
-  assert(payload == R"({"action":"cancel","cancels":[{"a":7,"o":99}]})");
+  assert(payload == R"({"type":"cancel","cancels":[{"a":7,"o":99}]})");
 
   assert(hyperliquid::validate(hyperliquid::OrderRequest{-1, true, "1", "1", false, "Gtc"})
              ->code == hyperliquid::ErrorCode::invalid_asset);
@@ -182,7 +182,7 @@ void test_json_escaping_and_payloads() {
 
 void test_signed_action_signature_shape() {
   using namespace hyperliquid;
-  constexpr std::string_view action_json = R"({"action":"order"})";
+  constexpr std::string_view action_json = R"({"type":"order"})";
 
   const auto reject_signature = [&](std::string signature_json) {
     const auto result =
@@ -216,7 +216,7 @@ void test_signed_action_envelope_guards() {
   assert(!empty.ok());
   assert(empty.error_code == HttpErrorCode::invalid_request);
 
-  const HttpResult unsigned_payload = transport.exchange(R"({"action":"order"})");
+  const HttpResult unsigned_payload = transport.exchange(R"({"type":"order"})");
   assert(!unsigned_payload.ok());
   assert(unsigned_payload.error_code == HttpErrorCode::invalid_request);
 
@@ -225,12 +225,12 @@ void test_signed_action_envelope_guards() {
   assert(primitive_signature.error_code == HttpErrorCode::invalid_request);
 
   const HttpResult signed_response =
-      transport.exchange(R"({"signature":{},"action":"order"})");
+      transport.exchange(R"({"signature":{},"type":"order"})");
   assert(!signed_response.ok());
   assert(signed_response.error_code == HttpErrorCode::invalid_url);
 
   bool callback_called = false;
-  transport.exchange(R"({"action":"order"})", [&](HttpResult result) {
+  transport.exchange(R"({"type":"order"})", [&](HttpResult result) {
     callback_called = true;
     assert(!result.ok());
     assert(result.error_code == HttpErrorCode::invalid_request);

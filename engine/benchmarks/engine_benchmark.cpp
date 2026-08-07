@@ -884,10 +884,10 @@ struct WebSocketFixtureState {
         std::move(payload), nonce, std::move(*signature));
     if (!action.has_value()) return false;
     const auto websocket = action->serialize_websocket(nonce + 1U);
-    return action->action_json().find(R"("action":"order")") !=
+    return action->action_json().find(R"("type":"order")") !=
                std::string_view::npos &&
            websocket.starts_with(R"({"method":"post","id":)") &&
-           websocket.find(R"("action":"order")") != std::string::npos;
+           websocket.find(R"("type":"order")") != std::string::npos;
   });
 }
 

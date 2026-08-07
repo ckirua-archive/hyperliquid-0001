@@ -151,9 +151,9 @@ void test_http_and_websocket_envelopes() {
   assert(testnet.target == "/ws");
 
   const std::string envelope = make_post_envelope(
-      42, R"({"action":"cancel","cancels":[]})", "sig\"\\");
+      42, R"({"type":"cancel","cancels":[]})", "sig\"\\");
   assert(envelope ==
-         R"({"method":"post","id":42,"request":{"type":"action","payload":{"action":"cancel","cancels":[]},"signature":"sig\"\\"}})");
+         R"({"method":"post","id":42,"request":{"type":"action","payload":{"type":"cancel","cancels":[]},"signature":"sig\"\\"}})");
 }
 
 

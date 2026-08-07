@@ -497,6 +497,282 @@ struct ParsedFrame {
 
 using ParsedFrameResult = std::expected<ParsedFrame, WireParseFailure>;
 
+[[nodiscard]] std::expected<std::vector<std::string_view>, OutcomeReason>
+parse_array_elements(std::string_view text, std::size_t maximum) {
+  std::size_t cursor = 0U;
+  skip_whitespace(text, cursor);
+  if (cursor >= text.size() || text[cursor++] != '[') {
+    return std::unexpected(OutcomeReason::malformed_json);
+  }
+  std::vector<std::string_view> elements;
+  skip_whitespace(text, cursor);
+  if (cursor < text.size() && text[cursor] == ']') {
+    ++cursor;
+    skip_whitespace(text, cursor);
+    if (cursor != text.size())
+      return std::unexpected(OutcomeReason::malformed_json);
+    return elements;
+  }
+  while (cursor < text.size()) {
+    if (elements.size() == maximum)
+      return std::unexpected(OutcomeReason::malformed_json);
+    const std::size_t begin = cursor;
+    if (!skip_value(text, cursor))
+      return std::unexpected(OutcomeReason::malformed_json);
+    elements.push_back(text.substr(begin, cursor - begin));
+    skip_whitespace(text, cursor);
+    if (cursor >= text.size())
+      return std::unexpected(OutcomeReason::malformed_json);
+    if (text[cursor] == ']') {
+      ++cursor;
+      skip_whitespace(text, cursor);
+      if (cursor != text.size())
+        return std::unexpected(OutcomeReason::malformed_json);
+      return elements;
+    }
+    if (text[cursor++] != ',')
+      return std::unexpected(OutcomeReason::malformed_json);
+    skip_whitespace(text, cursor);
+  }
+  return std::unexpected(OutcomeReason::malformed_json);
+}
+
+[[nodiscard]] std::optional<std::string> oid_to_exchange_id(
+    std::string_view token) {
+  if (token.empty() || token.front() == '"') return std::nullopt;
+  const auto parsed = parse_u64(token);
+  if (!parsed || *parsed == 0U) return std::nullopt;
+  return std::to_string(*parsed);
+}
+
+// Hyperliquid production WS replies look like:
+// {"channel":"post","data":{"id":N,"response":{...}}}
+// The historical flat contract frames remain supported below.
+[[nodiscard]] ParsedFrameResult parse_native_post_frame(
+    const std::vector<JsonMember>& root, std::optional<std::uint64_t> probed_id) {
+  const JsonMember* channel = find_member(root, "channel");
+  const JsonMember* data_member = find_member(root, "data");
+  if (channel == nullptr || data_member == nullptr) {
+    return std::unexpected(
+        WireParseFailure{OutcomeReason::missing_transport_id, probed_id});
+  }
+  auto channel_name = decode_string(channel->value, kTokenBytes);
+  if (!channel_name)
+    return std::unexpected(WireParseFailure{channel_name.error(), probed_id});
+  if (*channel_name != "post") {
+    return std::unexpected(
+        WireParseFailure{OutcomeReason::missing_transport_id, std::nullopt});
+  }
+  const auto data = parse_object(data_member->value);
+  if (!data)
+    return std::unexpected(WireParseFailure{data.error(), probed_id});
+  const JsonMember* id_member = find_member(*data, "id");
+  if (id_member == nullptr) {
+    return std::unexpected(
+        WireParseFailure{OutcomeReason::missing_transport_id, std::nullopt});
+  }
+  const auto id = parse_u64(id_member->value);
+  if (!id || *id == 0U) {
+    return std::unexpected(
+        WireParseFailure{OutcomeReason::missing_transport_id, std::nullopt});
+  }
+
+  ParsedFrame frame;
+  frame.response.transport_id = *id;
+  frame.response.explicit_rejection = false;
+
+  const JsonMember* response_member = find_member(*data, "response");
+  if (response_member == nullptr) {
+    return std::unexpected(
+        WireParseFailure{OutcomeReason::unsupported_status, *id});
+  }
+  const auto response = parse_object(response_member->value);
+  if (!response)
+    return std::unexpected(WireParseFailure{response.error(), *id});
+
+  const JsonMember* type_member = find_member(*response, "type");
+  if (type_member == nullptr) {
+    return std::unexpected(
+        WireParseFailure{OutcomeReason::unsupported_status, *id});
+  }
+  auto type = decode_string(type_member->value, kTokenBytes);
+  if (!type)
+    return std::unexpected(WireParseFailure{type.error(), *id});
+
+  if (*type == "error") {
+    frame.response.explicit_rejection = true;
+    frame.response.exchange_error_code = "exchange_rejected";
+    return frame;
+  }
+  if (*type != "action") {
+    return std::unexpected(
+        WireParseFailure{OutcomeReason::unsupported_status, *id});
+  }
+
+  const JsonMember* payload_member = find_member(*response, "payload");
+  if (payload_member == nullptr) {
+    return std::unexpected(
+        WireParseFailure{OutcomeReason::unsupported_status, *id});
+  }
+  // payload may be a string error body when status is err-shaped at the edge.
+  if (!payload_member->value.empty() && payload_member->value.front() == '"') {
+    frame.response.explicit_rejection = true;
+    frame.response.exchange_error_code = "exchange_rejected";
+    return frame;
+  }
+  const auto payload = parse_object(payload_member->value);
+  if (!payload)
+    return std::unexpected(WireParseFailure{payload.error(), *id});
+
+  const JsonMember* status_member = find_member(*payload, "status");
+  if (status_member == nullptr) {
+    return std::unexpected(
+        WireParseFailure{OutcomeReason::unsupported_status, *id});
+  }
+  auto status = decode_string(status_member->value, kTokenBytes);
+  if (!status)
+    return std::unexpected(WireParseFailure{status.error(), *id});
+  if (*status == "err" || *status == "error" || *status == "rejected") {
+    frame.response.explicit_rejection = true;
+    frame.response.exchange_error_code = "exchange_rejected";
+    return frame;
+  }
+  if (*status != "ok") {
+    return std::unexpected(
+        WireParseFailure{OutcomeReason::unsupported_status, *id});
+  }
+
+  const JsonMember* inner_response = find_member(*payload, "response");
+  if (inner_response == nullptr) {
+    frame.response.disposition = "accepted";
+    return frame;
+  }
+  if (!inner_response->value.empty() && inner_response->value.front() == '"') {
+    frame.response.explicit_rejection = true;
+    frame.response.exchange_error_code = "exchange_rejected";
+    return frame;
+  }
+  const auto inner = parse_object(inner_response->value);
+  if (!inner)
+    return std::unexpected(WireParseFailure{inner.error(), *id});
+
+  const JsonMember* inner_type_member = find_member(*inner, "type");
+  std::string inner_type;
+  if (inner_type_member != nullptr) {
+    auto decoded = decode_string(inner_type_member->value, kTokenBytes);
+    if (!decoded)
+      return std::unexpected(WireParseFailure{decoded.error(), *id});
+    inner_type = std::move(*decoded);
+  }
+
+  const JsonMember* inner_data_member = find_member(*inner, "data");
+  if (inner_data_member == nullptr) {
+    frame.response.disposition =
+        inner_type == "cancel" ? "canceled" : "accepted";
+    return frame;
+  }
+  const auto inner_data = parse_object(inner_data_member->value);
+  if (!inner_data)
+    return std::unexpected(WireParseFailure{inner_data.error(), *id});
+  const JsonMember* statuses_member = find_member(*inner_data, "statuses");
+  if (statuses_member == nullptr) {
+    frame.response.disposition =
+        inner_type == "cancel" ? "canceled" : "accepted";
+    return frame;
+  }
+  const auto statuses = parse_array_elements(statuses_member->value, 16U);
+  if (!statuses)
+    return std::unexpected(WireParseFailure{statuses.error(), *id});
+  if (statuses->empty()) {
+    return std::unexpected(
+        WireParseFailure{OutcomeReason::unsupported_status, *id});
+  }
+
+  // Single-order canary / engine path: classify the first status entry.
+  const std::string_view entry = (*statuses)[0];
+  if (!entry.empty() && entry.front() == '"') {
+    auto token = decode_string(entry, kTokenBytes);
+    if (!token)
+      return std::unexpected(WireParseFailure{token.error(), *id});
+    if (*token == "success") {
+      frame.response.disposition = "canceled";
+      return frame;
+    }
+    return std::unexpected(
+        WireParseFailure{OutcomeReason::unsupported_status, *id});
+  }
+  if (entry.empty() || entry.front() != '{') {
+    return std::unexpected(
+        WireParseFailure{OutcomeReason::unsupported_status, *id});
+  }
+  const auto status_object = parse_object(entry);
+  if (!status_object)
+    return std::unexpected(WireParseFailure{status_object.error(), *id});
+
+  if (const JsonMember* error = find_member(*status_object, "error");
+      error != nullptr) {
+    frame.response.explicit_rejection = true;
+    frame.response.exchange_error_code = "exchange_rejected";
+    return frame;
+  }
+  if (const JsonMember* resting = find_member(*status_object, "resting");
+      resting != nullptr) {
+    const auto resting_object = parse_object(resting->value);
+    if (!resting_object)
+      return std::unexpected(WireParseFailure{resting_object.error(), *id});
+    if (const JsonMember* oid = find_member(*resting_object, "oid");
+        oid != nullptr) {
+      auto exchange_id = oid_to_exchange_id(oid->value);
+      if (!exchange_id) {
+        return std::unexpected(
+            WireParseFailure{OutcomeReason::invalid_identifier, *id});
+      }
+      frame.response.exchange_order_id = std::move(*exchange_id);
+    }
+    frame.response.disposition = "resting";
+    return frame;
+  }
+  if (const JsonMember* filled = find_member(*status_object, "filled");
+      filled != nullptr) {
+    const auto filled_object = parse_object(filled->value);
+    if (!filled_object)
+      return std::unexpected(WireParseFailure{filled_object.error(), *id});
+    if (const JsonMember* oid = find_member(*filled_object, "oid");
+        oid != nullptr) {
+      auto exchange_id = oid_to_exchange_id(oid->value);
+      if (!exchange_id) {
+        return std::unexpected(
+            WireParseFailure{OutcomeReason::invalid_identifier, *id});
+      }
+      frame.response.exchange_order_id = std::move(*exchange_id);
+    }
+    frame.response.disposition = "filled";
+    if (const JsonMember* total = find_member(*filled_object, "totalSz");
+        total != nullptr) {
+      std::string owned;
+      std::string_view token = total->value;
+      if (!token.empty() && token.front() == '"') {
+        auto decoded = decode_string(token, kTokenBytes);
+        if (!decoded)
+          return std::unexpected(
+              WireParseFailure{OutcomeReason::invalid_quantity, *id});
+        owned = std::move(*decoded);
+        token = owned;
+      }
+      auto quantity = parse_decimal_quantity(token);
+      if (!quantity)
+        return std::unexpected(WireParseFailure{quantity.error(), *id});
+      frame.response.quantities.quantity = *quantity;
+      frame.response.quantities.filled = *quantity;
+      frame.response.quantities.remaining = DecimalQuantity{"0"};
+    }
+    return frame;
+  }
+
+  return std::unexpected(
+      WireParseFailure{OutcomeReason::unsupported_status, *id});
+}
+
 [[nodiscard]] ParsedFrameResult parse_frame(std::string_view text,
                                             std::size_t maximum_bytes) {
   const auto probed_id = probe_transport_id(text);
@@ -507,6 +783,9 @@ using ParsedFrameResult = std::expected<ParsedFrame, WireParseFailure>;
   const auto object = parse_object(text);
   if (!object) {
     return std::unexpected(WireParseFailure{object.error(), probed_id});
+  }
+  if (find_member(*object, "channel") != nullptr) {
+    return parse_native_post_frame(*object, probed_id);
   }
   const JsonMember* id_member = find_member(*object, "id");
   if (id_member == nullptr) {

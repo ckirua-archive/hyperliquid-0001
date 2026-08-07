@@ -18,8 +18,8 @@
 #include <charconv>
 #include <chrono>
 #include <cstddef>
-#include <cstdio>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <functional>
@@ -2430,14 +2430,18 @@ class SqliteOrderStore final : public DurableOrderStore,
     }
     const std::array<std::int64_t, 0> no_assets{};
     auto view = read(context.account, context.principal_id, no_assets);
-    if (!view || view->account->snapshot_generation != expected_account ||
-        view->market->generation != expected_market ||
-        view->ledger->generation != expected_ledger ||
-        view->ledger->fence != current_fence_) {
+    // Cancel reservations intentionally pass empty deltas and revision 0
+    // ("ignore freshness"). Place/amend still require exact CAS revisions.
+    const bool cancel_reservation = deltas.empty();
+    if (!view || view->ledger->fence != current_fence_ ||
+        (!cancel_reservation &&
+         (view->account->snapshot_generation != expected_account ||
+          view->market->generation != expected_market ||
+          view->ledger->generation != expected_ledger))) {
       return std::unexpected(risk::RiskStateTransactionError{
           risk::ReservationError::state_conflict, std::nullopt});
     }
-    if (deltas.empty() || allow_record.principal_id != context.principal_id ||
+    if (allow_record.principal_id != context.principal_id ||
         allow_record.request_id != context.request_id ||
         allow_record.client_order_id != context.client_order_id ||
         allow_record.account != context.account ||
@@ -2445,6 +2449,8 @@ class SqliteOrderStore final : public DurableOrderStore,
       return std::unexpected(risk::RiskStateTransactionError{
           risk::ReservationError::internal, std::nullopt});
     }
+    const risk::Revision cas_ledger =
+        cancel_reservation ? view->ledger->generation : expected_ledger;
 
     const std::string reservation_text =
         "risk-" + ledger_checksum(std::string{context.principal_id.value()} +
@@ -2470,7 +2476,9 @@ class SqliteOrderStore final : public DurableOrderStore,
         "SELECT generation FROM risk_ledger_meta WHERE singleton=1;"};
     if (meta.code() != SQLITE_OK || meta.step() != SQLITE_ROW ||
         static_cast<risk::Revision>(
-            sqlite3_column_int64(meta.get(), 0)) != expected_ledger) {
+            sqlite3_column_int64(meta.get(), 0)) != cas_ledger) {
+      std::cerr << "risk-reserve deny meta_cas cas_ledger=" << cas_ledger
+                << '\n';
       return std::unexpected(risk::RiskStateTransactionError{
           risk::ReservationError::state_conflict,
           StoreError{StoreErrorCode::stale_fence,
@@ -2492,17 +2500,20 @@ class SqliteOrderStore final : public DurableOrderStore,
             sqlite3_column_int64(request.get(), 1)) !=
             current_fence_.fence_counter ||
         text_column(request.get(), 2) != "reserved") {
+      std::cerr << "risk-reserve deny request_status\n";
       return std::unexpected(risk::RiskStateTransactionError{
           risk::ReservationError::state_conflict,
           StoreError{StoreErrorCode::stale_fence,
                      TransactionBoundary::risk}});
     }
-    if (auto recorded = append_risk_audit_locked(audited); !recorded)
+    if (auto recorded = append_risk_audit_locked(audited); !recorded) {
+      std::cerr << "risk-reserve deny audit_append\n";
       return std::unexpected(risk::RiskStateTransactionError{
           recorded.error() == risk::AuditError::unavailable
               ? risk::ReservationError::audit_unavailable
               : risk::ReservationError::internal,
           std::nullopt});
+    }
 
     Statement insert{database_,
         "INSERT INTO risk_reservations(reservation_id,principal_id,"
@@ -2515,13 +2526,15 @@ class SqliteOrderStore final : public DurableOrderStore,
     if (code == SQLITE_OK)
       code = insert.bind_text(3, context.request_id.value());
     if (code == SQLITE_OK) code = insert.bind_u64(4, policy_epoch);
-    if (code == SQLITE_OK) code = insert.bind_u64(5, expected_ledger);
+    if (code == SQLITE_OK) code = insert.bind_u64(5, cas_ledger);
     if (code == SQLITE_OK) code = insert.bind_i64(6, now_ms());
     if (code == SQLITE_OK) code = insert.bind_i64(7, now_ms());
-    if (code != SQLITE_OK || insert.step() != SQLITE_DONE)
+    if (code != SQLITE_OK || insert.step() != SQLITE_DONE) {
+      std::cerr << "risk-reserve deny insert_reservation sql="
+                << sqlite3_errcode(database_) << '\n';
       return std::unexpected(risk_transaction_sql_error(
           sqlite3_errcode(database_), TransactionBoundary::risk));
-    for (const auto& delta : deltas) {
+    }
       Statement insert_delta{database_,
           "INSERT INTO risk_reservation_deltas(reservation_id,asset,"
           "worst_case_sign,worst_case_magnitude,"
@@ -2557,7 +2570,7 @@ class SqliteOrderStore final : public DurableOrderStore,
         "policy_epoch=? WHERE singleton=1 AND generation=?;"};
     code = advance.code();
     if (code == SQLITE_OK) code = advance.bind_u64(1, policy_epoch);
-    if (code == SQLITE_OK) code = advance.bind_u64(2, expected_ledger);
+    if (code == SQLITE_OK) code = advance.bind_u64(2, cas_ledger);
     if (code != SQLITE_OK || advance.step() != SQLITE_DONE ||
         sqlite3_changes(database_) != 1)
       return std::unexpected(risk_transaction_sql_error(
@@ -2580,7 +2593,7 @@ class SqliteOrderStore final : public DurableOrderStore,
           sqlite3_errcode(database_), TransactionBoundary::risk));
     }
     return risk::RiskPermit{std::move(*reservation), policy_epoch,
-                            expected_ledger + 1U,
+                            cas_ledger + 1U,
                             std::vector<risk::RiskDelta>{deltas.begin(),
                                                          deltas.end()}};
   }

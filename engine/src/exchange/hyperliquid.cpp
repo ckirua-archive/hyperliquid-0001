@@ -222,7 +222,7 @@ std::optional<Error> order_payload(const OrderRequest& request,
 
   payload.clear();
   payload.reserve(128U + request.price.size() + request.size.size());
-  payload += R"({"action":"order","orders":[)";
+  payload += R"({"type":"order","orders":[)";
   append_order_json(payload, request);
   payload += R"(],"grouping":"na"})";
   return std::nullopt;
@@ -234,7 +234,7 @@ std::optional<Error> cancel_payload(const CancelRequest& request,
 
   payload.clear();
   payload.reserve(64U);
-  payload += R"({"action":"cancel","cancels":[{"a":)";
+  payload += R"({"type":"cancel","cancels":[{"a":)";
   payload += std::to_string(request.asset);
   payload += R"(,"o":)";
   payload += std::to_string(request.order_id);
@@ -248,7 +248,7 @@ std::optional<Error> amend_payload(const AmendRequest& request,
 
   payload.clear();
   payload.reserve(160U + request.order.price.size() + request.order.size.size());
-  payload += R"({"action":"batchModify","modifies":[{"oid":)";
+  payload += R"({"type":"batchModify","modifies":[{"oid":)";
   payload += std::to_string(request.order_id);
   payload += R"(,"order":)";
   append_order_json(payload, request.order);
@@ -261,7 +261,7 @@ std::optional<Error> batch_order_payload(const BatchOrderRequest& request,
   if (const auto error = validate(request); error.has_value()) return error;
 
   payload.clear();
-  payload += R"({"action":"order","orders":[)";
+  payload += R"({"type":"order","orders":[)";
   for (std::size_t index = 0; index < request.orders.size(); ++index) {
     if (index != 0) payload.push_back(',');
     append_order_json(payload, request.orders[index]);
@@ -275,7 +275,7 @@ std::optional<Error> batch_cancel_payload(const BatchCancelRequest& request,
   if (const auto error = validate(request); error.has_value()) return error;
 
   payload.clear();
-  payload += R"({"action":"cancel","cancels":[)";
+  payload += R"({"type":"cancel","cancels":[)";
   for (std::size_t index = 0; index < request.cancels.size(); ++index) {
     if (index != 0) payload.push_back(',');
     payload += R"({"a":)";

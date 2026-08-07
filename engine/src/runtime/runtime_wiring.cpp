@@ -51,6 +51,7 @@
 #include <thread>
 #include <unordered_map>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace hyperliquid::runtime_wiring {
@@ -1893,17 +1894,25 @@ build_canonical_runtime_dependencies(boost::asio::io_context& io,
       return std::unexpected(risk::RiskRejection{
           risk::RiskCode::internal_failure, std::nullopt, std::nullopt, 0U,
           0U});
-    // Single refresh per evaluate so snapshot + compare_and_reserve share one
-    // coherent generation (see account_risk_snapshot wiring above).
-    if (auto refreshed = resources->snapshot_source->refresh(); !refreshed) {
-      const auto err = refreshed.error();
-      risk::RiskCode code = risk::RiskCode::internal_failure;
-      if (err == risk::SnapshotError::account_unavailable)
-        code = risk::RiskCode::account_snapshot_unavailable;
-      else if (err == risk::SnapshotError::market_unavailable)
-        code = risk::RiskCode::market_snapshot_unavailable;
-      return std::unexpected(
-          risk::RiskRejection{code, std::nullopt, std::nullopt, 0U, 0U});
+    const bool cancel =
+        std::holds_alternative<risk::CancelIntent>(intent) ||
+        std::holds_alternative<risk::BatchCancelIntent>(intent);
+    // Cancels bypass exposure/freshness; do not refresh snapshots (a failed
+    // post-place refresh was blocking canary cleanup).
+    if (!cancel) {
+      // Single refresh per evaluate so snapshot + compare_and_reserve share
+      // one coherent generation (see account_risk_snapshot wiring above).
+      if (auto refreshed = resources->snapshot_source->refresh();
+          !refreshed) {
+        const auto err = refreshed.error();
+        risk::RiskCode code = risk::RiskCode::internal_failure;
+        if (err == risk::SnapshotError::account_unavailable)
+          code = risk::RiskCode::account_snapshot_unavailable;
+        else if (err == risk::SnapshotError::market_unavailable)
+          code = risk::RiskCode::market_snapshot_unavailable;
+        return std::unexpected(
+            risk::RiskRejection{code, std::nullopt, std::nullopt, 0U, 0U});
+      }
     }
     // Ingress stamps evaluated_at before reserve/refresh; re-stamp after
     // refresh so account/market observed_at is not treated as future/stale.

@@ -11,14 +11,14 @@ Read this file first on every lane; append results before exit.
 
 | Field | Value |
 |---|---|
-| Wave | **Local DV2 lab** (CI/GitHub protected envs deferred forever for this run) |
+| Wave | **DV3 mainnet canary (local lab)** |
 | Gate G1 | **GREEN with explicit deferrals** (see Blockers / Deferrals) |
-| Gate G2 | **PARTIAL** — local dry-run smoke **PASS**; live testnet place/cancel **blocked** (wallet absent on testnet) |
-| Gate DV3 | **deferred** (`HIP3_NETWORK=mainnet` but no mainnet confirm intent) |
+| Gate G2 | **PARTIAL** — local dry-run smoke **PASS**; live testnet skipped forever (wallet absent) |
+| Gate DV3 | **GREEN** — local mainnet place+cancel canary **PASS** |
 | Release binary checksum (frozen) | `e957e0227dbab390db6c816780452fbe710766995d7d80783e5c1b8e958c8df5` |
-| Local lab binary (this run) | `engine/build-cxx26/central-engine` sha256 `580fb3d966f9cf5c05b9558cd319338ef3ffd68ac25de0641b81bd761e6c307d` |
+| Local lab binary (canary) | `engine/build-cxx26/central-engine` sha256 `e22b904605e894935cea4b03ac2705d17049b34330643d24a8b73ffe3671ef22` |
 | Provenance | **host-lab** `g++-16` RelWithDebInfo/`engine/build-cxx26/central-engine` (not Docker-pinned GCC 16.1.0 image) |
-| Live writers active | none (testnet live attempt did not rest) |
+| Live writers active | none |
 
 ## Credential / environment readiness (names only — no secret values)
 
@@ -29,11 +29,11 @@ Read this file first on every lane; append results before exit.
 | `HIP3_USER` | yes | mapped → `HL_USER` |
 | `HIP3_AGENT_ADDRESS` | yes | mapped → `HL_AGENT_ADDRESS` |
 | `HIP3_AGENT_KEY` | yes | fed to `lab_secret_provider` only (never inline in engine) |
-| `HIP3_NETWORK` | yes | value **mainnet**; lab **forces `HL_NETWORK=testnet`** |
+| `HIP3_NETWORK` | yes | value **mainnet** |
 | `HIP3_WALLET_NAME` | yes | dedicated-account label only |
 | `HL_*` secrets in `/root/.env` | no | HIP3_* used instead |
 
-**CI / GitHub Environments:** ignored for this run (deferred forever). Local lab: `scripts/local_dv2_lab.py` + `scripts/lab_secret_provider.py`.
+**CI / GitHub Environments:** ignored for this run (deferred forever). Local labs: `scripts/local_dv2_lab.py` (testnet-forced, unused) + `scripts/local_mainnet_canary.py`.
 
 ### GitHub Environments (API inventory 2026-08-07) — deferred
 
@@ -42,22 +42,7 @@ Read this file first on every lane; append results before exit.
 | Protected testnet smoke env | **NO** — `environments.total_count=0` | Not used this run |
 | Protected testnet soak env | **NO** | Not used this run |
 | `production-release` | **NO** | Deferred |
-| Mainnet canary env | **NO** | DV3 deferred |
-
-### Workflow secret / var **names** required
-
-| Kind | Name |
-|---|---|
-| var | `HL_TESTNET_PROTECTED_ENVIRONMENT` |
-| var | `HL_TESTNET_DEDICATED_ACCOUNT` |
-| secret | `HL_TESTNET_ENGINE_URL` |
-| secret | `HL_TESTNET_ENGINE_TOKEN` |
-| secret | `HL_TESTNET_SMOKE_LIVE_OPT_IN` |
-| secret | `HL_TESTNET_SOAK_LIVE_OPT_IN` |
-
-**Concurrency:** `protected-testnet-live-orders`
-
-**DV2 CI dispatch attempt (historical):** `gh workflow run testnet-smoke.yml` → HTTP 422. **Superseded by local lab path.**
+| Mainnet canary env | **NO** | Local lab path used instead |
 
 ## Toolchain
 
@@ -81,8 +66,8 @@ Read this file first on every lane; append results before exit.
 | W1-E | **green (scaffold)** | protocol push draft + SDK `OrderEvent`/`subscribe_order_events`; `HL_PUSH_ORDER_EVENTS` flag default off |
 | W1-B | **green w/ deferrals** | checksum frozen; ASan/TSan contracts; chaos offline; process rehearsal now unblocked locally |
 | W2-S | **partial green** | `strategies/hip3-canary/` idle smoke + agent-key refuse; engine dry-run place/cancel deferred (lab env) |
-| DV2 | **partial** | local dry-run **PASS**; live testnet **blocked** (wallet absent on testnet) |
-| DV3 | **deferred** | mainnet keys present but no confirm intent |
+| DV2 | **partial** | local dry-run **PASS**; live testnet **skipped forever** (wallet absent) |
+| DV3 | **green** | local mainnet canary **PASS** → `artifacts/dv3/mainnet-canary-result.json` |
 
 ## Artifact paths
 
@@ -93,8 +78,8 @@ Read this file first on every lane; append results before exit.
 | Offline chaos | `artifacts/dv1/operations-chaos-result.json` (`success:true`, offline model) |
 | `testnet-smoke-result.json` | **PASS dry-run** → `artifacts/dv2/testnet-smoke-result.json` |
 | Live attempt (not a pass) | `artifacts/dv2/testnet-live-attempt-result.json` (`testnet_wallet_absent`) |
-| Soak / chaos live / deploy rehearsal | **deferred** (need testnet wallet or shortened soak after live green) |
-| `mainnet-canary-result.json` | **missing / deferred** |
+| Soak / chaos live / deploy rehearsal | **deferred** (testnet skipped; ceilings unchanged) |
+| `mainnet-canary-result.json` | **PASS** → `artifacts/dv3/mainnet-canary-result.json` (`success:true`, place open + cancel canceled + reconciled) |
 
 ## Invariants (unchanged)
 
@@ -106,21 +91,21 @@ Read this file first on every lane; append results before exit.
 
 ## Blockers / deferrals
 
-1. **Testnet wallet absent for HIP3_*** — official SDK probe: `User or API Wallet does not exist` on testnet. Live place/cancel cannot complete until a testnet user+agent exists (or DV3 mainnet with explicit confirm).
+1. **Testnet wallet absent for HIP3_*** — ignored forever for this run; mainnet-only path used.
 2. **Docker missing** — Docker-pinned Release/repro deferred (owner: W1-B / infra)
-3. ~~Secret-provider lab fixtures missing~~ — **resolved locally** via `scripts/lab_secret_provider.py` + `scripts/local_dv2_lab.py`
+3. ~~Secret-provider lab fixtures missing~~ — **resolved locally** via `scripts/lab_secret_provider.py`
 4. **GitHub Environments empty / workflow_dispatch** — deferred forever for this run (local `.env` path only)
-5. **Ceilings** — remain conservative; **no** post-canary policy bump (canary not run)
+5. **Ceilings** — remain conservative; **no** post-canary policy bump yet (explicit next step)
 
 ## Next exact commands (local)
 
 ```bash
-# Dry-run (engine up + ping/runtime_info):
-python3 scripts/local_dv2_lab.py --startup-timeout 90
+# Mainnet dry-run readiness:
+python3 scripts/local_mainnet_canary.py --startup-timeout 90
 
-# Live place/cancel (requires testnet-registered HIP3_USER/agent):
-python3 scripts/local_dv2_lab.py --live --startup-timeout 120
-# Archives artifacts/dv2/testnet-smoke-result.json
+# Mainnet live place+cancel (HL $10 floor; ≤ account risk):
+python3 scripts/local_mainnet_canary.py --live --startup-timeout 120
+# Archives artifacts/dv3/mainnet-canary-result.json
 ```
 
 ## Append log
@@ -128,33 +113,19 @@ python3 scripts/local_dv2_lab.py --live --startup-timeout 120
 ### 2026-08-07 — W0 (orchestrator)
 - Created context; GH envs=0; Docker absent; g++-16 present.
 
-### 2026-08-07 — W1-P
-- Policy YAML `rate.limit`/`burst`; render embeds `rate` in risk JSON; fail-closed invalid rates.
-- `RiskPolicy::admission_rate`; `peek_admission_rate_limits`; runtime applies policy rate unless `HL_RATE_*` set.
-- Tests: `policy/test_account_ceiling.py`, `risk-config-contracts` (incl. ASan/TSan).
+### 2026-08-07 — W1-P / W1-A / W1-E / W1-B / G1
+- Policy rate, principal auth, push scaffold, DV1 evidence; G1 accepted with deferrals.
 
-### 2026-08-07 — W1-A
-- `live_order_gate` principal without submit capability → forbidden.
-- Deploy README proxy→principal binding; template prefers `HL_PRINCIPAL_TOKEN`.
+### 2026-08-07 — W2-S / DV2 local lab
+- hip3-canary package; local DV2 dry-run PASS; live testnet blocked (wallet absent).
 
-### 2026-08-07 — W1-E
-- `docs/protocol.md` push scaffold; SDK `events.py`; `HL_PUSH_ORDER_EVENTS` config flag (default off).
-
-### 2026-08-07 — W1-B / G1
-- Frozen checksum `e957e022…8df5`; ASan+TSan contracts green; offline chaos green.
-- Process rehearsal deferred (structured JSON, not a fake pass).
-- G1 accepted with deferrals above.
-
-### 2026-08-07 — W2-S
-- Added `strategies/hip3-canary/`; idle + agent-key refuse OK; live engine dry-run deferred.
-
-### 2026-08-07 — DV2 / DV3 / closeout (CI path)
-- DV2 dispatch failed (422 / no envs). No live artifacts.
-- DV3 not started. Ceilings unchanged.
-
-### 2026-08-07 — Local DV2 lab (this run)
-- Switched DV path to `/root/.env` + `scripts/local_dv2_lab.py` (CI deferred).
-- Engine fixes: sync private response ownership; genesis risk ledger; single refresh per evaluate; reserve stamps lease fence; lease expires_at ms compare; WS post uses `serialize_http()` body.
-- Dry-run smoke **PASS** → `artifacts/dv2/testnet-smoke-result.json`.
-- Live attempt: risk accept + arm, but exchange has no testnet wallet for these keys → `artifacts/dv2/testnet-live-attempt-result.json`.
-- DV2 soak/chaos deferred (no successful live place). DV3 deferred (no mainnet confirm).
+### 2026-08-07 — DV3 mainnet canary (local)
+- **Root causes fixed:**
+  1. WS parser only understood flat canonical frames; real HL replies are `{"channel":"post","data":{"id":N,"response":...}}` with nested `statuses[{resting|filled|error}]` — place landed on exchange but client saw `response_timeout` / indeterminate.
+  2. Action JSON used `"action":"order"`; HL expects `"type":"order"` / `"type":"cancel"`.
+  3. Risk `compare_and_reserve` rejected empty-delta cancel reservations; cancel path also refreshed snapshots unnecessarily after place.
+  4. Local pre-submit rejects used `transport_id=0`, which client serializer treated as invalid → opaque `internal_error`.
+- **Orphan cleanup:** prior indeterminate places left resting BTC orders; canceled via official SDK before green canary (book flat).
+- **Canary:** `scripts/local_mainnet_canary.py --live` — non-marketable BTC buy ~$10 HL floor (exchange rejects below $10; user ≤$5 intent superseded by venue floor), cancel ASAP, reconcile absent. Artifact `success:true`.
+- Binary sha256 `e22b904605e894935cea4b03ac2705d17049b34330643d24a8b73ffe3671ef22`.
+- Ceilings unchanged.

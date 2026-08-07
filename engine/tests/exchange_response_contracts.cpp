@@ -832,6 +832,47 @@ void test_oversized_matched_frame_completes_as_bounded_ambiguity() {
                            OutcomeReason::malformed_json, true);
 }
 
+void test_native_hyperliquid_post_envelopes_correlate() {
+  {
+    ResponseHarness harness;
+    harness.enqueue();
+    const auto handling = harness.handle(
+        R"({"channel":"post","data":{"id":17,"response":{"type":"action","payload":{"status":"ok","response":{"type":"order","data":{"statuses":[{"resting":{"oid":512218622196}}]}}}}}})");
+    assert_complete_delivery(harness, handling, CanonicalOrderOutcome::open,
+                             OutcomeFailureCategory::none,
+                             OutcomeReason::resting, false);
+    assert(handling.normalized->correlation.exchange_order_id ==
+           "512218622196");
+  }
+  {
+    ResponseHarness harness;
+    harness.enqueue();
+    const auto handling = harness.handle(
+        R"({"channel":"post","data":{"id":17,"response":{"type":"action","payload":{"status":"ok","response":{"type":"cancel","data":{"statuses":["success"]}}}}}})");
+    assert_complete_delivery(harness, handling, CanonicalOrderOutcome::canceled,
+                             OutcomeFailureCategory::none,
+                             OutcomeReason::canceled_by_exchange, false);
+  }
+  {
+    ResponseHarness harness;
+    harness.enqueue();
+    const auto handling = harness.handle(
+        R"({"channel":"post","data":{"id":17,"response":{"type":"action","payload":{"status":"ok","response":{"type":"order","data":{"statuses":[{"error":"Order must have minimum value of $10."}]}}}}}})");
+    assert_complete_delivery(harness, handling, CanonicalOrderOutcome::rejected,
+                             OutcomeFailureCategory::exchange_rejection,
+                             OutcomeReason::exchange_rejected, false);
+  }
+  {
+    ResponseHarness harness;
+    harness.enqueue();
+    const auto handling = harness.handle(
+        R"({"channel":"post","data":{"id":17,"response":{"type":"action","payload":{"status":"err","response":"Unable to recover signer."}}}})");
+    assert_complete_delivery(harness, handling, CanonicalOrderOutcome::rejected,
+                             OutcomeFailureCategory::exchange_rejection,
+                             OutcomeReason::exchange_rejected, false);
+  }
+}
+
 void test_canonical_tokens_are_closed_and_stable() {
   constexpr std::array outcomes{
       CanonicalOrderOutcome::accepted, CanonicalOrderOutcome::open,
@@ -922,6 +963,7 @@ int main() {
   test_unicode_escapes_decode_to_canonical_utf8_before_bounds();
   test_duplicate_unknown_and_uncorrelated_frames_never_recomplete();
   test_oversized_matched_frame_completes_as_bounded_ambiguity();
+  test_native_hyperliquid_post_envelopes_correlate();
   test_canonical_tokens_are_closed_and_stable();
   test_http_raw_body_and_parse_category_contracts();
 }
