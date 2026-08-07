@@ -29,6 +29,11 @@ struct EngineConfig {
   using AsyncPrivateHandler =
       std::function<void(const AuthenticatedConnection&, std::string_view,
                          PrivateCompletion)>;
+  // Optional sync handler for read-only private commands (runtime_info,
+  // balances, positions, open_orders). Return nullopt to fall through to the
+  // async place/cancel path.
+  using SyncPrivateHandler = std::function<std::optional<std::string>(
+      const AuthenticatedConnection&, std::string_view)>;
 
   double messages_per_second{100.0};
   double burst{20.0};
@@ -38,6 +43,7 @@ struct EngineConfig {
   // accepts only a durably committed canonical outcome; Engine invokes the sole
   // client serializer immediately before sending, at most once per request.
   AsyncPrivateHandler private_async_handler;
+  SyncPrivateHandler sync_private_handler;
 };
 
 class TokenBucket {
@@ -124,7 +130,9 @@ template <typename Send> class Engine {
     EngineConfig::AsyncPrivateHandler private_async_handler;
     std::shared_ptr<const AuthenticatedConnection> authentication;
     std::string private_request;
-    std::string_view response;
+    // Owned buffer: sync private handlers return temporary strings; a
+    // string_view into those would dangle after the handler scope ends.
+    std::string response;
     {
       std::scoped_lock lock(mutex_);
       const auto it = clients_.find(id);
@@ -185,6 +193,21 @@ template <typename Send> class Engine {
               !client.authentication->can_submit_orders) {
             response = R"({"error":"forbidden"})";
             if (config_.metrics) config_.metrics->record_auth_failure();
+          } else if (config_.sync_private_handler) {
+            try {
+              if (auto sync = config_.sync_private_handler(
+                      *client.authentication, message)) {
+                response = std::move(*sync);
+              } else if (config_.private_async_handler) {
+                private_async_handler = config_.private_async_handler;
+                authentication = client.authentication;
+                private_request.assign(message);
+              } else {
+                response = R"({"error":"upstream_unconfigured"})";
+              }
+            } catch (...) {
+              response = R"({"error":"invalid_request"})";
+            }
           } else if (!config_.private_async_handler) {
             response = R"({"error":"upstream_unconfigured"})";
           } else {

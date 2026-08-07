@@ -1081,8 +1081,15 @@ class SqliteOrderStore final : public DurableOrderStore,
          rejection->correlation.client_order_id != command.client_order.client_order_id.value()))
       return std::unexpected(store_error(StoreErrorCode::invalid_record, boundary));
 
-    auto fence = allocate_fence(boundary);
-    if (!fence) return std::unexpected(fence.error());
+    // Stamp the active writer-lease fence onto the request. Allocating a new
+    // counter here would desync schema_meta from account_lease and make
+    // SubmissionFence::issue reject every live submit (stale_fence).
+    if (current_fence_.fence_epoch == 0U ||
+        current_fence_.fence_epoch != installed_epoch_ ||
+        current_fence_.fence_counter == 0U) {
+      return std::unexpected(store_error(StoreErrorCode::stale_fence, boundary));
+    }
+    const central::FenceToken fence = current_fence_;
     std::optional<PersistedOrderOutcome> persisted_rejection;
     if (rejection != nullptr) {
       auto sequence = allocate_sequence(boundary);
@@ -1109,8 +1116,8 @@ class SqliteOrderStore final : public DurableOrderStore,
     code = code == SQLITE_OK ? insert.bind_text(3, command.client_order.principal_id.value()) : code;
     code = code == SQLITE_OK ? insert.bind_text(4, command.client_order.client_order_id.value()) : code;
     code = code == SQLITE_OK ? insert.bind_text(5, command.operation == Operation::place_order ? "place_order" : "cancel_order") : code;
-    code = code == SQLITE_OK ? insert.bind_u64(6, fence->fence_epoch) : code;
-    code = code == SQLITE_OK ? insert.bind_u64(7, fence->fence_counter) : code;
+    code = code == SQLITE_OK ? insert.bind_u64(6, fence.fence_epoch) : code;
+    code = code == SQLITE_OK ? insert.bind_u64(7, fence.fence_counter) : code;
     code = code == SQLITE_OK ? insert.bind_blob(8, command.request_fingerprint.bytes()) : code;
     code = code == SQLITE_OK ? insert.bind_text(9, rejection ? "invalid_rejected" : "reserved") : code;
     code = code == SQLITE_OK ? insert.bind_i64(10, now) : code;

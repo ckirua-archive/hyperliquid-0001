@@ -742,11 +742,14 @@ std::optional<ParsedMarket> parse_market(
     if (!(*universe)[index].is_object() || !root[1][index].is_object())
       return std::nullopt;
     const auto name = exact_string((*universe)[index], "name");
-    const auto mid = exact_string(root[1][index], "midPx");
-    if (!name || name->empty() || !mid || index >
+    // Testnet (and thin mainnet books) often omit midPx; fall back to mark/oracle.
+    std::optional<std::string> px = exact_string(root[1][index], "midPx");
+    if (!px) px = exact_string(root[1][index], "markPx");
+    if (!px) px = exact_string(root[1][index], "oraclePx");
+    if (!name || name->empty() || !px || index >
         static_cast<std::size_t>((std::numeric_limits<std::int64_t>::max)()))
       return std::nullopt;
-    auto price = risk::parse_positive_decimal18(*mid);
+    auto price = risk::parse_positive_decimal18(*px);
     if (!price) return std::nullopt;
     const auto asset = static_cast<std::int64_t>(index);
     if (!result.assets.emplace(*name, asset).second) return std::nullopt;

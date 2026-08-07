@@ -164,12 +164,14 @@ struct Contribution {
   const DurableRiskLedgerSnapshot& ledger = *view.ledger;
   if (account.account != expected_account)
     return std::unexpected(SnapshotError::account_unavailable);
+  // Genesis ledgers start at (generation=0, policy_epoch=0) per sqlite schema.
+  const bool ledger_meta_inconsistent =
+      (ledger.generation == 0U) != (ledger.policy_epoch == 0U);
   if (account.snapshot_generation == 0U ||
       account.exchange_watermark == 0U || market.generation == 0U ||
-      ledger.generation == 0U || ledger.policy_epoch == 0U ||
-      ledger.fence.fence_epoch == 0U || ledger.fence.fence_counter == 0U ||
-      !account.coverage.complete() || !strictly_sorted_account(account) ||
-      !valid_account_exposure(account) ||
+      ledger_meta_inconsistent || ledger.fence.fence_epoch == 0U ||
+      ledger.fence.fence_counter == 0U || !account.coverage.complete() ||
+      !strictly_sorted_account(account) || !valid_account_exposure(account) ||
       !unique_ledger_reservations(ledger)) {
     return std::unexpected(SnapshotError::internal);
   }

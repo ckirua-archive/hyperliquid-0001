@@ -704,6 +704,13 @@ std::string make_post_envelope(std::uint64_t id, std::string_view payload,
   envelope += R"({"method":"post","id":)";
   envelope += std::to_string(id);
   envelope += R"(,"request":{"type":"action","payload":)";
+  if (signature.empty()) {
+    // Production path: payload is already SignedAction::serialize_http().
+    envelope += payload;
+    envelope += "}}";
+    return envelope;
+  }
+  // Test/legacy path: raw action JSON + escaped signature string.
   envelope += payload;
   envelope += R"(,"signature":")";
   envelope += escape_json_string(signature);

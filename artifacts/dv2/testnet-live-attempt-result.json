@@ -1,0 +1,44 @@
+{
+  "binary_sha256": "580fb3d966f9cf5c05b9558cd319338ef3ffd68ac25de0641b81bd761e6c307d",
+  "blocker": "HIP3_* credentials are mainnet-registered; no testnet user/agent. DV3 mainnet deferred without explicit confirm.",
+  "category": "testnet_wallet_absent",
+  "ci_deferred": true,
+  "cleanup": {
+    "cancel_attempted": false,
+    "cancel_confirmed": false,
+    "reconciled_absent": true,
+    "submission_observed": false
+  },
+  "counts": {
+    "attempted": 1,
+    "submitted": 0
+  },
+  "credential_names_present": [
+    "HIP3_USER",
+    "HIP3_AGENT_ADDRESS",
+    "HIP3_AGENT_KEY",
+    "HIP3_NETWORK",
+    "HIP3_WALLET_NAME"
+  ],
+  "engine_live_attempt": {
+    "durable_status": "uncertain",
+    "open_orders_after": 0,
+    "outcome_reason": "response_timeout",
+    "risk": "accepted",
+    "submit_armed": true
+  },
+  "engine_ready": true,
+  "exchange_probe": {
+    "api": "testnet",
+    "result_class": "user_or_api_wallet_does_not_exist",
+    "result_status": "err",
+    "via": "hyperliquid_python_sdk_Exchange.order"
+  },
+  "kind": "testnet_smoke",
+  "live": true,
+  "network": "testnet",
+  "path": "local_env",
+  "schema_version": 1,
+  "success": false,
+  "timestamp": "2026-08-07T13:31:01Z"
+}

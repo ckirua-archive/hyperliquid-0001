@@ -3,7 +3,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 import json
+import os
 import secrets
+import socket as socketlib
 from typing import Any, Callable, Mapping, Protocol
 from urllib.parse import urlsplit
 
@@ -68,19 +70,22 @@ class EngineResponse:
 class EngineClient:
     """Synchronous WebSocket client for the C++ engine.
 
-    The engine protocol is one JSON request followed by one JSON response.
-    Authentication is performed automatically by :meth:`connect`.
+    Production listeners authenticate on the WebSocket upgrade via
+    ``Authorization: Bearer`` and serve ``/v1/orders`` on a Unix domain socket.
+    Set ``unix_socket`` (or ``HL_ENGINE_UNIX_SOCKET``) for local AF_UNIX connects.
     """
 
     def __init__(
         self,
-        url: str = "ws://127.0.0.1:8080",
+        url: str = "ws://127.0.0.1/v1/orders",
         token: str = "",
         *,
         timeout: float = 10.0,
         websocket_factory: Callable[..., _Socket] | None = None,
         max_order_size: Decimal | str | int | float | None = None,
         max_order_notional: Decimal | str | int | float | None = None,
+        unix_socket: str | None = None,
+        upgrade_auth: bool = True,
     ) -> None:
         parsed_url = urlsplit(url)
         if (
@@ -103,9 +108,34 @@ class EngineClient:
             raise ValueError("token must be a non-empty string")
         if timeout <= 0:
             raise ValueError("timeout must be positive")
-        self.url = url
+        resolved_unix = unix_socket if unix_socket is not None else os.environ.get(
+            "HL_ENGINE_UNIX_SOCKET", ""
+        )
+        if resolved_unix == "":
+            resolved_unix = None
+        if resolved_unix is not None and (
+            not isinstance(resolved_unix, str) or not resolved_unix.startswith("/")
+        ):
+            raise ValueError("unix_socket must be an absolute filesystem path")
+        # Unix listeners omit a TCP port; allow ws://localhost/v1/orders.
+        if resolved_unix is None and parsed_url.port is None and parsed_url.hostname not in {
+            "127.0.0.1",
+            "localhost",
+            "::1",
+        }:
+            raise ValueError("url must include a valid port")
+        path = parsed_url.path or "/v1/orders"
+        if not path.startswith("/"):
+            path = "/" + path
+        if parsed_url.port is not None:
+            netloc = f"{parsed_url.hostname}:{parsed_url.port}"
+        else:
+            netloc = parsed_url.hostname or "localhost"
+        self.url = f"{parsed_url.scheme}://{netloc}{path}"
         self.token = token
         self.timeout = timeout
+        self.unix_socket = resolved_unix
+        self.upgrade_auth = upgrade_auth
         self._factory = websocket_factory
         self.max_order_size = (
             self._parse_positive_decimal(max_order_size, "max_order_size")
@@ -135,21 +165,36 @@ class EngineClient:
     def connected(self) -> bool:
         return self._socket is not None
 
+    def _default_factory(self, url: str, timeout: float | None = None) -> _Socket:
+        try:
+            from websocket import create_connection
+        except ImportError as exc:  # pragma: no cover - dependency packaging guard
+            raise EngineClientError(
+                "websocket-client is required; install the package dependencies"
+            ) from exc
+        headers = [f"Authorization: Bearer {self.token}"]
+        options: dict[str, Any] = {
+            "header": headers,
+            "timeout": timeout,
+            "suppress_origin": True,
+        }
+        if self.unix_socket is not None:
+            linked = socketlib.socket(socketlib.AF_UNIX, socketlib.SOCK_STREAM)
+            linked.settimeout(timeout)
+            linked.connect(self.unix_socket)
+            options["socket"] = linked
+        return create_connection(url, **options)
+
     def connect(self) -> "EngineClient":
         if self._socket is not None:
             return self
         factory = self._factory
         if factory is None:
-            try:
-                from websocket import create_connection
-            except ImportError as exc:  # pragma: no cover - dependency packaging guard
-                raise EngineClientError(
-                    "websocket-client is required; install the package dependencies"
-                ) from exc
-            factory = create_connection
+            factory = self._default_factory
         self._socket = factory(self.url, timeout=self.timeout)
         try:
-            self._request({"op": "auth", "token": self.token}).require_ok()
+            if not self.upgrade_auth:
+                self._request({"op": "auth", "token": self.token}).require_ok()
         except Exception:
             self.close()
             raise
@@ -168,6 +213,7 @@ class EngineClient:
 
     def ping(self) -> EngineResponse:
         return self._request({"op": "ping"}).require_ok()
+
     def runtime_info(self) -> EngineResponse:
         return self._request(
             {"op": "private", "command": {"op": "runtime_info"}}

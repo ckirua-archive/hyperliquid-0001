@@ -1,0 +1,27 @@
+{
+  "binary_sha256": "580fb3d966f9cf5c05b9558cd319338ef3ffd68ac25de0641b81bd761e6c307d",
+  "category": "dry_run_ready",
+  "ci_deferred": true,
+  "credential_names_present": [
+    "HIP3_USER",
+    "HIP3_AGENT_ADDRESS",
+    "HIP3_AGENT_KEY",
+    "HIP3_NETWORK",
+    "HIP3_WALLET_NAME"
+  ],
+  "engine_ready": true,
+  "kind": "testnet_smoke",
+  "lab_dir": "/tmp/hyperliquid-dv2-lab-final-dry",
+  "live": false,
+  "network": "testnet",
+  "notes": [
+    "Local DV2 lab: secret provider + central-engine + bearer client auth",
+    "HL_NETWORK forced to testnet despite HIP3_NETWORK=mainnet",
+    "Ping + runtime_info OK"
+  ],
+  "path": "local_env",
+  "runtime_network": "testnet",
+  "schema_version": 1,
+  "success": true,
+  "timestamp": "2026-08-07T13:31:01Z"
+}

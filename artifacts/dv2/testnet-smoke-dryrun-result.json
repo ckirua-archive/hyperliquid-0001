@@ -1,0 +1,18 @@
+{
+  "binary_sha256": "56155afd1cc9a86d3c621484fe473253fa009ea45223634c46202c39ace2374c",
+  "category": "lab_startup_failed",
+  "credential_names_present": [
+    "HIP3_USER",
+    "HIP3_AGENT_ADDRESS",
+    "HIP3_AGENT_KEY",
+    "HIP3_NETWORK",
+    "HIP3_WALLET_NAME"
+  ],
+  "detail": "WebSocketPayloadException",
+  "engine_log": "/tmp/hyperliquid-dv2-lab/central-engine.log",
+  "kind": "testnet_smoke",
+  "lab_dir": "/tmp/hyperliquid-dv2-lab",
+  "network": "testnet",
+  "schema_version": 1,
+  "success": false
+}

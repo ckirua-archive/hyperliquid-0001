@@ -11,6 +11,15 @@ namespace {
   return left == right;
 }
 
+// Request reservation advances schema_meta.fence_counter while the writer
+// lease grant keeps the counter from acquire/renew. The lease remains valid
+// for the epoch when its token is at or behind the authoritative store fence.
+[[nodiscard]] bool fence_covers(const central::FenceToken& current,
+                                const central::FenceToken& lease) noexcept {
+  return current.fence_epoch == lease.fence_epoch &&
+         current.fence_counter >= lease.fence_counter;
+}
+
 [[nodiscard]] bool deadline_after(LeaseTime now,
                                   std::chrono::milliseconds duration,
                                   LeaseTime& result) noexcept {
@@ -338,17 +347,25 @@ std::expected<FencedSubmissionPermit, LeaseError> SubmissionFence::issue(
 
   auto status = state->durability->inspect(grant.account);
   if (!status) return std::unexpected(status.error());
-  // Fence identity is authoritative. Report an older counter in the current
-  // epoch as stale before considering expiry or remaining lifetime.
+  // Authoritative store fence may be ahead of the lease grant after request
+  // reservation allocates a newer counter in the same epoch.
   if (!status->current_fence.has_value() ||
-      !same_fence(*status->current_fence, grant.token)) {
+      !fence_covers(*status->current_fence, grant.token)) {
     return std::unexpected(LeaseError::stale_fence);
   }
   if (!status->grant.has_value() || status->release_reason.has_value()) {
     return std::unexpected(LeaseError::released);
   }
+  // Durable storage quantizes LeaseTime to milliseconds. Compare on that
+  // grid so in-memory grants still match inspect() round-trips.
+  const auto same_lease_ms = [](LeaseTime left, LeaseTime right) noexcept {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               left.time_since_epoch()) ==
+           std::chrono::duration_cast<std::chrono::milliseconds>(
+               right.time_since_epoch());
+  };
   if (!grant_matches(*status->grant, grant) ||
-      status->grant->expires_at != grant.expires_at) {
+      !same_lease_ms(status->grant->expires_at, grant.expires_at)) {
     return std::unexpected(LeaseError::stale_fence);
   }
 
@@ -397,7 +414,7 @@ std::expected<void, LeaseError> SubmissionFence::validate_for_enqueue(
   auto status = state->durability->inspect(permit.account_);
   if (!status) return std::unexpected(status.error());
   if (!status->current_fence.has_value() ||
-      !same_fence(*status->current_fence, permit.fence_)) {
+      !fence_covers(*status->current_fence, permit.fence_)) {
     return std::unexpected(LeaseError::stale_fence);
   }
   if (!status->grant.has_value() || status->release_reason.has_value() ||
@@ -405,7 +422,10 @@ std::expected<void, LeaseError> SubmissionFence::validate_for_enqueue(
       status->grant->holder != permit.holder_ ||
       !same_fence(status->grant->token, permit.fence_) ||
       status->grant->lease_generation != permit.lease_generation_ ||
-      status->grant->expires_at < permit.lease_deadline_) {
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          status->grant->expires_at.time_since_epoch()) <
+          std::chrono::duration_cast<std::chrono::milliseconds>(
+              permit.lease_deadline_.time_since_epoch())) {
     return std::unexpected(LeaseError::permit_mismatch);
   }
   return {};

@@ -1,11 +1,14 @@
 #include "runtime_wiring.hpp"
+#include <iostream>
 
 #include "account_state.hpp"
 #include "action_hash.hpp"
+#include "client_outcome_serializer.hpp"
 #include "command_router.hpp"
 #include "runtime_listener.hpp"
 #include "audit.hpp"
 #include "client_auth.hpp"
+#include "client_queries.hpp"
 #include "evm_signer.hpp"
 #include "risk_config.hpp"
 #include "metrics.hpp"
@@ -39,6 +42,7 @@
 #include <condition_variable>
 #include <expected>
 #include <cstring>
+#include <cstdlib>
 #include <filesystem>
 #include <map>
 #include <mutex>
@@ -516,8 +520,10 @@ initialize_secret_identity(ConcreteRuntimeResources& resources,
             }
           }});
   if (!refreshing ||
-      !refreshing->refresh(std::chrono::system_clock::now()))
+      !refreshing->refresh(std::chrono::system_clock::now())) {
+    std::cerr << "secret identity init failed\n";
     return std::unexpected(RuntimeStartError::secret_unavailable);
+  }
   resources.account = std::move(*account);
   resources.secret_reference = std::move(*reference);
   resources.secret_provider = std::move(*provider);
@@ -808,10 +814,12 @@ struct SerializedPrivateOrderOrchestrator::State final
     } else if (result->current.outcome) {
       persisted(work, *result->current.outcome, failure);
     } else {
-      // retryable_pre_submit is itself the durable classification. It is safe
-      // for the same durable identity to re-risk; no response is fabricated.
+      // Store may leave retryable_pre_submit without a durable outcome. Still
+      // answer the client so callers do not hang on the websocket.
+      PersistedOrderOutcome synthetic{outcome, 0, {}};
+      synthetic.response_json = serialize_client_outcome(synthetic);
       complete(work, {.failure = failure,
-                      .outcome = std::nullopt,
+                      .outcome = std::move(synthetic),
                       .close_connection = false,
                       .durable_classification = true});
     }
@@ -1145,38 +1153,52 @@ ProductionRuntime::~ProductionRuntime() {
 }
 
 std::expected<void, RuntimeStartError> ProductionRuntime::start() {
-  const auto step = [](const StartupStep& operation,
+  const auto step = [](const char* name, const StartupStep& operation,
                        RuntimeStartError absent)
       -> std::expected<void, RuntimeStartError> {
-    if (!operation) return std::unexpected(absent);
+    if (!operation) {
+      std::cerr << "startup missing step: " << name << "\n";
+      return std::unexpected(absent);
+    }
     try {
-      return operation();
+      auto value = operation();
+      if (!value) std::cerr << "startup step failed: " << name << std::endl;
+      return value;
     } catch (...) {
+      std::cerr << "startup step threw: " << name << "\n";
       return std::unexpected(absent);
     }
   };
-  if (auto value = step(state_->dependencies.validate_secret_and_signer,
+  if (auto value = step("validate_secret_and_signer",
+                        state_->dependencies.validate_secret_and_signer,
                         RuntimeStartError::secret_unavailable); !value)
     return value;
-  if (auto value = step(state_->dependencies.validate_account_binding,
+  if (auto value = step("validate_account_binding",
+                        state_->dependencies.validate_account_binding,
                         RuntimeStartError::signer_or_account_mismatch); !value)
     return value;
-  if (auto value = step(state_->dependencies.open_store_install_epoch,
+  if (auto value = step("open_store_install_epoch",
+                        state_->dependencies.open_store_install_epoch,
                         RuntimeStartError::durable_store_unavailable); !value)
     return value;
-  if (auto value = step(state_->dependencies.acquire_writer_lease,
+  if (auto value = step("acquire_writer_lease",
+                        state_->dependencies.acquire_writer_lease,
                         RuntimeStartError::epoch_or_lease_unavailable); !value)
     return value;
-  if (auto value = step(state_->dependencies.connect_required_feeds,
+  if (auto value = step("connect_required_feeds",
+                        state_->dependencies.connect_required_feeds,
                         RuntimeStartError::upstream_unavailable); !value)
     return value;
-  if (auto value = step(state_->dependencies.run_full_startup_recovery,
+  if (auto value = step("run_full_startup_recovery",
+                        state_->dependencies.run_full_startup_recovery,
                         RuntimeStartError::recovery_incomplete); !value)
     return value;
-  if (auto value = step(state_->dependencies.publish_readiness,
+  if (auto value = step("publish_readiness",
+                        state_->dependencies.publish_readiness,
                         RuntimeStartError::readiness_publish_failed); !value)
     return value;
-  if (auto value = step(state_->dependencies.open_private_admission,
+  if (auto value = step("open_private_admission",
+                        state_->dependencies.open_private_admission,
                         RuntimeStartError::admission_open_failed); !value)
     return value;
   std::lock_guard lock{state_->mutex};
@@ -1441,6 +1463,48 @@ build_canonical_runtime_dependencies(boost::asio::io_context& io,
   engine.metrics = &resources->metrics;
   engine.backpressure = resources->backpressure;
   std::weak_ptr<ConcreteRuntimeResources> weak_resources = resources;
+  engine.sync_private_handler =
+      [config, weak_resources](
+          const central::AuthenticatedConnection&,
+          std::string_view request) -> std::optional<std::string> {
+        auto envelope = nlohmann::json::parse(request, nullptr, false);
+        if (envelope.is_discarded() || !envelope.is_object() ||
+            envelope.value("op", "") != "private" ||
+            !envelope.contains("command") || !envelope["command"].is_object()) {
+          return std::nullopt;
+        }
+        const auto& command = envelope["command"];
+        const std::string op = command.value("op", "");
+        if (op == "runtime_info") {
+          return std::string{"{\"ok\":true,\"network\":\""} +
+                 std::string{config.network == runtime::Network::mainnet
+                                 ? "mainnet"
+                                 : "testnet"} +
+                 "\"}";
+        }
+        if (op != "balances" && op != "positions" && op != "open_orders") {
+          return std::nullopt;
+        }
+        auto resources = weak_resources.lock();
+        if (!resources || !resources->http) {
+          return std::string{R"({"error":"upstream_unconfigured"})"};
+        }
+        hyperliquid::ClientQueryHandlers queries(
+            [http = resources->http](std::string body) {
+              auto response = http->info(body);
+              if (!response.ok()) {
+                throw std::runtime_error("info query failed");
+              }
+              return std::move(response.body);
+            });
+        nlohmann::json query = command;
+        query["user"] = config.user;
+        try {
+          return queries.handle(query.dump());
+        } catch (...) {
+          return std::string{R"({"error":"query_failed"})"};
+        }
+      };
   engine.private_async_handler =
       [weak_resources, config](
           const central::AuthenticatedConnection& authenticated,
@@ -1474,11 +1538,17 @@ build_canonical_runtime_dependencies(boost::asio::io_context& io,
       .engine = std::move(engine),
       .allowed_origins = config.allowed_origins,
       .private_request_validator =
-          [config](const central::AuthenticatedConnection& authenticated,
-                   std::string_view request) {
-            return parse_private_order(config, authenticated, request)
-                       ? runtime::PrivateRequestValidation::valid
-                       : runtime::PrivateRequestValidation::malformed;
+          [](const central::AuthenticatedConnection&,
+             std::string_view request) {
+            // Admission gate only: reject clearly malformed JSON. Ping,
+            // read-only private commands, and place/cancel are handled by
+            // Engine::receive / private_async_handler.
+            auto envelope = nlohmann::json::parse(request, nullptr, false);
+            if (envelope.is_discarded() || !envelope.is_object() ||
+                !envelope.contains("op") || !envelope["op"].is_string()) {
+              return runtime::PrivateRequestValidation::malformed;
+            }
+            return runtime::PrivateRequestValidation::valid;
           },
       .max_request_bytes = config.max_request_bytes,
       .max_concurrent_sessions = 1024U,
@@ -1529,11 +1599,11 @@ build_canonical_runtime_dependencies(boost::asio::io_context& io,
                return static_cast<std::int64_t>(
                    runtime::unix_time_milliseconds());
              },
+         // Do not refresh inside these callbacks: evaluate_and_reserve reads
+         // account/market twice (snapshot then compare_and_reserve). Refreshing
+         // on each read bumps generation and forces perpetual state_conflict.
          .account_risk_snapshot =
              [source = resources->snapshot_source](std::string_view account) {
-               if (auto refreshed = source->refresh(); !refreshed)
-                 return decltype(source->account_risk_snapshot(account)){
-                     std::unexpected(refreshed.error())};
                return source->account_risk_snapshot(account);
              },
          .market_risk_snapshot =
@@ -1541,9 +1611,11 @@ build_canonical_runtime_dependencies(boost::asio::io_context& io,
                  std::span<const std::int64_t> assets) {
                return source->market_risk_snapshot(assets);
              }});
-    if (!opened)
+    if (!opened) {
+      std::cerr << "sqlite order store open failed\n";
       return std::expected<void, RuntimeStartError>{std::unexpected(
           RuntimeStartError::durable_store_unavailable)};
+    }
     resources->persistence = std::move(*opened);
     resources->audit = std::make_unique<runtime::AuditAppender>(
         *resources->persistence->audit_sink);
@@ -1557,9 +1629,13 @@ build_canonical_runtime_dependencies(boost::asio::io_context& io,
                  : risk::PolicyNetwork::testnet,
          .production = config.network == runtime::Network::mainnet,
          .known_assets = {}});
-    if (!policy)
+    if (!policy) {
+      std::cerr << "risk policy publish failed code="
+                << static_cast<int>(policy.error().code) << " path="
+                << policy.error().path << std::endl;
       return std::expected<void, RuntimeStartError>{std::unexpected(
           RuntimeStartError::invalid_configuration)};
+    }
     resources->account_projection = std::make_unique<AccountStateProjection>(
         config.user, (*policy)->max_account_state_age());
     resources->projection = std::make_unique<CommittedOrderProjection>();
@@ -1586,8 +1662,8 @@ build_canonical_runtime_dependencies(boost::asio::io_context& io,
         {central::DependencyEvent::Kind::audit_validated, 1U, 1U});
     (void)resources->lifecycle->on_event(
         {central::DependencyEvent::Kind::writer_lock_acquired, 1U, 1U});
-    (void)resources->lifecycle->on_event(
-        {central::DependencyEvent::Kind::risk_validated, 1U, 1U});
+    // risk_validated / kill_switch_disengaged require the current writer fence;
+    // publish them after acquire_writer_lease.
     return std::expected<void, RuntimeStartError>{};
   };
   dependencies.acquire_writer_lease = [resources] {
@@ -1607,6 +1683,49 @@ build_canonical_runtime_dependencies(boost::asio::io_context& io,
          .lifecycle_generation = 1U,
          .dependency_generation = 1U,
          .fence_token = resources->lease_grant->token});
+    (void)resources->lifecycle->on_event(
+        {.kind = central::DependencyEvent::Kind::risk_validated,
+         .lifecycle_generation = 1U,
+         .dependency_generation = 1U,
+         .fence_token = resources->lease_grant->token});
+    // Mainnet policy must start killed. HL_DISENGAGE_STARTUP_KILL=1 is the
+    // explicit operator gate that clears it after writer lease acquire.
+    const char* disengage_env = std::getenv("HL_DISENGAGE_STARTUP_KILL");
+    const bool operator_disengage =
+        disengage_env != nullptr &&
+        runtime::parse_live_orders_enabled(disengage_env);
+    if (resources->risk_control) {
+      auto snap = resources->risk_control->snapshot();
+      if (snap.engaged && operator_disengage) {
+        auto principal = central::PrincipalId::parse("operator");
+        if (!principal) {
+          std::cerr << "startup kill disengage: principal parse failed\n";
+          return std::expected<void, RuntimeStartError>{std::unexpected(
+              RuntimeStartError::invalid_configuration)};
+        }
+        auto cleared = resources->risk_control->disengage(
+            *principal, "HL_DISENGAGE_STARTUP_KILL", snap.generation);
+        if (!cleared) {
+          std::cerr << "startup kill disengage failed gen="
+                    << snap.generation
+                    << " err=" << static_cast<int>(cleared.error())
+                    << "\n";
+          return std::expected<void, RuntimeStartError>{std::unexpected(
+              RuntimeStartError::invalid_configuration)};
+        }
+        snap = *cleared;
+      } else if (snap.engaged) {
+        std::cerr << "startup kill remains engaged "
+                     "(set HL_DISENGAGE_STARTUP_KILL=1 to clear)\n";
+      }
+      if (!snap.engaged) {
+        (void)resources->lifecycle->on_event(
+            {.kind = central::DependencyEvent::Kind::kill_switch_disengaged,
+             .lifecycle_generation = 1U,
+             .dependency_generation = 1U,
+             .fence_token = resources->lease_grant->token});
+      }
+    }
     schedule_lease_renewal(resources);
     return std::expected<void, RuntimeStartError>{};
   };
@@ -1638,11 +1757,13 @@ build_canonical_runtime_dependencies(boost::asio::io_context& io,
     (void)resources->lifecycle->on_event(
         {.kind = central::DependencyEvent::Kind::private_egress_enabled,
          .lifecycle_generation = 1U,
-         .dependency_generation = 1U});
+         .dependency_generation = 1U,
+         .fence_token = resources->lease_grant->token});
     (void)resources->lifecycle->on_event(
         {.kind = central::DependencyEvent::Kind::upstream_connected,
          .lifecycle_generation = 1U,
          .dependency_generation = 1U,
+         .fence_token = resources->lease_grant->token,
          .transport_generation = 1U});
     return std::expected<void, RuntimeStartError>{};
   };
@@ -1694,9 +1815,17 @@ build_canonical_runtime_dependencies(boost::asio::io_context& io,
         .canceled = [] { return false; }};
     auto invoke = runtime::startup_recovery::make_startup_recovery_invocation(
         std::move(recovery), std::move(recovery_dependencies));
-    if (!invoke().succeeded())
+    const auto recovery_result = invoke();
+    if (!recovery_result.succeeded()) {
+      std::cerr << "startup recovery failed code="
+                << static_cast<int>(recovery_result.code) << " class="
+                << static_cast<int>(recovery_result.classification)
+                << " pages=" << recovery_result.pages_scanned
+                << " records=" << recovery_result.records_scanned
+                << std::endl;
       return std::expected<void, RuntimeStartError>{std::unexpected(
           RuntimeStartError::recovery_incomplete)};
+    }
     return std::expected<void, RuntimeStartError>{};
   };
   dependencies.publish_readiness = [resources] {
@@ -1760,11 +1889,27 @@ build_canonical_runtime_dependencies(boost::asio::io_context& io,
       [resources](const risk::OrderIntent& intent,
                   const risk::RiskContext& context)
       -> std::expected<risk::RiskPermit, risk::RiskRejection> {
-    if (!resources->risk_service)
+    if (!resources->risk_service || !resources->snapshot_source)
       return std::unexpected(risk::RiskRejection{
           risk::RiskCode::internal_failure, std::nullopt, std::nullopt, 0U,
           0U});
-    return resources->risk_service->evaluate_and_reserve(intent, context);
+    // Single refresh per evaluate so snapshot + compare_and_reserve share one
+    // coherent generation (see account_risk_snapshot wiring above).
+    if (auto refreshed = resources->snapshot_source->refresh(); !refreshed) {
+      const auto err = refreshed.error();
+      risk::RiskCode code = risk::RiskCode::internal_failure;
+      if (err == risk::SnapshotError::account_unavailable)
+        code = risk::RiskCode::account_snapshot_unavailable;
+      else if (err == risk::SnapshotError::market_unavailable)
+        code = risk::RiskCode::market_snapshot_unavailable;
+      return std::unexpected(
+          risk::RiskRejection{code, std::nullopt, std::nullopt, 0U, 0U});
+    }
+    // Ingress stamps evaluated_at before reserve/refresh; re-stamp after
+    // refresh so account/market observed_at is not treated as future/stale.
+    risk::RiskContext evaluated = context;
+    evaluated.evaluated_at = std::chrono::steady_clock::now();
+    return resources->risk_service->evaluate_and_reserve(intent, evaluated);
   };
   operations.record_risk =
       [resources](const RequestKey& request,
@@ -1779,8 +1924,11 @@ build_canonical_runtime_dependencies(boost::asio::io_context& io,
                   const central::FenceToken& fence)
       -> std::expected<std::unique_ptr<SubmissionAuthority>,
                        PrivateOrderFailure> {
-    if (!resources->gateway || !resources->lease_grant ||
-        resources->lease_grant->token != fence)
+    if (!resources->gateway || !resources->lease_grant)
+      return std::unexpected(PrivateOrderFailure::dependency_stale);
+    // Writer-lease token must share epoch with the request fence. Counter may
+    // match exactly after reserve stamps the lease fence (not allocate anew).
+    if (resources->lease_grant->token != fence)
       return std::unexpected(PrivateOrderFailure::dependency_stale);
     auto lifecycle_permit = resources->lifecycle->write_gate().try_acquire();
     if (!lifecycle_permit)
@@ -1820,8 +1968,8 @@ build_canonical_runtime_dependencies(boost::asio::io_context& io,
       std::string fingerprint{signed_action->action_json()};
       fingerprint.append(std::to_string(signed_action->nonce()));
       return PreparedOrderAction{
-          .payload = std::string{signed_action->action_json()},
-          .signature = std::string{signed_action->signature_json()},
+          .payload = signed_action->serialize_http(),
+          .signature = {},
           .action_hash = sha256_digest(fingerprint),
           .nonce = signed_action->nonce()};
     } catch (...) {
