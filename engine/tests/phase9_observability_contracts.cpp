@@ -101,6 +101,19 @@ std::shared_ptr<central::LifecycleSnapshot> lifecycle_snapshot(
       serving_lifecycle_snapshot(publication_sequence));
   snapshot->state = state;
   snapshot->ready = state == central::LifecycleState::serving;
+  snapshot->live = state != central::LifecycleState::stopped;
+  if (state != central::LifecycleState::serving) {
+    // Non-serving publications must carry an explicit readiness reason; an
+    // empty reason set is treated as an internal inconsistency by HealthState.
+    snapshot->reasons = {central::ReadinessReason::upstream_unavailable};
+    if (state == central::LifecycleState::stopped) {
+      snapshot->reasons = {central::ReadinessReason::stopped};
+    } else if (state == central::LifecycleState::draining) {
+      snapshot->reasons = {central::ReadinessReason::draining};
+    }
+  } else {
+    snapshot->reasons.clear();
+  }
   return snapshot;
 }
 
@@ -646,12 +659,11 @@ hyperliquid::runtime::Config valid_config() {
   config.epoch_ledger_path = "/var/lib/central-engine-epoch/epoch.ledger";
   config.risk_config_path = "/etc/central-engine/risk.json";
   config.network = hyperliquid::runtime::Network::testnet;
-  config.endpoints.info = "https://api.hyperliquid-testnet.xyz/info";
-  config.endpoints.exchange = "https://api.hyperliquid-testnet.xyz/exchange";
-  config.endpoints.websocket = "wss://api.hyperliquid-testnet.xyz/ws";
+  config.endpoints = hyperliquid::runtime::endpoints_for(config.network);
   config.endpoint_host = "api.hyperliquid-testnet.xyz";
   config.endpoint_port = "443";
-  config.endpoint_target = "/info";
+  config.endpoint_target = "/ws";
+  config.trusted_proxy_uid = 991U;
   config.max_reconnect_attempts = 5U;
   config.reconnect_initial_backoff = std::chrono::milliseconds{10};
   config.reconnect_max_backoff = std::chrono::milliseconds{1000};

@@ -14,17 +14,17 @@ Required libraries:
 - libsecp256k1
 - POSIX threads
 
-Use the pinned Debian/GCC environment in `Dockerfile.release` when the host
+Use the pinned Debian/GCC environment in `engine/Dockerfile.release` when the host
 packages do not provide the required compiler or compatible dependencies.
 
 ## Native Debug build
 
 ```bash
-cmake -S . -B build-cxx26 -G Ninja \
+cmake -S engine -B engine/build-cxx26 -G Ninja \
   -DCMAKE_BUILD_TYPE=Debug \
   -DCMAKE_CXX_COMPILER=g++-16
-cmake --build build-cxx26 --parallel
-ctest --test-dir build-cxx26 --output-on-failure
+cmake --build engine/build-cxx26 --parallel
+ctest --test-dir engine/build-cxx26 --output-on-failure
 ```
 
 Contract tests are assertion-based executables. CMake undefines `NDEBUG` for
@@ -35,27 +35,27 @@ the testing build so their assertions remain active.
 AddressSanitizer and UndefinedBehaviorSanitizer:
 
 ```bash
-cmake -S . -B build-asan -G Ninja \
+cmake -S engine -B engine/build-asan -G Ninja \
   -DCMAKE_BUILD_TYPE=Debug \
   -DCMAKE_CXX_COMPILER=g++-16 \
   -DENABLE_SANITIZERS=ON
-cmake --build build-asan --parallel
+cmake --build engine/build-asan --parallel
 ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 \
 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
-ctest --test-dir build-asan --output-on-failure
+ctest --test-dir engine/build-asan --output-on-failure
 ```
 
 ThreadSanitizer is a separate configuration because it cannot be combined with
 AddressSanitizer:
 
 ```bash
-cmake -S . -B build-tsan -G Ninja \
+cmake -S engine -B engine/build-tsan -G Ninja \
   -DCMAKE_BUILD_TYPE=Debug \
   -DCMAKE_CXX_COMPILER=g++-16 \
   -DENABLE_THREAD_SANITIZER=ON
-cmake --build build-tsan --parallel
+cmake --build engine/build-tsan --parallel
 TSAN_OPTIONS=halt_on_error=1 \
-ctest --test-dir build-tsan --output-on-failure
+ctest --test-dir engine/build-tsan --output-on-failure
 ```
 
 CMake rejects configurations that enable both sanitizer modes.
@@ -63,9 +63,9 @@ CMake rejects configurations that enable both sanitizer modes.
 ## Local end-to-end rehearsal
 
 ```bash
-python3 -m pip install -e .
+python3 -m pip install -e ./sdk/python
 python3 scripts/local_engine_rehearsal.py \
-  --engine ./build-cxx26/central-engine
+  --engine ./engine/build-cxx26/central-engine
 ```
 
 This is the preferred smoke test after changes to startup, configuration,
@@ -77,7 +77,7 @@ cached retry.
 
 Implementation files are grouped by responsibility:
 
-- `src/app`: executable composition and socket sessions.
+- `engine/src/app`: executable composition and socket sessions.
 - `src/engine`: generic client admission.
 - `src/exchange`: action representation, signing, and upstream transports.
 - `src/orders`: account/order lifecycle and reconciliation.
@@ -86,7 +86,7 @@ Implementation files are grouped by responsibility:
 
 Public headers remain in `include/` to preserve the existing include API.
 When adding a `.cpp` file, place it in the matching subsystem and add that exact
-path to the relevant target in `CMakeLists.txt`. Avoid creating a second
+path to the relevant target in `engine/CMakeLists.txt`. Avoid creating a second
 implementation for a responsibility already owned by another subsystem.
 
 ## Test organization
@@ -112,7 +112,7 @@ observable contract.
 smoke benchmark. Run a larger sample directly when investigating performance:
 
 ```bash
-./build-cxx26/engine-benchmark 10000
+./engine/build-cxx26/engine-benchmark 10000
 ```
 
 Do not treat a benchmark result from a Debug or sanitizer build as a release

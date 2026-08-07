@@ -416,9 +416,12 @@ void schedule_secret_refresh(
   if (!resources || !resources->refreshing_secret) return;
   const auto now = std::chrono::system_clock::now();
   const auto snapshot = resources->refreshing_secret->snapshot(now);
-  if (!snapshot.refresh_at) return;
+  if (snapshot.state == runtime::SecretRefreshState::uninitialized ||
+      snapshot.refresh_at == runtime::SecretTime{}) {
+    return;
+  }
   const auto delay = std::max(std::chrono::system_clock::duration::zero(),
-                              *snapshot.refresh_at - now);
+                              snapshot.refresh_at - now);
   resources->retry_scheduler.schedule_at(
       std::chrono::steady_clock::now() + delay, [weak_resources] {
         auto resources = weak_resources.lock();

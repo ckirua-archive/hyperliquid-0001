@@ -85,7 +85,18 @@ if(ENABLE_REPRODUCIBLE_BUILD)
 endif()
 
 
-find_package(Boost 1.74 REQUIRED COMPONENTS system)
+# Boost.System is header-only on modern Boost; some distro packages ship
+# BoostConfig without a separate boost_system component package.
+find_package(Boost 1.74 REQUIRED)
+if(NOT TARGET Boost::system)
+  if(TARGET Boost::headers)
+    add_library(Boost::system INTERFACE IMPORTED)
+    set_target_properties(Boost::system PROPERTIES
+      INTERFACE_LINK_LIBRARIES Boost::headers)
+  else()
+    message(FATAL_ERROR "Boost::headers (or Boost::system) is required")
+  endif()
+endif()
 find_package(OpenSSL REQUIRED)
 find_package(SQLite3 REQUIRED)
 find_package(Threads REQUIRED)

@@ -571,6 +571,32 @@ void test_kill_switch_transitions_are_atomic() {
 }
 }  // namespace
 
+void test_two_principals_cannot_exceed_account_open_order_ceiling() {
+  // Account ceiling is 3 open orders. Each principal fair-share is 2, so the
+  // sum of principal quotas (4) exceeds the account hard ceiling.
+  Fixture fixture;
+  fixture.enable();
+  fixture.snapshots.current.account_total =
+      AggregateRisk{3, as_notional(decimal("0")), as_notional(decimal("0"))};
+  fixture.snapshots.current.principal =
+      AggregateRisk{0, as_notional(decimal("0")), as_notional(decimal("0"))};
+  fixture.snapshots.current.global_total = fixture.snapshots.current.account_total;
+
+  auto principal_b = central::PrincipalId::parse("strategy-b");
+  auto request = RequestId::parse("request-b-1");
+  auto client_order = ClientOrderId::parse("client-order-b-1");
+  assert(principal_b && request && client_order);
+  RiskContext other{std::string{kAccount}, PolicyNetwork::mainnet,
+                    std::move(*principal_b), std::move(*request),
+                    std::move(*client_order), fixture.now};
+
+  auto denied = fixture.service->evaluate_and_reserve(PlaceIntent{order()},
+                                                      other);
+  assert(!denied);
+  assert(denied.error().code == RiskCode::account_open_order_limit);
+  assert(fixture.reservations.calls == 0);
+}
+
 int main() {
   test_fixed_precedence_and_exact_boundaries();
   test_stale_state_and_market_precedence();
@@ -581,5 +607,6 @@ int main() {
   test_reservation_error_mappings_and_kill_side_effects();
   test_failures_engage_kill_before_signing_boundary();
   test_kill_switch_transitions_are_atomic();
+  test_two_principals_cannot_exceed_account_open_order_ceiling();
   return 0;
 }

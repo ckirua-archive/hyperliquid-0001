@@ -1,6 +1,31 @@
 # Architecture and safety model
 
-## System boundary
+## Platform boundary (HIP-3 monorepo)
+
+```mermaid
+flowchart TB
+  subgraph clients [Strategies]
+    SA[strategy]
+  end
+  subgraph monorepo [hyperliquid monorepo]
+    SDK[sdk/python]
+    FEED[feeds/hip3]
+    ENG[engine/central-engine]
+    POL[policy]
+  end
+  HL[(Hyperliquid HIP-3)]
+  SA --> SDK
+  SDK -->|authenticated WS or Unix| ENG
+  FEED -->|public MD| SA
+  FEED -->|public MD only| HL
+  ENG -->|signed private WS plus HTTPS| HL
+  POL --> ENG
+```
+
+Strategies never hold agent keys. Market data may be consumed from `feeds/hip3`;
+all orders go through `central-engine`.
+
+## Engine system boundary
 
 `central-engine` is a single-process Boost.Asio application with two network
 boundaries:

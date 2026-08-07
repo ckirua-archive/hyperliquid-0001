@@ -1,0 +1,30 @@
+groups:
+  - name: hip3-platform
+    rules:
+      - alert: Hip3FeedNotReady
+        expr: up{job="hip3-feed"} == 0 or probe_success{job="hip3-feed-ready"} == 0
+        for: 2m
+        labels:
+          severity: page
+          component: feed
+        annotations:
+          summary: HIP-3 feed not ready
+          runbook: docs/runbooks/feed-outage.md
+      - alert: Hip3EngineNotReady
+        expr: up{job="central-engine"} == 0
+        for: 1m
+        labels:
+          severity: page
+          component: engine
+        annotations:
+          summary: central-engine not scrapeable
+          runbook: docs/runbooks/crash-restart.md
+      - alert: Hip3StrategyAbsent
+        expr: up{job="hip3-strategy"} == 0
+        for: 10m
+        labels:
+          severity: ticket
+          component: strategy
+        annotations:
+          summary: strategy process missing from scrape
+          description: Entries may be paused; verify engine cancels still available.

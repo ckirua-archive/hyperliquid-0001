@@ -1,0 +1,20 @@
+# Principal (strategy) quotas example.
+#
+# Each override must be ≤ account and ≤ global limits or the engine rejects
+# the policy at load (fail closed). Sum of principal quotas may exceed the
+# account ceiling; runtime admission still enforces the account limit.
+
+principals:
+  mm-core:
+    max_open_orders: 4
+    max_reserved_reference_notional: "500"
+    max_gross_reference_exposure: "500"
+    # Advisory only — strategy SDK may mirror these as seatbelts.
+    max_order_size: "0.01"
+    max_order_notional: "50"
+  arb-basis:
+    max_open_orders: 4
+    max_reserved_reference_notional: "500"
+    max_gross_reference_exposure: "500"
+    max_order_size: "0.01"
+    max_order_notional: "50"

@@ -5,14 +5,14 @@ Prerequisites:
 
 * Run from the repository root.
 * An already-built, executable central-engine must exist at
-  build-cxx26/central-engine (or be supplied with --engine).
+  engine/build-cxx26/central-engine (or be supplied with --engine).
 * Install the Python package and its websocket-client dependency in the
-  active environment: python -m pip install -e .
+  active environment: python -m pip install -e ./sdk/python
 * Loopback TCP connections and an ephemeral local port must be available.
 
 Exact invocation from the repository root:
 
-    python scripts/local_engine_rehearsal.py --engine ./build-cxx26/central-engine
+    python scripts/local_engine_rehearsal.py --engine ./engine/build-cxx26/central-engine
 
 The script chooses a random 127.0.0.1 WebSocket port, starts the supplied
 binary, and always terminates it when the rehearsal succeeds or fails. It

@@ -45,13 +45,13 @@ jobs:
           import re
 
           required_assets = {
-              "deploy/central-engine.service",
-              "deploy/central-engine-proxy.service",
-              "deploy/central-engine.env.example",
-              "deploy/envoy/central-engine.yaml",
-              "deploy/firewall/central-engine.rules",
-              "deploy/monitoring/central-engine-alerts.yml",
-              "deploy/monitoring/central-engine-dashboard.json",
+              "deploy/engine/central-engine.service",
+              "deploy/engine/central-engine-proxy.service",
+              "deploy/engine/central-engine.env.example",
+              "deploy/engine/envoy/central-engine.yaml",
+              "deploy/engine/firewall/central-engine.rules",
+              "deploy/engine/monitoring/central-engine-alerts.yml",
+              "deploy/engine/monitoring/central-engine-dashboard.json",
           }
           required_scripts = {
               "scripts/backup_durable_state.py",
@@ -66,7 +66,7 @@ jobs:
               raise SystemExit(f"missing required release inputs: {missing}")
 
           expected = {
-              "deploy/central-engine.env.example": (
+              "deploy/engine/central-engine.env.example": (
                   "HL_SECRET_PROVIDER_ENDPOINT=unix:/run/central-engine/secret-provider.sock",
                   "HL_WORKLOAD_IDENTITY_AUDIENCE=central-engine",
                   "HL_SECRET_PROVIDER_TIMEOUT_MS=5000",
@@ -75,15 +75,15 @@ jobs:
                   "HL_DURABLE_DB_PATH=/var/lib/central-engine/state/orders.sqlite3",
                   "HL_EPOCH_LEDGER_PATH=/var/lib/central-engine-epoch/epoch.ledger",
               ),
-              "deploy/central-engine.service": (
+              "deploy/engine/central-engine.service": (
                   "ExecStart=/usr/local/bin/central-engine",
                   "RequiresMountsFor=/var/lib/central-engine/state /var/lib/central-engine-epoch",
               ),
-              "deploy/central-engine-proxy.service": (
+              "deploy/engine/central-engine-proxy.service": (
                   "http://127.0.0.1:8081/ready",
                   "central-engine.service",
               ),
-              "deploy/envoy/central-engine.yaml": ("/run/central-engine/client.sock",),
+              "deploy/engine/envoy/central-engine.yaml": ("/run/central-engine/client.sock",),
               "scripts/backup_durable_state.py": (
                   "source_db.backup",
                   '"excluded": ["epoch_ledger", "writer_lock"]',
@@ -108,17 +108,17 @@ jobs:
               if absent:
                   raise SystemExit(f"{name} is missing frozen contract markers: {absent}")
 
-          dockerfile = Path("Dockerfile.release").read_text(encoding="utf-8")
+          dockerfile = Path("engine/Dockerfile.release").read_text(encoding="utf-8")
           expected_from = f"FROM {__import__('os').environ['RELEASE_BASE_IMAGE']}"
           if expected_from not in dockerfile:
-              raise SystemExit("Dockerfile.release does not use the pinned GCC 16 container digest")
-          schema = Path("src/persistence/sqlite_schema.cpp").read_text(encoding="utf-8")
+              raise SystemExit("engine/Dockerfile.release does not use the pinned GCC 16 container digest")
+          schema = Path("engine/src/persistence/sqlite_schema.cpp").read_text(encoding="utf-8")
           version = __import__("os").environ["SCHEMA_MIGRATION_VERSION"]
           if f"SELECT singleton,{version},network" not in schema:
               raise SystemExit("SQLite migration version and release metadata disagree")
-          if re.search(r"(?i)(private[_ -]?key|bearer[_ -]?token)\s*=\s*[^.#\s]", Path("deploy/central-engine.env.example").read_text(encoding="utf-8")):
+          if re.search(r"(?i)(private[_ -]?key|bearer[_ -]?token)\s*=\s*[^.#\s]", Path("deploy/engine/central-engine.env.example").read_text(encoding="utf-8")):
               raise SystemExit("deployment example contains credential-shaped material")
-          json.loads(Path("deploy/monitoring/central-engine-dashboard.json").read_text(encoding="utf-8"))
+          json.loads(Path("deploy/engine/monitoring/central-engine-dashboard.json").read_text(encoding="utf-8"))
           for script in sorted(required_scripts):
               py_compile.compile(script, doraise=True)
           print("static_release_contract=true")
@@ -161,7 +161,7 @@ jobs:
       - name: Build pinned GCC 16 toolchain image
         timeout-minutes: 15
         run: |
-          sed '1{/^# syntax=/d;}' Dockerfile.release > "$RUNNER_TEMP/Dockerfile.release"
+          sed '1{/^# syntax=/d;}' engine/Dockerfile.release > "$RUNNER_TEMP/Dockerfile.release"
           docker build --pull --file "$RUNNER_TEMP/Dockerfile.release" --tag "$RELEASE_IMAGE" .
       - name: Generate source and test manifest
         run: |
@@ -169,7 +169,7 @@ jobs:
           python3 - <<'PY'
           import hashlib, subprocess
           from pathlib import Path
-          roots = ["CMakeLists.txt", "Dockerfile.release", "benchmarks", "include", "src", "tests"]
+          roots = ["engine/CMakeLists.txt", "engine/Dockerfile.release", "engine/benchmarks", "engine/include", "engine/src", "engine/tests"]
           raw = subprocess.check_output(["git", "ls-files", "-z", "--", *roots])
           names = sorted((name for name in raw.split(b"\0") if name))
           if not names:
@@ -198,7 +198,7 @@ jobs:
             --volume "$RUNNER_TEMP/release-candidate:/out" \
             "$RELEASE_IMAGE" \
             bash -euc '
-              cmake -S /src -B /tmp/release-build -G Ninja \
+              cmake -S /src/engine -B /tmp/release-build -G Ninja \
                 -DCMAKE_BUILD_TYPE=Release \
                 -DENABLE_REPRODUCIBLE_BUILD=ON
               cmake --build /tmp/release-build --parallel 4
@@ -253,7 +253,7 @@ jobs:
       - name: Build pinned GCC 16 toolchain image
         timeout-minutes: 15
         run: |
-          sed '1{/^# syntax=/d;}' Dockerfile.release > "$RUNNER_TEMP/Dockerfile.release"
+          sed '1{/^# syntax=/d;}' engine/Dockerfile.release > "$RUNNER_TEMP/Dockerfile.release"
           docker build --pull --file "$RUNNER_TEMP/Dockerfile.release" --tag "$RELEASE_IMAGE" .
       - name: Run ASan and UBSan full suite
         timeout-minutes: 30
@@ -269,7 +269,7 @@ jobs:
             --volume "$GITHUB_WORKSPACE:/src:ro" \
             "$RELEASE_IMAGE" \
             bash -euc '
-              cmake -S /src -B /tmp/asan-ubsan-build -G Ninja \
+              cmake -S /src/engine -B /tmp/asan-ubsan-build -G Ninja \
                 -DCMAKE_BUILD_TYPE=Debug -DENABLE_SANITIZERS=ON
               cmake --build /tmp/asan-ubsan-build --parallel 4
               CTEST_PARALLEL_LEVEL=1 ctest --test-dir /tmp/asan-ubsan-build \
@@ -311,7 +311,7 @@ jobs:
       - name: Build pinned GCC 16 toolchain image
         timeout-minutes: 15
         run: |
-          sed '1{/^# syntax=/d;}' Dockerfile.release > "$RUNNER_TEMP/Dockerfile.release"
+          sed '1{/^# syntax=/d;}' engine/Dockerfile.release > "$RUNNER_TEMP/Dockerfile.release"
           docker build --pull --file "$RUNNER_TEMP/Dockerfile.release" --tag "$RELEASE_IMAGE" .
       - name: Run TSan full suite
         timeout-minutes: 30
@@ -326,7 +326,7 @@ jobs:
             --volume "$GITHUB_WORKSPACE:/src:ro" \
             "$RELEASE_IMAGE" \
             bash -euc '
-              cmake -S /src -B /tmp/tsan-build -G Ninja \
+              cmake -S /src/engine -B /tmp/tsan-build -G Ninja \
                 -DCMAKE_BUILD_TYPE=Debug -DENABLE_THREAD_SANITIZER=ON
               cmake --build /tmp/tsan-build --parallel 4
               CTEST_PARALLEL_LEVEL=1 ctest --test-dir /tmp/tsan-build \
@@ -368,7 +368,7 @@ jobs:
       - name: Build pinned GCC 16 toolchain image
         timeout-minutes: 15
         run: |
-          sed '1{/^# syntax=/d;}' Dockerfile.release > "$RUNNER_TEMP/Dockerfile.release"
+          sed '1{/^# syntax=/d;}' engine/Dockerfile.release > "$RUNNER_TEMP/Dockerfile.release"
           docker build --pull --file "$RUNNER_TEMP/Dockerfile.release" --tag "$RELEASE_IMAGE" .
       - name: Compare clean independent builds
         timeout-minutes: 30
@@ -381,7 +381,7 @@ jobs:
             --volume "$RUNNER_TEMP/reproducibility-evidence:/out" \
             "$RELEASE_IMAGE" \
             python3 /src/scripts/verify_reproducible_build.py \
-              --source /src --artifact-dir /out --jobs "$BUILD_JOBS"
+              --source /src/engine --artifact-dir /out --jobs "$BUILD_JOBS"
       - name: Record reproducibility attestation
         run: |
           cd "$RUNNER_TEMP/reproducibility-evidence"
@@ -468,7 +468,7 @@ jobs:
 
           evidence_root = Path(os.environ["RUNNER_TEMP"], "evidence")
           release = evidence_root / "release"
-          roots = ["CMakeLists.txt", "Dockerfile.release", "benchmarks", "include", "src", "tests"]
+          roots = ["engine/CMakeLists.txt", "engine/Dockerfile.release", "engine/benchmarks", "engine/include", "engine/src", "engine/tests"]
           raw = subprocess.check_output(["git", "ls-files", "-z", "--", *roots])
           names = sorted(name for name in raw.split(b"\0") if name)
           final_lines = "".join(

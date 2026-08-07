@@ -86,7 +86,7 @@ jobs:
           cache: pip
 
       - name: Install Python client
-        run: python -m pip install .
+        run: python -m pip install ./sdk/python
 
       - name: Run bounded testnet soak
         env:

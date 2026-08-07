@@ -5,6 +5,12 @@ CMakeFiles/
 /build-cxx26-tsan/
 /build-cxx26-asan/
 /build-cxx26-debug/
+/engine/build/
+/engine/build-*/
 __pycache__/
 /build-release/
 *.py[cod]
+/feeds/hip3/target/
+/sdk/python/*.egg-info/
+/sdk/python/dist/
+/sdk/python/build/

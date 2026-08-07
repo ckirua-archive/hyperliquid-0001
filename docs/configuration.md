@@ -4,7 +4,7 @@ The executable reads configuration from environment variables and accepts the
 client WebSocket port as its first positional argument:
 
 ```bash
-./build-cxx26/central-engine 8080
+./engine/build-cxx26/central-engine 8080
 ```
 
 The port defaults to `8080` when omitted. Invalid or missing required runtime
@@ -43,7 +43,7 @@ ordinary logs or telemetry.
 | `HL_HEALTH_PORT` | `0` | Loopback health port. `0` requests an ephemeral port; deployment should set a fixed value. |
 
 Production-like defaults are provided in
-`deploy/central-engine.env.example`. Do not place credentials in that tracked
+`deploy/engine/central-engine.env.example`. Do not place credentials in that tracked
 file.
 
 ## Health and metrics
@@ -84,7 +84,7 @@ export HL_USER='0x...account address...'
 export HL_AGENT_ADDRESS='0x...agent address...'
 export HL_AGENT_KEY='0x...protected private key...'
 
-./build-cxx26/central-engine 8080
+./engine/build-cxx26/central-engine 8080
 ```
 
 Prefer `scripts/local_engine_rehearsal.py` for local verification because it
@@ -104,9 +104,31 @@ must be true:
 
 Do not use the testnet smoke workflow against a mainnet URL or environment.
 
+## Policy files → engine config
+
+Human-editable YAML lives under `policy/`. Render to the engine risk JSON schema:
+
+```bash
+python3 scripts/render_engine_policy.py \
+  --account policy/account.example.yaml \
+  --principals policy/principals.example.yaml \
+  --out /etc/central-engine/risk.json \
+  --print-env
+```
+
+| Policy field | Engine binding |
+|---|---|
+| account + limits + assets | `HL_RISK_CONFIG_FILE` (JSON document) |
+| `rate.account_rate_limit` | Map to `HL_RATE_LIMIT` (env still authoritative for the token bucket) |
+| `rate.account_burst` | Map to `HL_BURST` |
+| principal overrides | Embedded in risk JSON `limits.principal_overrides` |
+
+Invalid policy fails closed at load. Account ceilings remain hard even when the
+sum of principal quotas is higher.
+
 ## systemd deployment
 
-`deploy/central-engine.service` provides a hardened baseline:
+`deploy/engine/central-engine.service` provides a hardened baseline:
 
 - Dedicated `central-engine` user and group.
 - Read-only system protection and private temporary directory.

@@ -10,4 +10,5 @@ requires-python = ">=3.10"
 dependencies = ["websocket-client>=1.7"]
 
 [tool.setuptools.packages.find]
-where = ["python"]
+where = ["."]
+include = ["hyperliquid_engine*"]

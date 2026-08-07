@@ -43,8 +43,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--source",
         type=Path,
-        default=Path(__file__).resolve().parents[1],
-        help="project source directory (default: repository root)",
+        default=Path(__file__).resolve().parents[1] / "engine",
+        help="engine CMake source directory (default: <repo>/engine)",
     )
     parser.add_argument("--cmake", default="cmake", help="CMake executable")
     parser.add_argument("--jobs", type=int, default=os.cpu_count() or 1)

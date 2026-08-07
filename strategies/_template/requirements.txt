@@ -1,0 +1,4 @@
+# Install the in-repo SDK (from repo root):
+#   python3 -m pip install -e ./sdk/python
+# Optional for local YAML tools used by policy render:
+#   pyyaml>=6

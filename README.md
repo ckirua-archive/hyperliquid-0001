@@ -1,157 +1,75 @@
-# Hyperliquid Central Engine
+# HIP-3 trading platform
 
-A centralized C++ trading gateway for Hyperliquid, with an authenticated
-WebSocket client protocol and a small synchronous Python SDK.
+Self-contained monorepo for Hyperliquid HIP-3 trading: one account writer
+(`central-engine`), public market data, strategy runtimes, shared policy/SDK,
+and a unified deploy stack.
 
 > [!CAUTION]
 > This software can submit real orders. Testnet and dry-run mode are the
 > defaults. Do not enable live orders until credentials, limits, monitoring,
-> and the protected testnet smoke workflow have been reviewed.
+> and the protected testnet smoke workflow have been reviewed. Strategies never
+> hold `HL_AGENT_KEY` and never open private write WebSockets to Hyperliquid.
 
-## What it provides
+## Package map
 
-- Authenticated, rate-limited WebSocket access for local trading clients.
-- Hyperliquid account queries over HTTPS.
-- secp256k1 signing and correlated private WebSocket submissions.
-- Required request and client-order identities for idempotent writes.
-- Bounded queues, request deadlines, reconnect, replay, and reconciliation.
-- Typed local order state and structured exchange response handling.
-- Loopback liveness, readiness, and metrics endpoints.
-- A synchronous Python client with optional order-size and notional limits.
+| Package | Owns |
+|---|---|
+| [`engine/`](engine/) | Auth, admission, signing, durable idempotency, server risk, reconciliation, health |
+| [`sdk/python/`](sdk/python/) | Typed client, identity helpers, advisory local caps |
+| [`feeds/hip3/`](feeds/hip3/) | Public HIP-3 book/trades/universe and local serve protocol |
+| [`strategies/`](strategies/) | Signal → intent; consume feed; submit via SDK |
+| [`policy/`](policy/) | Versioned account + principal limits for the engine |
+| [`deploy/`](deploy/) | systemd/proxy/firewall/monitoring for engine and feed |
 
-The production executable currently submits `place_order` and `cancel_order`
-commands upstream. Read-only commands include `runtime_info`, `balances`,
-`positions`, and `open_orders`.
+**Boundary rule:** market data may be consumed directly from `feeds/hip3`. All
+**orders** go engine-only. Account rate limits and exposure are enforced only
+in the engine (policy-backed).
 
-## Repository layout
+## Build
 
-```text
-src/
-  app/        executable assembly and client WebSocket server
-  engine/     authentication, rate limiting, and backpressure
-  exchange/   Hyperliquid payloads, signing, HTTP, and WebSocket transport
-  orders/     account/order state, identity registry, and reconciliation
-  protocol/   client command parsing, queries, and request deduplication
-  runtime/    configuration, health, metrics, and observability
-include/      public C++ interfaces
-python/       hyperliquid_engine Python package
-tests/        deterministic C++ contract executables
-benchmarks/   engine benchmark
-deploy/       systemd unit and environment template
-scripts/      local rehearsal, reproducibility, and testnet smoke tooling
-```
-
-## Requirements
-
-- GCC 16 or newer with C++26 reflection support
-- CMake 3.31 or newer
-- Ninja
-- Boost.System
-- OpenSSL
-- nlohmann-json
-- msgpack-cxx
-- libsecp256k1
-- Python 3.10 or newer for the client and operational scripts
-
-The pinned release environment is defined by `Dockerfile.release`.
-
-## Build and test
+### Engine (CMake, GCC 16+ with C++26 reflection)
 
 ```bash
-cmake -S . -B build-cxx26 -G Ninja \
+cmake -S engine -B engine/build-cxx26 -G Ninja \
   -DCMAKE_BUILD_TYPE=Debug \
   -DCMAKE_CXX_COMPILER=g++-16
-cmake --build build-cxx26 --parallel
-ctest --test-dir build-cxx26 --output-on-failure
+cmake --build engine/build-cxx26 --parallel
+ctest --test-dir engine/build-cxx26 --output-on-failure
 ```
 
-CMake intentionally rejects compilers without the required reflection
-implementation.
+### Python SDK
+
+```bash
+python3 -m pip install -e ./sdk/python
+```
+
+### HIP-3 feed (Rust)
+
+```bash
+cargo build --manifest-path feeds/hip3/Cargo.toml
+cargo test --manifest-path feeds/hip3/Cargo.toml
+```
 
 ## Safe local rehearsal
 
-Install the Python client and run the deterministic testnet dry-run rehearsal:
-
 ```bash
-python3 -m pip install -e .
+python3 -m pip install -e ./sdk/python
 python3 scripts/local_engine_rehearsal.py \
-  --engine ./build-cxx26/central-engine
+  --engine ./engine/build-cxx26/central-engine
 ```
-
-The rehearsal chooses an ephemeral loopback port, uses fixed test-only
-credentials, disables live orders, authenticates, pings the engine, submits one
-bounded dry-run order, and verifies deterministic idempotent replay. It never
-submits an exchange order.
-
-## Python client
-
-```python
-from hyperliquid_engine import EngineClient, Order
-
-with EngineClient(
-    "ws://127.0.0.1:8080",
-    token="replace-with-local-client-token",
-    max_order_size="0.01",
-    max_order_notional="25",
-) as client:
-    client.ping()
-    response = client.place_order(
-        Order(
-            asset=0,
-            is_buy=True,
-            price="1000",
-            size="0.001",
-            time_in_force="Gtc",
-        ),
-        request_id="strategy-a-request-1",
-        client_order_id="strategy-a-order-1",
-    )
-    print(response.payload)
-```
-
-The Python limits are client-side safeguards, not substitutes for account-level
-exchange limits or deployment controls.
-
-## Running the engine
-
-Start from the testnet-oriented template:
-
-```bash
-cp deploy/central-engine.env.example /tmp/central-engine.env
-# Populate required values through a protected environment or secret manager.
-set -a
-. /tmp/central-engine.env
-set +a
-./build-cxx26/central-engine 8080
-```
-
-Required runtime identity values are `HL_USER`, `HL_AGENT_ADDRESS`, and
-`HL_AGENT_KEY`. Set a nonempty `HL_CLIENT_TOKEN` for client authentication.
-`HL_NETWORK` defaults to `testnet`, and live submission is disabled unless
-explicitly enabled.
-
-Never commit a populated environment file. The agent key is used to sign even
-in dry-run mode, and dry-run responses contain the resulting signed envelope;
-treat those responses as sensitive operational data.
 
 ## Documentation
 
-- [Architecture and safety model](docs/architecture.md)
-- [Runtime configuration and operations](docs/configuration.md)
-- [Client WebSocket protocol](docs/protocol.md)
-- [Development and verification](docs/development.md)
-- [Operational script instructions](scripts/README.txt)
-- [Completed hardening phases and remaining context](FUTURE_PHASES.md)
+- [AGENTS.md](AGENTS.md) — ownership and sole-writer invariants
+- [Architecture](docs/architecture.md)
+- [Configuration](docs/configuration.md)
+- [Client protocol](docs/protocol.md)
+- [Development](docs/development.md)
+- [Production readiness](plans/production-readiness/README.md)
+- [Platform roadmap](plans/platform/README.md)
 
 ## Release gates
 
-CI builds with the pinned GCC 16 toolchain and runs:
-
-- Release contract tests
-- AddressSanitizer and UndefinedBehaviorSanitizer
-- ThreadSanitizer
-- Byte-for-byte reproducibility verification
-- A separate manual, protected, bounded testnet smoke workflow
-
-See `.github/workflows/release-gates.yml` and
-`.github/workflows/testnet-smoke.yml`.
+CI builds the engine with the pinned GCC 16 toolchain and runs Release,
+ASan/UBSan, TSan, and reproducibility gates. Protected testnet smoke/soak are
+manual workflows. See `.github/workflows/`.

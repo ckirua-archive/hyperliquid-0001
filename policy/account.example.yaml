@@ -1,0 +1,54 @@
+# Account policy example (HIP-3)
+
+# Copy to an operator-managed path. Do not commit populated production values.
+# Render into engine risk JSON with:
+#   python3 scripts/render_engine_policy.py \
+#     --account policy/account.example.yaml \
+#     --principals policy/principals.example.yaml \
+#     --out /etc/central-engine/risk.json
+#
+# Then set HL_RISK_CONFIG_FILE to that path. Account ceilings are hard limits.
+
+schema_version: 1
+policy_id: hip3-account-example
+# Must match HL_USER / engine account binding at load time.
+account: "0x1111111111111111111111111111111111111111"
+network: testnet
+mode: full
+startup_kill_switch: true
+max_batch_orders: 8
+max_account_state_age_ms: 2000
+max_market_age_ms: 1000
+reference_source: oracle
+
+# Account-level Hyperliquid budget (hard ceiling). Admission enforces this
+# across all principals. HL_RATE_LIMIT remains the transport rate budget.
+rate:
+  # Documented mapping to HL_RATE_LIMIT / HL_BURST (env still authoritative
+  # for the token bucket until engine loads rate from policy).
+  account_rate_limit: 20
+  account_burst: 5
+
+limits:
+  global:
+    max_open_orders: 32
+    max_reserved_reference_notional: "5000"
+    max_gross_reference_exposure: "5000"
+  # Hard account ceiling. Per-principal quotas below may sum higher.
+  account:
+    max_open_orders: 6
+    max_reserved_reference_notional: "2500"
+    max_gross_reference_exposure: "2500"
+  principal_default:
+    max_open_orders: 4
+    max_reserved_reference_notional: "500"
+    max_gross_reference_exposure: "500"
+
+assets:
+  "0":
+    max_order_size: "0.01"
+    max_order_notional: "100"
+    max_abs_position: "0.05"
+    max_abs_exposure: "500"
+    max_buy_deviation_bps: 200
+    max_sell_deviation_bps: 200

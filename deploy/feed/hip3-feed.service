@@ -1,0 +1,25 @@
+[Unit]
+Description=HIP-3 public market-data feed
+Documentation=file:///opt/hyperliquid/feeds/hip3/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=hip3-feed
+Group=hip3-feed
+EnvironmentFile=-/etc/hip3-feed.env
+ExecStart=/usr/local/bin/hip3-feed
+Restart=on-failure
+RestartSec=2
+# Public MD only — never inject agent keys into this unit.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+MemoryMax=512M
+TasksMax=128
+
+[Install]
+WantedBy=multi-user.target
